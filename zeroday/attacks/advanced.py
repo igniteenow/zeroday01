@@ -125,7 +125,7 @@ class Smuggling(AttackModule):
                 return None
             leaked = SMUGGLE_MARKER in second.body
             if leaked:
-                return Finding(
+                return Finding(confidence="confirmed", 
                     title="HTTP request smuggling (confirmed)",
                     severity="high",
                     category="insecure-design",
@@ -405,7 +405,7 @@ class TLSSurface(AttackModule):
         findings: list[Finding] = []
         split = urlsplit(ctx.client.base_url)
         if split.scheme == "http":
-            findings.append(Finding(
+            findings.append(Finding(confidence="suspected", 
                 title="No transport encryption (plaintext HTTP)",
                 severity="medium",
                 category="cryptographic-failures",
@@ -420,7 +420,7 @@ class TLSSurface(AttackModule):
             subj = str(tls.get("subject", ""))
             issuer = str(tls.get("issuer", ""))
             if subj and issuer and subj == issuer:
-                findings.append(Finding(
+                findings.append(Finding(confidence="suspected", 
                     title="Self-signed TLS certificate",
                     severity="low",
                     category="cryptographic-failures",

@@ -17,12 +17,12 @@ def probe_security_headers(client: HttpClient) -> list[Finding]:
     for canonical, (severity, title) in SECURITY_HEADERS.items():
         if canonical.lower() not in headers:
             findings.append(
-                Finding(
+                Finding(confidence="hardening", 
                     title=title,
                     severity=severity,
                     category="misconfiguration",
                     endpoint=client.base_url + "/",
-                    description=f"Response is missing the `{canonical}` header.",
+                    description=f"Response is missing the `{canonical}` header. Hardening observation, not a demonstrated vulnerability.",
                     remediation="Configure the header at the app or reverse-proxy layer.",
                     evidence=Evidence(method="GET", url=client.base_url + "/",
                                       status=resp.status_code,

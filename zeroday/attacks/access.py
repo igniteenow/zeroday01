@@ -47,7 +47,7 @@ class CORS(AttackModule):
         reflects_evil = acao == evil or acao == "*"
         credentials = acac.lower() == "true"
         if reflects_evil and credentials:
-            findings.append(Finding(
+            findings.append(Finding(confidence="confirmed", 
                 title="CORS misconfiguration (any origin + credentials, confirmed)",
                 severity="high",
                 category="broken-access-control",
@@ -254,7 +254,7 @@ class JWT(AttackModule):
         # 1. alg=none
         none_tok = _jwt_unsigned({"alg": "none", "typ": "JWT"}, admin_payload)
         if self._accepted(ctx, oracle, none_tok):
-            findings.append(Finding(
+            findings.append(Finding(confidence="confirmed", 
                 title="JWT alg=none accepted (confirmed)",
                 severity="critical",
                 category="identification-and-authentication",
@@ -270,7 +270,7 @@ class JWT(AttackModule):
         if public_key:
             confused = _jwt_sign({"alg": "HS256", "typ": "JWT"}, admin_payload, public_key)
             if self._accepted(ctx, oracle, confused):
-                findings.append(Finding(
+                findings.append(Finding(confidence="confirmed", 
                     title="JWT algorithm confusion (RS256→HS256, confirmed)",
                     severity="critical",
                     category="identification-and-authentication",
@@ -290,7 +290,7 @@ class JWT(AttackModule):
         for secret in WEAK_SECRETS:
             forged = _jwt_sign({"alg": "HS256", "typ": "JWT"}, admin_payload, secret)
             if self._accepted(ctx, oracle, forged):
-                findings.append(Finding(
+                findings.append(Finding(confidence="confirmed", 
                     title="JWT signed with a weak HMAC secret (confirmed)",
                     severity="high",
                     category="identification-and-authentication",
@@ -321,7 +321,7 @@ class JWT(AttackModule):
                 forged = _jwt_sign({"alg": alg, "typ": "JWT", "kid": kid},
                                    admin_payload, secret)
                 if self._accepted(ctx, oracle, forged):
-                    findings.append(Finding(
+                    findings.append(Finding(confidence="confirmed", 
                         title=f"JWT kid injection — {why} (confirmed)",
                         severity="critical",
                         category="identification-and-authentication",
@@ -345,7 +345,7 @@ class JWT(AttackModule):
                           "jwk": {"kty": "oct", "k": _b64url_encode(embedded.encode())}}
             forged = _jwt_sign(jwk_header, admin_payload, embedded)
             if self._accepted(ctx, oracle, forged):
-                findings.append(Finding(
+                findings.append(Finding(confidence="confirmed", 
                     title="JWT jwk header injection — embedded key trusted (confirmed)",
                     severity="critical",
                     category="identification-and-authentication",
@@ -480,7 +480,7 @@ class DefaultCreds(AttackModule):
                 body_ok = re.search(r"welcome|dashboard|logged ?in|success", resp.text, re.I)
                 redirect_ok = resp.status_code in (301, 302, 303) and "login" not in resp.headers.get("Location", "").lower()
                 if is_auth or (body_ok and "invalid" not in resp.text.lower()) or redirect_ok:
-                    findings.append(Finding(
+                    findings.append(Finding(confidence="confirmed", 
                         title="Default/weak credentials accepted (confirmed)",
                         severity="critical",
                         category="identification-and-authentication",

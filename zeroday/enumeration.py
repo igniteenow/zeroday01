@@ -403,7 +403,7 @@ def discover_openapi_surface(client: HttpClient, base_url: str) -> tuple[list[Fi
         spec = _parse_openapi(r.text)
         if not spec or "paths" not in spec:
             continue
-        findings.append(Finding(
+        findings.append(Finding(confidence="suspected", 
             title="OpenAPI/Swagger specification exposed",
             severity="low",
             category="information-disclosure",
@@ -471,10 +471,16 @@ def enumerate_endpoints(
             if _spa_fallback(resp.text, root_body):
                 continue  # SPA index fallback, not an exposed file
             title = SENSITIVE_PATHS[path]
+            # A bare 200 proves reachability, not disclosure: confirmed
+            # only when the body carries sensitive-content markers and
+            # differs from the root/SPA baseline; otherwise a lead.
+            proven = any(m in resp.text for m in SENSITIVE_BODY_MARKERS) \
+                or any(m in resp.text for m in
+                       ("root:x:0:0:", "GET /", "POST /", "phpinfo()", "PHP Version"))
             findings.append(
-                Finding(
+                Finding(confidence="confirmed" if proven else "suspected",
                     title=title,
-                    severity="high",
+                    severity="high" if proven else "medium",
                     category="information-disclosure",
                     endpoint=url,
                     description=f"Sensitive path `/{path}` returned HTTP 200 with content.",
@@ -489,9 +495,9 @@ def enumerate_endpoints(
             )
         elif path in SENSITIVE_PATHS and status in (301, 302, 307):
             findings.append(
-                Finding(
+                Finding(confidence="suspected", 
                     title=f"Redirect to sensitive path `/{path}`",
-                    severity="low",
+                    severity="info",
                     category="information-disclosure",
                     endpoint=url,
                     description=f"Sensitive path `/{path}` redirects (HTTP {status}); may reveal protected surface.",
@@ -516,7 +522,7 @@ def enumerate_endpoints(
         surface.extend(extract_input_surface(resp.text, url))
         if directory_listing(resp.text):
             findings.append(
-                Finding(
+                Finding(confidence="suspected", 
                     title="Directory listing enabled",
                     severity="low",
                     category="misconfiguration",

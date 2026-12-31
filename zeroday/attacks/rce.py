@@ -103,7 +103,7 @@ class FileUploadRCE(AttackModule):
                     continue
                 # 1. Direct execution: the response itself echoes the canary.
                 if token in resp.text:
-                    findings.append(Finding(
+                    findings.append(Finding(confidence="confirmed", 
                         title="File upload → server-side code execution (confirmed)",
                         severity="critical",
                         category="injection",
@@ -130,7 +130,7 @@ class FileUploadRCE(AttackModule):
                         if r2 is None:
                             continue
                         if token in r2.text:
-                            findings.append(Finding(
+                            findings.append(Finding(confidence="confirmed", 
                                 title="File upload → stored webshell executed (confirmed)",
                                 severity="critical",
                                 category="injection",
@@ -220,7 +220,7 @@ class BlindCommandInjection(AttackModule):
                         e2 = _timed(ctx.client, url)
                         slow = min(e1, e2)
                         if slow >= 2.5 and (slow - baseline) >= 2.0:
-                            findings.append(Finding(
+                            findings.append(Finding(confidence="confirmed", 
                                 title="Blind OS command injection (time-based, confirmed)",
                                 severity="critical",
                                 category="injection",
@@ -277,14 +277,18 @@ class XPathInjection(AttackModule):
                       if re.search(r"user|name|id|node|query|xpath|path", p, re.I)][:2] or \
                      list(sink.get("params") or [])[:1]
             for param in params:
+                control = ctx.client.get(
+                    f"{base}{sink['path']}?{urlencode({param: 'zd-benign-control'})}")
+                control_text = control.text if control is not None else ""
                 for payload in XPATH_PAYLOADS:
                     url = f"{base}{sink['path']}?{urlencode({param: payload})}"
                     resp = ctx.client.get(url)
                     if resp is None:
                         continue
                     for pattern in XPATH_ERRORS:
-                        if re.search(pattern, resp.text, re.I):
-                            findings.append(Finding(
+                        if re.search(pattern, resp.text, re.I) and not re.search(
+                                pattern, control_text, re.I):
+                            findings.append(Finding(confidence="confirmed", 
                                 title="XPath injection (error-based, confirmed)",
                                 severity="high",
                                 category="injection",
@@ -380,7 +384,7 @@ class ServerSideJSInjection(AttackModule):
             reflected = self._post_fields(ctx, url, SJS_REFLECT_CANARY)
             if reflected is not None and SJS_REFLECT_MARKER in reflected.text \
                     and SJS_REFLECT_CANARY not in reflected.text:
-                findings.append(Finding(
+                findings.append(Finding(confidence="confirmed", 
                     title="Server-side JavaScript injection — eval confirmed (reflected)",
                     severity="critical", category="injection", endpoint=url,
                     description=(
@@ -416,7 +420,7 @@ class ServerSideJSInjection(AttackModule):
                 if r is not None and any(m in r.text for m in SJS_INTERPRETER_MARKERS):
                     exec_resp = r  # still interpreter, but loop not caught
 
-            findings.append(Finding(
+            findings.append(Finding(confidence="confirmed", 
                 title="Server-side JavaScript injection → RCE (confirmed)"
                 if executed else "Server-side JavaScript injection (suspected)",
                 severity="critical" if executed else "high",
@@ -479,14 +483,18 @@ class LDAPInjection(AttackModule):
                       if re.search(r"user|name|dn|filter|search|query|group", p, re.I)][:2] or \
                      list(sink.get("params") or [])[:1]
             for param in params:
+                control = ctx.client.get(
+                    f"{base}{sink['path']}?{urlencode({param: 'zd-benign-control'})}")
+                control_text = control.text if control is not None else ""
                 for payload in LDAP_PAYLOADS:
                     url = f"{base}{sink['path']}?{urlencode({param: payload})}"
                     resp = ctx.client.get(url)
                     if resp is None:
                         continue
                     for pattern in LDAP_ERRORS:
-                        if re.search(pattern, resp.text, re.I):
-                            findings.append(Finding(
+                        if re.search(pattern, resp.text, re.I) and not re.search(
+                                pattern, control_text, re.I):
+                            findings.append(Finding(confidence="confirmed", 
                                 title="LDAP injection (error-based, confirmed)",
                                 severity="high",
                                 category="injection",

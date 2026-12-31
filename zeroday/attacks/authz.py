@@ -109,7 +109,7 @@ class AuthIDOR(AttackModule):
                     seen_owners |= foreign_owners
                     proof = (url, r.text[:300])
             if foreign:
-                findings.append(Finding(
+                findings.append(Finding(confidence="confirmed", 
                     title="Authenticated horizontal IDOR (confirmed)",
                     severity="high",
                     category="broken-access-control",
@@ -175,7 +175,7 @@ class MassAssignment(AttackModule):
             elevated = re.search(r'"role"\s*:\s*"admin"', txt) or re.search(
                 r'"(isAdmin|admin|is_admin)"\s*:\s*true', txt)
             if elevated and r.status_code < 300:
-                findings.append(Finding(
+                findings.append(Finding(confidence="confirmed", 
                     title="Mass assignment — privilege escalation (confirmed)",
                     severity="critical",
                     category="broken-access-control",

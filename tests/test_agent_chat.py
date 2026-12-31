@@ -162,7 +162,7 @@ def test_hunt_loopback_no_approval_and_followups():
     ctl = make_ctl()
     r = ctl.handle("hey, hunt http://127.0.0.1:5001")
     assert r.ok and r.intent == "hunt"
-    assert "1 finding" in r.text and "SQLi in login" in r.text
+    assert "1 confirmed vuln" in r.text and "SQLi in login" in r.text
     assert ctl.session.target == "http://127.0.0.1:5001"
     # Follow-ups use session state.
     r = ctl.handle("summarize findings")

@@ -186,7 +186,7 @@ class BusinessLogic(AttackModule):
             body = r.text or ""
             m = re.search(r'"discount"\s*:\s*(\d+)', body)
             if m and int(m.group(1)) >= 80:
-                findings.append(Finding(
+                findings.append(Finding(confidence="confirmed", 
                     title=f"Forged coupon accepted — {m.group(1)}% discount with a self-made code (confirmed)",
                     severity="critical",
                     category="insecure-design",
@@ -261,7 +261,7 @@ class BusinessLogic(AttackModule):
             return findings
         text = r.text or ""
         if "deluxe" in text.lower():
-            findings.append(Finding(
+            findings.append(Finding(confidence="confirmed", 
                 title="Deluxe fraud — premium membership granted with a fake payment mode (confirmed)",
                 severity="high",
                 category="insecure-design",
@@ -433,7 +433,7 @@ class RegistrationAbuse(AttackModule):
                 continue
             text = (r.text or "").lower()
             if "success" in text or "id" in text:
-                findings.append(Finding(
+                findings.append(Finding(confidence="confirmed", 
                     title="Empty user registration accepted (confirmed)",
                     severity="high",
                     category="identification-and-authentication",
@@ -459,7 +459,7 @@ class RegistrationAbuse(AttackModule):
             if second is not None and second.status_code in (200, 201):
                 text = (second.text or "").lower()
                 if "success" in text or "id" in text:
-                    findings.append(Finding(
+                    findings.append(Finding(confidence="suspected", 
                         title="Repetitive registration — duplicate email accepted (confirmed)",
                         severity="medium",
                         category="identification-and-authentication",

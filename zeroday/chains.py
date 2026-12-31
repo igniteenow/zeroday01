@@ -99,16 +99,18 @@ def _sqli_chains(f: Finding) -> list[ChainStep]:
     return steps
 
 
-_CMD_MARKERS = re.compile(r"uid=\d+\(|zeroday[0-9a-f]{8}zeroday", re.I)
+# Marker is COMPUTED by the shell ($((6*7)) -> 42), never present in the
+# payload itself — a page that merely reflects the payload cannot match.
+_CMD_MARKERS = re.compile(r"uid=\d+\(|zeroday42zeroday", re.I)
 
 
 def _cmdi_chains(f: Finding) -> list[ChainStep]:
     url = f.evidence.url
     param = _param_of(url)
-    canary = f"zeroday{uuid.uuid4().hex[:8]}zeroday"
     payloads = [
-        f";echo {canary}", f"|echo {canary}", f"&&echo {canary}",
-        f"$(echo {canary})", f"`echo {canary}`",
+        ";echo zeroday$((6*7))zeroday", "|echo zeroday$((6*7))zeroday",
+        "&&echo zeroday$((6*7))zeroday", "$(echo zeroday$((6*7))zeroday)",
+        "`echo zeroday$((6*7))zeroday`",
         ";id", "|id",
     ]
     steps = []
@@ -201,7 +203,7 @@ def _cred_chains(f: Finding) -> list[ChainStep]:
         method="POST",
         url=f.evidence.url,
         body=f.evidence.request_body or "",
-        success=re.compile(r"token|session|dashboard|logout|welcome", re.I),
+        success=re.compile(r"eyJ[A-Za-z0-9_-]{8,}|\"token\"\s*:", re.I),
         impact="Credentials produce an authenticated session — account takeover.",
     )]
 
@@ -217,12 +219,13 @@ _CHAIN_TABLE: list[tuple[set[str], Callable[[Finding], list[ChainStep]]]] = [
     ({"default-credentials", "default-creds"}, _cred_chains),
 ]
 
+# Word boundaries matter: "resource" must not match RCE, "assrf" not SSRF.
 _CATEGORY_HINTS: list[tuple[re.Pattern, Callable[[Finding], list[ChainStep]]]] = [
-    (re.compile(r"sql", re.I), _sqli_chains),
-    (re.compile(r"command|rce", re.I), _cmdi_chains),
-    (re.compile(r"ssti|template", re.I), _ssti_chains),
-    (re.compile(r"ssrf", re.I), _ssrf_chains),
-    (re.compile(r"traversal|file-inclusion|lfi", re.I), _traversal_chains),
+    (re.compile(r"\bsql\b|sqli", re.I), _sqli_chains),
+    (re.compile(r"\bcommand\b|\brce\b|command-injection", re.I), _cmdi_chains),
+    (re.compile(r"\bssti\b|template injection", re.I), _ssti_chains),
+    (re.compile(r"\bssrf\b|request forgery", re.I), _ssrf_chains),
+    (re.compile(r"traversal|file-inclusion|\blfi\b", re.I), _traversal_chains),
 ]
 
 
@@ -247,10 +250,12 @@ def run_chains(client: HttpClient, findings: list[Finding],
     A step only produces a finding when its success marker matches — anything
     else stays silent, so the report never over-claims impact.
     """
+    from .validation import calibrate
     out: list[Finding] = []
     for parent in findings:
-        if parent.confidence != "confirmed":
-            continue
+        calibrate(parent)
+        if parent.classification != "confirmed":
+            continue  # leads/hardening are never escalated
         steps = chains_for(parent)[:max_steps_per_finding]
         for step in steps:
             try:
@@ -264,7 +269,7 @@ def run_chains(client: HttpClient, findings: list[Finding],
             m = step.success.search(body)
             if not m:
                 continue
-            out.append(Finding(
+            out.append(Finding(confidence="confirmed", 
                 title=f"IMPACT: {step.impact}",
                 severity="critical",
                 category=f"impact-proof",

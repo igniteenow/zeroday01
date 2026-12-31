@@ -28,11 +28,15 @@ def test_finding_severity_lines():
                          "title": "RCE", "endpoint": "/run",
                          "confidence": "confirmed"})
     assert crit.startswith("🔴 CRITICAL FOUND: RCE")
-    assert "🟠 HIGH" in format_plain({"type": "finding", "severity": "high",
-                                      "title": "IDOR", "endpoint": "/u/1"})
-    assert "🟡 MEDIUM" in format_plain({"type": "finding",
-                                        "severity": "medium", "title": "X",
-                                        "endpoint": "/x"})
+    # No classification/confidence = unverified lead, never FOUND.
+    lead = format_plain({"type": "finding", "severity": "high",
+                         "title": "IDOR", "endpoint": "/u/1"})
+    assert "LEAD (unverified)" in lead and "FOUND" not in lead
+    hard = format_plain({"type": "finding", "severity": "info",
+                         "title": "CSP missing", "endpoint": "/x",
+                         "classification": "hardening",
+                         "confidence": "hardening"})
+    assert "HARDENING" in hard and "FOUND" not in hard
 
 
 def test_thinking_decision_approval_tool():
@@ -54,8 +58,9 @@ def test_tally():
     rows = [SimpleNamespace(severity="critical", confidence="confirmed"),
             SimpleNamespace(severity="high", confidence="suspected")]
     t = tally_text(rows)
-    assert "2 finding(s) so far (1 confirmed)" in t
-    assert "🔴 1 critical" in t and "🟠 1 high" in t
+    assert "1 confirmed vuln(s) so far" in t
+    assert "1 lead(s) unverified" in t
+    assert "🔴 1 critical" in t and "🟠 1 high" not in t
 
 
 def test_agent_emits_module_and_finding_events_live():

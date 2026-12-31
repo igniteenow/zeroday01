@@ -898,6 +898,9 @@ class PentestAgent:
         self.findings = sort_findings(self._dedupe(self.findings))
         # Coverage ledger: the report must be able to show what ran and what
         # was skipped (and why) — 'no gaps' is a claim we have to prove.
+        from .validation import calibrate_all, counts as _gate_counts
+        calibrate_all(self.findings)
+        self.info["validation"] = _gate_counts(self.findings)
         self.info["coverage"] = self.coverage_ledger()
         # Deception warnings: any response that smelled like a honeypot fake
         # win lands here so the report can say the target fought back.
@@ -1127,7 +1130,9 @@ class PentestAgent:
         """
         best: dict[tuple[str, str], Finding] = {}
         for f in findings:
-            key = (f.title, f.endpoint)
+            # Same bug, same path, different payload in the query string is
+            # ONE finding — not four SQLi reports for four quote variants.
+            key = (f.title, urlsplit(f.endpoint or "").path or f.endpoint)
             if key not in best:
                 best[key] = f
             elif f.confidence == "confirmed" and best[key].confidence != "confirmed":
@@ -1164,11 +1169,14 @@ class PentestAgent:
         self._emit({"type": "decision", "text": text})
 
     def _found(self, findings):
+        from .validation import calibrate
         for f in findings or []:
+            calibrate(f)
             self._emit({"type": "finding",
                         "severity": getattr(f, "severity", "info"),
                         "title": getattr(f, "title", "?"),
                         "endpoint": getattr(f, "endpoint", ""),
+                        "classification": getattr(f, "classification", "lead"),
                         "confidence": getattr(f, "confidence", "suspected")})
 
     def _phase(self, key: str, label: str) -> None:

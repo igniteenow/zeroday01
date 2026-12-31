@@ -33,9 +33,9 @@ class FakeClient:
         return FakeResp(200, "ok", {})
 
 
-def _finding(tags, url, category="sql-injection", confidence="confirmed"):
+def _finding(tags, url, category="sql-injection", confidence="confirmed", title="SQL injection (error-based, confirmed)"):
     return Finding(
-        title="test finding", severity="critical", category=category,
+        title=title, severity="critical", category=category,
         endpoint=url, description="d", remediation="r",
         evidence=Evidence(method="GET", url=url, status=200),
         confidence=confidence, tags=tags,
@@ -64,7 +64,7 @@ def test_ssrf_chain_targets_cloud_metadata():
 
 
 def test_unknown_class_yields_no_chain():
-    f = _finding(["cookies"], "http://t/", category="cookie-flags")
+    f = _finding(["cookies"], "http://t/", category="cookie-flags", title="cookie flags")
     assert chains_for(f) == []
 
 

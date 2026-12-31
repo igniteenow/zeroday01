@@ -17,6 +17,15 @@ demonstrates the flaw — or, for blind/SSRF classes, when an out-of-band canary
 proves it — otherwise it is labeled "suspected". Untested bug classes are
 reported as **UNKNOWN, never as safe**.
 
+**Precision gate:** every finding is classified before it is shown or counted —
+**confirmed** (demonstrated impact; the only class called a vulnerability),
+**lead** (unverified signal, severity capped, shown as `LEAD (unverified)`), or
+**hardening** (missing headers, fingerprint, redirects to protected paths —
+info-level observations, never vulnerabilities). Injection modules run
+negative controls (benign + nonexistent-target baselines) so page furniture
+cannot confirm a bug. `demo/benign_app.py` is the hardened negative-control
+fixture: a correct hunt against it yields **0 confirmed, 0 high/critical**.
+
 ## Baby steps — first time? Start here 👣
 
 You talk to zeroday in a chat box, like a person. It greets you, asks what

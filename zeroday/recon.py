@@ -210,7 +210,7 @@ def recon(client: HttpClient) -> tuple[list[Finding], dict]:
     }
     if interesting:
         findings.append(
-            Finding(
+            Finding(confidence="suspected", 
                 title="Fingerprint via response headers",
                 severity="info",
                 category="recon",

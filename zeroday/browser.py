@@ -387,7 +387,7 @@ class Browser:
 
         for param, (path, paths, tok, tmpl) in confirmed_by_param.items():
             routes_note = f" (reachable via {len(paths)} routes: {', '.join(sorted(paths)[:6])})" if len(paths) > 1 else ""
-            findings.append(Finding(
+            findings.append(Finding(confidence="confirmed", 
                 title="DOM/reflected XSS — payload executed (confirmed)",
                 severity="critical",
                 category="injection",
@@ -448,7 +448,7 @@ class Browser:
                 for pat, label in _SECRET_PATTERNS:
                     m = pat.search(val)
                     if m:
-                        findings.append(Finding(
+                        findings.append(Finding(confidence="suspected", 
                             title=f"Sensitive data in client storage ({label})",
                             severity="high",
                             category="identification-and-authentication",
@@ -493,7 +493,7 @@ class Browser:
                 except Exception:
                     continue
                 if final.startswith(evil) or ("evil.example.com" in final):
-                    findings.append(Finding(
+                    findings.append(Finding(confidence="confirmed", 
                         title="Client-side open redirect (confirmed)",
                         severity="medium",
                         category="broken-access-control",

@@ -53,9 +53,21 @@ def format_plain(event: dict) -> str:
         return f"🧭 Decision: {event.get('text', '')}"
     if kind == "finding":
         sev = str(event.get("severity", "info")).lower()
-        return (f"{SEV_ICON.get(sev, '⚪')} {sev.upper()} FOUND: "
+        cls = str(event.get("classification") or "").lower()
+        conf = str(event.get("confidence", "suspected")).lower()
+        if not cls:
+            cls = ("confirmed" if conf == "confirmed"
+                   else "hardening" if conf == "hardening" else "lead")
+        # FOUND is reserved for demonstrated impact. Leads and hardening
+        # observations say what they are.
+        label = {"confirmed": f"{sev.upper()} FOUND",
+                 "lead": "LEAD (unverified)",
+                 "hardening": "HARDENING"}.get(cls, "LEAD (unverified)")
+        icon = SEV_ICON.get(sev, "⚪") if cls == "confirmed" else (
+            "🟡" if cls == "lead" else "⚪")
+        return (f"{icon} {label}: "
                 f"{event.get('title', '?')} — {event.get('endpoint', '')} "
-                f"({event.get('confidence', 'suspected')})")
+                f"({conf})")
     if kind == "approval":
         return f"⚠ Approval needed: {event.get('text', '')} — reply yes/no"
     if kind in ("tool", "module", "step"):
@@ -108,19 +120,32 @@ def format_markup(event: dict) -> str:
 
 
 def tally_text(findings) -> str:
-    """Running tally: counts by severity + confirmed."""
-    from collections import Counter
+    """Running tally: confirmed vulns vs leads vs hardening, never merged."""
     rows = list(findings or [])
-    counts = Counter(str(getattr(f, "severity", None) or
-                         (f.get("severity") if isinstance(f, dict) else "info")
-                         ).lower() for f in rows)
-    conf = sum(1 for f in rows
-               if (getattr(f, "confidence", None) or
-                   (f.get("confidence") if isinstance(f, dict) else "")) == "confirmed")
-    parts = [f"{SEV_ICON[s]} {counts[s]} {s}" for s in
-             ("critical", "high", "medium", "low", "info") if counts.get(s)]
-    return (f"{len(rows)} finding(s) so far ({conf} confirmed)"
-            + (" · " + " · ".join(parts) if parts else ""))
+    def cls_of(f):
+        cls = getattr(f, "classification", None) or (
+            f.get("classification") if isinstance(f, dict) else None)
+        if cls:
+            return str(cls).lower()
+        conf = getattr(f, "confidence", None) or (
+            f.get("confidence") if isinstance(f, dict) else "")
+        return ("confirmed" if conf == "confirmed"
+                else "hardening" if conf == "hardening" else "lead")
+    conf = sum(1 for f in rows if cls_of(f) == "confirmed")
+    leads = sum(1 for f in rows if cls_of(f) == "lead")
+    hard = sum(1 for f in rows if cls_of(f) == "hardening")
+    from collections import Counter
+    sev_counts = Counter(str(getattr(f, "severity", None) or
+                             (f.get("severity") if isinstance(f, dict) else "info")
+                             ).lower() for f in rows if cls_of(f) == "confirmed")
+    parts = [f"{SEV_ICON[s]} {sev_counts[s]} {s}" for s in
+             ("critical", "high", "medium", "low", "info") if sev_counts.get(s)]
+    head = f"{conf} confirmed vuln(s) so far"
+    if leads:
+        head += f" · {leads} lead(s) unverified"
+    if hard:
+        head += f" · {hard} hardening"
+    return head + (" · " + " · ".join(parts) if parts else "")
 
 
 def print_event(event: dict) -> None:

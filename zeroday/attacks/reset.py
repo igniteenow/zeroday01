@@ -79,7 +79,7 @@ class PasswordResetFlow(AttackModule):
             wrong_accepted = r_wrong is not None and r_wrong.status_code == 200 and \
                 "success" in (r_wrong.text or "").lower()
             if wrong_accepted:
-                findings.append(Finding(
+                findings.append(Finding(confidence="confirmed", 
                     title="Password reset accepts ANY answer (confirmed takeover)",
                     severity="critical",
                     category="identification-and-authentication",
@@ -106,7 +106,7 @@ class PasswordResetFlow(AttackModule):
                     r = ctx.client.post(reset_url, json=body)
                     if r is not None and r.status_code == 200 and \
                             "success" in (r.text or "").lower():
-                        findings.append(Finding(
+                        findings.append(Finding(confidence="confirmed", 
                             title=f"Password reset via common security answer (confirmed): "
                                   f"{question_email}",
                             severity="critical",

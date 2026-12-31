@@ -611,6 +611,7 @@ class AgentChat:
                     "title": redact(getattr(f, "title", "?")),
                     "endpoint": redact(getattr(f, "endpoint", "")),
                     "confidence": getattr(f, "confidence", "suspected"),
+                    "classification": getattr(f, "classification", ""),
                 })
         if rows:
             self.session.last_findings = rows
@@ -621,13 +622,20 @@ class AgentChat:
         if not rows:
             return ("No findings yet in this session. Say **hunt <url>** or "
                     "**audit <path>** and I'll go look.")
-        counts = Counter(str(r.get("severity", "info")).lower() for r in rows)
-        confirmed = sum(1 for r in rows if r.get("confidence") == "confirmed")
+        def _cls(r):
+            return r.get("classification") or (
+                "confirmed" if r.get("confidence") == "confirmed"
+                else "hardening" if r.get("confidence") == "hardening" else "lead")
+        counts = Counter(str(r.get("severity", "info")).lower()
+                         for r in rows if _cls(r) == "confirmed")
+        confirmed = sum(1 for r in rows if _cls(r) == "confirmed")
+        leads = sum(1 for r in rows if _cls(r) == "lead")
+        hardening = sum(1 for r in rows if _cls(r) == "hardening")
         order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
         ranked = sorted(rows, key=lambda r: order.get(
             str(r.get("severity", "info")).lower(), 9))
-        lines = [f"**{len(rows)} finding(s)** ({confirmed} confirmed with "
-                 f"evidence, {len(rows) - confirmed} suspected): " +
+        lines = [f"**{confirmed} confirmed vuln(s)** · {leads} lead(s) "
+                 f"unverified · {hardening} hardening: " +
                  " · ".join(f"{counts[s]} {s}" for s in
                             ("critical", "high", "medium", "low", "info")
                             if counts.get(s))]

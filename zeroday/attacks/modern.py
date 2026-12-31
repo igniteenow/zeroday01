@@ -141,7 +141,7 @@ class BlindSQLi(AttackModule):
                             e2 = _timed_get(ctx.client, url)
                             slow = min(e1, e2)
                             if slow >= SLEEP_SECONDS and (slow - baseline) >= DELAY_THRESHOLD:
-                                findings.append(Finding(
+                                findings.append(Finding(confidence="confirmed", 
                                     title="Blind SQL injection (time-based, confirmed)",
                                     severity="critical",
                                     category="sql-injection",
@@ -205,7 +205,7 @@ class GraphQLIntrospection(AttackModule):
             # A GET on the endpoint that returns a GraphQL landing page is also
             # a signal (graphiql).
             if any(m in resp.text for m in GRAPHQL_MARKERS):
-                findings.append(Finding(
+                findings.append(Finding(confidence="suspected", 
                     title="GraphQL introspection enabled (schema disclosure)",
                     severity="medium",
                     category="broken-access-control",

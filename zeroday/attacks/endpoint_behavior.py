@@ -87,32 +87,25 @@ class EndpointBehavior(AttackModule):
         base_status = baseline.status_code
         base_leaks = _leaks(baseline.text or "")
         authed = bool(getattr(getattr(ctx, "session", None), "authenticated", False))
+        anon: dict[bool, list] = {}
         for method in _METHODS:
             resp = _vary(ctx.client, url, method)
             if resp is None:
                 continue
             row[method] = {"status": resp.status_code, "length": len(resp.text or "")}
-            # Anonymous state change: 2xx on a write verb with no session.
+            # Anonymous state change: a 2xx alone proves nothing (generic
+            # 200 pages answer every verb). Confirmed only on state-change
+            # semantics (201/202/204) or an observable effect on re-GET
+            # (resource gone/changed); otherwise an unverified lead.
             if not authed and method in ("PUT", "PATCH", "DELETE") \
                     and 200 <= resp.status_code < 300 and base_status == 200:
-                findings.append(Finding(
-                    title=f"Anonymous {method} allowed on a live resource",
-                    severity="high",
-                    category="broken-access-control",
-                    endpoint=url,
-                    description=(
-                        f"{method} {url} returned {resp.status_code} with no "
-                        "authentication. State-changing verbs must require authz: "
-                        "any anonymous client can modify or delete this resource."
-                    ),
-                    remediation="Enforce authentication and per-object authorization "
-                                "on every state-changing verb.",
-                    evidence=Evidence(method=method, url=url, status=resp.status_code,
-                                      response_headers=dict(resp.headers),
-                                      response_body=resp.text),
-                    confidence="confirmed",
-                    tags=["endpoint-behavior", "access-control", "a01"],
-                ))
+                proven = resp.status_code in (201, 202, 204)
+                if not proven:
+                    after = ctx.client.get(url)
+                    proven = after is not None and (
+                        after.status_code != base_status
+                        or (after.text or "") != (baseline.text or ""))
+                anon.setdefault(proven, []).append((method, resp))
             # Method-based access control bypass.
             if base_status in (401, 403) and 200 <= resp.status_code < 300:
                 findings.append(Finding(
@@ -153,6 +146,31 @@ class EndpointBehavior(AttackModule):
                     confidence="confirmed",
                     tags=["endpoint-behavior", "info-leak"],
                 ))
+        for proven, hits in anon.items():
+            methods = "/".join(m for m, _ in hits)
+            method, resp = hits[0]
+            findings.append(Finding(
+                title=f"Anonymous {methods} allowed on a live resource"
+                      + ("" if proven else " (unverified)"),
+                severity="high" if proven else "medium",
+                category="broken-access-control",
+                endpoint=url,
+                description=(
+                    f"{methods} {url} returned {resp.status_code} with no "
+                    "authentication"
+                    + (" and an observable state change." if proven else
+                       " but no observable state change — verify manually "
+                       "before treating as a vulnerability.")
+                    + " State-changing verbs must require authz."
+                ),
+                remediation="Enforce authentication and per-object authorization "
+                            "on every state-changing verb.",
+                evidence=Evidence(method=method, url=url, status=resp.status_code,
+                                  response_headers=dict(resp.headers),
+                                  response_body=resp.text),
+                confidence="confirmed" if proven else "suspected",
+                tags=["endpoint-behavior", "access-control", "a01"],
+            ))
         # Hidden verbs via OPTIONS.
         opt = _vary(ctx.client, url, "OPTIONS")
         if opt is not None:
@@ -186,9 +204,14 @@ class EndpointBehavior(AttackModule):
         blocked = row.get("DELETE", {}).get("status")
         if blocked not in (401, 403, 405):
             return findings  # nothing to bypass
+        plain = _vary(ctx.client, url, "POST")
         for header in _OVERRIDE_HEADERS:
             resp = _vary(ctx.client, url, "POST", headers={header: "DELETE"})
-            if resp is not None and 200 <= resp.status_code < 300:
+            # Differential: plain POST must not answer identically, else
+            # the override header was simply ignored.
+            if resp is not None and 200 <= resp.status_code < 300 and not (
+                    plain is not None and plain.status_code == resp.status_code
+                    and (plain.text or "") == (resp.text or "")):
                 findings.append(Finding(
                     title=f"HTTP method override honored ({header})",
                     severity="medium",

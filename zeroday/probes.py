@@ -18,13 +18,15 @@ from .http_client import HttpClient
 # Security headers
 # ---------------------------------------------------------------------------
 
+# Missing hardening headers are observations, not vulnerabilities:
+# info severity, hardening classification, never high/medium.
 SECURITY_HEADERS = {
-    "Content-Security-Policy": ("high", "Content-Security-Policy (CSP) missing"),
-    "Strict-Transport-Security": ("medium", "HTTP Strict-Transport-Security (HSTS) missing"),
-    "X-Content-Type-Options": ("medium", "X-Content-Type-Options missing (MIME sniffing enabled)"),
-    "X-Frame-Options": ("medium", "X-Frame-Options missing (clickjacking)"),
-    "Referrer-Policy": ("low", "Referrer-Policy missing"),
-    "Permissions-Policy": ("low", "Permissions-Policy missing"),
+    "Content-Security-Policy": ("info", "Content-Security-Policy (CSP) missing"),
+    "Strict-Transport-Security": ("info", "HTTP Strict-Transport-Security (HSTS) missing"),
+    "X-Content-Type-Options": ("info", "X-Content-Type-Options missing (MIME sniffing enabled)"),
+    "X-Frame-Options": ("info", "X-Frame-Options missing (clickjacking)"),
+    "Referrer-Policy": ("info", "Referrer-Policy missing"),
+    "Permissions-Policy": ("info", "Permissions-Policy missing"),
     "X-XSS-Protection": ("info", "X-XSS-Protection missing (legacy)"),
 }
 
@@ -48,9 +50,10 @@ def probe_reflected_xss(client: HttpClient, surface: list[dict]) -> list[Finding
             if resp is None:
                 continue
             body = resp.text
-            if XSS_REFLECT_MARKER in body:
+            is_html = "html" in (resp.headers.get("Content-Type") or "").lower()
+            if XSS_REFLECT_MARKER in body and is_html:
                 findings.append(
-                    Finding(
+                    Finding(confidence="confirmed", 
                         title="Reflected XSS (confirmed reflection)",
                         severity="high",
                         category="xss",
@@ -69,7 +72,7 @@ def probe_reflected_xss(client: HttpClient, surface: list[dict]) -> list[Finding
                         tags=["xss", "reflected"],
                     )
                 )
-            elif XSS_CANARY in body:
+            elif XSS_CANARY in body or XSS_REFLECT_MARKER in body:
                 findings.append(
                     Finding(
                         title="Reflected input (XSS — suspected, needs context check)",
@@ -117,9 +120,17 @@ def probe_open_redirect(client: HttpClient, surface: list[dict]) -> list[Finding
                 continue
             if resp.status_code in (301, 302, 303, 307, 308):
                 loc = resp.headers.get("Location", "")
-                if REDIRECT_TARGET in loc:
+                # Proof: Location host is exactly the attacker host (not a
+                # substring of a same-site URL), and a benign control value
+                # does NOT also land there (param actually controls it).
+                if urlsplit(loc).hostname == "evil.example.com":
+                    control = client.get(
+                        f"{base}{sink['path']}?{urlencode({param: '/zd-benign-control'})}")
+                    if control is not None and urlsplit(
+                            control.headers.get("Location", "")).hostname == "evil.example.com":
+                        continue
                     findings.append(
-                        Finding(
+                        Finding(confidence="confirmed", 
                             title="Open redirect (confirmed)",
                             severity="medium",
                             category="open-redirect",
@@ -160,15 +171,19 @@ def probe_sqli(client: HttpClient, surface: list[dict]) -> list[Finding]:
     for sink in surface:
         params = list(sink["params"]) or ["q", "id"]
         for param in params:
+            control = client.get(
+                f"{base}{sink['path']}?{urlencode({param: 'zd-benign-control'})}")
+            control_text = control.text if control is not None else ""
             for payload in SQLI_PAYLOADS:
                 url = f"{base}{sink['path']}?{urlencode({param: payload})}"
                 resp = client.get(url)
                 if resp is None:
                     continue
                 for pattern in SQLI_ERRORS:
-                    if re.search(pattern, resp.text, re.I):
+                    if re.search(pattern, resp.text, re.I) and not re.search(
+                            pattern, control_text, re.I):
                         findings.append(
-                            Finding(
+                            Finding(confidence="confirmed", 
                                 title="SQL injection (error-based, confirmed)",
                                 severity="critical",
                                 category="sql-injection",
@@ -293,7 +308,7 @@ def probe_ssrf_surface(client: HttpClient, surface: list[dict]) -> list[Finding]
         full = f"{callback_url}/{t}" if (callback_url and t) else ""
         if hit:
             findings.append(
-                Finding(
+                Finding(confidence="confirmed", 
                     title="Server-side request forgery (confirmed via OOB callback)",
                     severity="critical",
                     category="ssrf",
@@ -324,7 +339,7 @@ def probe_ssrf_surface(client: HttpClient, surface: list[dict]) -> list[Finding]
                 findings.append(
                     Finding(
                         title="SSRF surface (URL-accepting parameter)",
-                        severity="medium",
+                        severity="info",
                         category="ssrf",
                         endpoint=f"{base}{sink['path']}",
                         description=(
@@ -377,15 +392,22 @@ def _ssrf_internal_sweep(client: HttpClient, base: str,
     path = sink["path"]
     url_for = lambda u: f"{base}{path}?{urlencode({param: u})}"
 
-    control = client.get(url_for(_SSRF_CONTROL))
-    if control is None:
-        control_sig = None
-    else:
-        control_sig = _resp_sig(control)
-        # The "closed" port answered — the endpoint ignores the URL or a
-        # proxy intercepts everything; a differential would be meaningless.
-        if _METADATA_MARKERS[0] not in (control.text or ""):
-            return None
+    # Two negative controls: a dead port and a nonexistent host. If the
+    # endpoint ignores the URL parameter, every response looks the same and
+    # no differential exists — that is the benign case and must yield
+    # nothing. Blind SSRF is confirmed only when an internal target answers
+    # materially differently from BOTH controls while the controls agree
+    # with each other (both failed fetches look alike).
+    controls = [client.get(url_for(_SSRF_CONTROL)),
+                client.get(url_for("http://nonexistent-zd-control.invalid/"))]
+    control_sigs = [_resp_sig(c) for c in controls if c is not None]
+    control_texts = [(c.text or "") for c in controls if c is not None]
+
+    def _differs(sig) -> bool:
+        if not control_sigs:
+            return False
+        return all(sig[0] != cs[0] or abs(sig[1] - cs[1]) > 60
+                   for cs in control_sigs)
 
     for probe_url, label in _SSRF_INTERNAL:
         resp = client.get(url_for(probe_url))
@@ -393,17 +415,17 @@ def _ssrf_internal_sweep(client: HttpClient, base: str,
             continue
         body = resp.text or ""
         marker = next((m for m in _METADATA_MARKERS if m in body), None)
-        if marker:
-            return Finding(
+        if marker and not any(marker in t for t in control_texts):
+            return Finding(confidence="confirmed",
                 title="SSRF — cloud instance metadata read (confirmed)",
                 severity="critical",
                 category="ssrf",
                 endpoint=f"{base}{path}",
                 description=(
                     f"Parameter `{param}` fetched the cloud metadata endpoint and the "
-                    f"response contains `{marker}` — the server reaches link-local "
-                    "infrastructure on our behalf. Instance identity and (on AWS) "
-                    "temporary IAM credentials are exposed."
+                    f"response contains `{marker}` (absent from negative controls) — "
+                    "the server reaches link-local infrastructure on our behalf. "
+                    "Instance identity and (on AWS) temporary IAM credentials are exposed."
                 ),
                 remediation="Block link-local/metadata ranges for server-side fetches; require IMDSv2 on AWS.",
                 evidence=Evidence(method="GET", url=f"{base}{path}?{urlencode({param: probe_url})}",
@@ -411,19 +433,18 @@ def _ssrf_internal_sweep(client: HttpClient, base: str,
                 tags=["ssrf", "metadata", "confirmed"],
             )
         sig = (resp.status_code, len(resp.text or ""))
-        # Materially different from the dead-port control: an internal service
-        # actually answered through the server-side fetcher.
-        if control_sig is None or sig[0] != control_sig[0] or abs(sig[1] - control_sig[1]) > 60:
-            return Finding(
+        if _differs(sig):
+            return Finding(confidence="confirmed",
                 title=f"SSRF — internal service reachable: {label} (confirmed, blind)",
                 severity="high",
                 category="ssrf",
                 endpoint=f"{base}{path}",
                 description=(
                     f"Parameter `{param}` produced a materially different response for "
-                    f"`{probe_url}` ({label}) than for a dead-port control — the server "
-                    "fetches internal addresses on our behalf, and the internal network "
-                    "can be mapped blind through this differential."
+                    f"`{probe_url}` ({label}) than for dead-port and nonexistent-host "
+                    "negative controls — the server fetches internal addresses on "
+                    "our behalf, and the internal network can be mapped blind "
+                    "through this differential."
                 ),
                 remediation="Allow-list schemes/hosts for any server-side fetch; block internal address ranges.",
                 evidence=Evidence(method="GET", url=f"{base}{path}?{urlencode({param: probe_url})}",
@@ -453,9 +474,9 @@ def probe_cookie_flags(client: HttpClient) -> list[Finding]:
             flags.append("SameSite missing")
         if flags:
             findings.append(
-                Finding(
+                Finding(confidence="suspected", 
                     title=f"Session cookie `{cookie.name}` misconfigured",
-                    severity="medium" if "HttpOnly" in flags or "SameSite" in flags else "high",
+                    severity="low",
                     category="misconfiguration",
                     endpoint=client.base_url + "/",
                     description=", ".join(flags) + ".",
@@ -484,7 +505,7 @@ def probe_http_methods(client: HttpClient) -> list[Finding]:
             dangerous = [m for m in methods if m.upper() in ("PUT", "DELETE", "TRACE", "PATCH")]
             if dangerous:
                 findings.append(
-                    Finding(
+                    Finding(confidence="suspected", 
                         title="Unsafe HTTP methods allowed",
                         severity="low",
                         category="misconfiguration",
@@ -501,7 +522,7 @@ def probe_http_methods(client: HttpClient) -> list[Finding]:
     t = client.request("TRACE", client.base_url + "/")
     if t is not None and t.status_code == 200:
         findings.append(
-            Finding(
+            Finding(confidence="suspected", 
                 title="TRACE method enabled (XST)",
                 severity="low",
                 category="misconfiguration",
@@ -534,14 +555,18 @@ def probe_path_traversal(client: HttpClient, surface: list[dict]) -> list[Findin
     for sink in surface:
         params = list(sink["params"]) or ["file", "path", "page", "include", "doc"]
         for param in params:
+            control = client.get(
+                f"{base}{sink['path']}?{urlencode({param: 'zd-benign-control.txt'})}")
+            control_text = control.text if control is not None else ""
             for payload in TRAVERSAL_PAYLOADS:
                 url = f"{base}{sink['path']}?{urlencode({param: payload})}"
                 resp = client.get(url)
                 if resp is None:
                     continue
-                if any(m in resp.text for m in TRAVERSAL_MARKERS):
+                if any(m in resp.text and m not in control_text
+                       for m in TRAVERSAL_MARKERS):
                     findings.append(
-                        Finding(
+                        Finding(confidence="confirmed", 
                             title="Path traversal / local file inclusion (confirmed)",
                             severity="critical",
                             category="path-traversal",
@@ -598,6 +623,13 @@ def probe_idor(client: HttpClient, endpoints: list[str]) -> list[Finding]:
                 neighbor_id = cand
                 break
         if neighbor is None:
+            continue
+        # Negative control: a nonexistent id must NOT also return a similar
+        # 200 — if it does, the endpoint serves a generic page for any id
+        # and adjacent-object 200s prove nothing.
+        ghost = client.get(f"{base}{stem}999999937")
+        if ghost is not None and ghost.status_code == 200 and \
+                abs(len(ghost.text) - len(baseline.text)) <= 60:
             continue
         bodies_differ = neighbor.text != baseline.text
         findings.append(
@@ -656,7 +688,7 @@ def probe_admin_access(client: HttpClient, endpoints: list[str]) -> list[Finding
         if re.search(r"password|<form|login", body, re.I):
             continue  # looks like a login form => gated
         findings.append(
-            Finding(
+            Finding(confidence="suspected", 
                 title="Administrative interface accessible without authentication",
                 severity="high",
                 category="broken-access-control",
@@ -691,14 +723,17 @@ TRACEBACK_MARKERS = (
 def probe_verbose_errors(client: HttpClient, surface: list[dict]) -> list[Finding]:
     findings: list[Finding] = []
     base = client.base_url.rstrip("/")
+    root = client.get(base + "/")
+    root_text = root.text.lower() if root is not None else ""
     for path in ERROR_PATHS:
         u = f"{base}/{path}"
         r = client.get(u)
         if r is None:
             continue
-        if any(m.lower() in r.text.lower() for m in TRACEBACK_MARKERS):
+        if any(m.lower() in r.text.lower() and m.lower() not in root_text
+               for m in TRACEBACK_MARKERS):
             findings.append(
-                Finding(
+                Finding(confidence="suspected", 
                     title="Verbose error / stack trace disclosure",
                     severity="medium",
                     category="information-disclosure",

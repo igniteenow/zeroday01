@@ -136,7 +136,10 @@ class AttackEngine:
             return []
         # A successful (re)run clears any prior transient error.
         self.errors.pop(name, None)
-        return result
+        # Central validation gate: no module output reaches the feed,
+        # tally, chains, or report uncalibrated.
+        from .validation import calibrate_all
+        return calibrate_all(result or [])
 
     def run(
         self,

@@ -62,7 +62,8 @@ class Finding:
     description: str
     remediation: str
     evidence: Evidence
-    confidence: str = "confirmed"  # confirmed | suspected
+    confidence: str = "suspected"  # confirmed | suspected | hardening — earned, never default
+    classification: str = ""  # confirmed | lead | hardening (set by validation gate)
     tags: list[str] = field(default_factory=list)
     poc: str = ""  # ready-to-run reproduction command (curl), filled if absent
     id: int = field(default_factory=itertools.count(1).__next__)
@@ -75,6 +76,7 @@ class Finding:
             "category": self.category,
             "endpoint": self.endpoint,
             "confidence": self.confidence,
+            "classification": self.classification,
             "description": self.description,
             "remediation": self.remediation,
             "tags": self.tags,

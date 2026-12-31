@@ -227,7 +227,7 @@ class BrokenAuthentication(AttackModule):
                     if login_resp is None:
                         continue
                     if weak_password_proven(reg_resp.status_code, login_resp.text):
-                        findings.append(Finding(
+                        findings.append(Finding(confidence="confirmed", 
                             title="Weak password policy accepted (confirmed)",
                             severity="high",
                             category="broken-authentication",
@@ -281,7 +281,7 @@ class BrokenAuthentication(AttackModule):
                     r = anon.post(reg_url, json=body)
                     if r is None or not registration_succeeded(r.status_code, r.text):
                         continue
-                    findings.append(Finding(
+                    findings.append(Finding(confidence="confirmed", 
                         title=title,
                         severity="high",
                         category="improper-input-validation",
@@ -310,7 +310,7 @@ class BrokenAuthentication(AttackModule):
                 hit = analyze_security_question(email, own_email, r.text)
                 if not hit:
                     continue
-                findings.append(Finding(
+                findings.append(Finding(confidence="confirmed", 
                     title=f"Security question exposed for account: {email}",
                     severity="high",
                     category="broken-authentication",
@@ -349,7 +349,7 @@ class BrokenAuthentication(AttackModule):
                 r2 = anon.post(login_url, json={**wrong, "email": missing})
                 if r1 is not None and r2 is not None and login_oracle_differs(
                         r1.status_code, r1.text, r2.status_code, r2.text):
-                    findings.append(Finding(
+                    findings.append(Finding(confidence="confirmed", 
                         title="Login user-enumeration oracle (confirmed)",
                         severity="medium",
                         category="broken-authentication",

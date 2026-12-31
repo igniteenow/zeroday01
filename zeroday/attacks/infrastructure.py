@@ -99,7 +99,7 @@ class SubdomainTakeover(AttackModule):
                     continue
                 for provider, sig in TAKEOVER_SIGNATURES:
                     if sig in r.text:
-                        findings.append(Finding(
+                        findings.append(Finding(confidence="confirmed", 
                             title=f"Subdomain takeover: {sub} ({provider})",
                             severity="high",
                             category="infrastructure",
@@ -235,7 +235,7 @@ class WebSocketSecurity(AttackModule):
             evil["Origin"] = "https://attacker.example"
             r2 = ctx.client.request("GET", url, headers=evil)
             if r2 is not None and r2.status_code == 101:
-                findings.append(Finding(
+                findings.append(Finding(confidence="suspected", 
                     title=f"WebSocket endpoint accepts any Origin (CSWSH): {path}",
                     severity="high",
                     category="websocket",
@@ -360,7 +360,7 @@ class CachePoisoning(AttackModule):
                 reflects_loc = value in r.headers.get("Location", "")
                 if reflects or reflects_loc:
                     cacheable = any(CACHE_MARKERS.match(h) for h in r.headers)
-                    findings.append(Finding(
+                    findings.append(Finding(confidence="suspected", 
                         title=f"Unkeyed header reflected in response: {header}",
                         severity="high" if cacheable else "medium",
                         category="cache-poisoning",
@@ -401,7 +401,7 @@ class CachePoisoning(AttackModule):
                 # A path-override header that changes the served content is an
                 # override primitive (and a cache-poisoning vector at the edge).
                 if body != base_body and r.status_code != baseline.status_code:
-                    findings.append(Finding(
+                    findings.append(Finding(confidence="suspected", 
                         title=f"Path override via {header}",
                         severity="medium",
                         category="cache-poisoning",

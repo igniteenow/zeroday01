@@ -61,14 +61,20 @@ class NoSQLInjection(AttackModule):
         for sink in ctx.surface:
             params = list(sink["params"]) or ["q", "id", "user"]
             for param in params:
+                # Negative control: error strings already present for a benign
+                # value are page furniture, not injection proof.
+                control = ctx.client.get(
+                    f"{base}{sink['path']}?{urlencode({param: 'zd-benign-control'})}")
+                control_text = control.text if control is not None else ""
                 for payload in NOSQL_PAYLOADS:
                     url = f"{base}{sink['path']}?{urlencode({param: payload})}"
                     resp = ctx.client.get(url)
                     if resp is None:
                         continue
                     for pattern in NOSQL_ERRORS:
-                        if re.search(pattern, resp.text, re.I):
-                            findings.append(Finding(
+                        if re.search(pattern, resp.text, re.I) and not re.search(
+                                pattern, control_text, re.I):
+                            findings.append(Finding(confidence="confirmed", 
                                 title="NoSQL injection (error-based, confirmed)",
                                 severity="critical",
                                 category="injection",
@@ -123,7 +129,7 @@ class SSTI(AttackModule):
                     # A unique 6+-digit marker avoids the "49" substring that
                     # collides with ordinary content in large responses.
                     if marker in resp.text and payload not in resp.text:
-                        findings.append(Finding(
+                        findings.append(Finding(confidence="confirmed", 
                             title="Server-side template injection (confirmed)",
                             severity="critical",
                             category="injection",
@@ -179,7 +185,7 @@ class CommandInjection(AttackModule):
                     if resp is None:
                         continue
                     if CMD_CANARY in resp.text:
-                        findings.append(Finding(
+                        findings.append(Finding(confidence="confirmed", 
                             title="OS command injection (confirmed)",
                             severity="critical",
                             category="injection",
@@ -222,12 +228,24 @@ class XXE(AttackModule):
         # Probe endpoints that plausibly accept XML, plus common XML sinks.
         targets = {f"{base}{s['path']}" for s in ctx.surface}
         targets.add(base)
+        benign = ('<?xml version="1.0"?><root><x>zd-benign-control</x></root>')
+        nonexistent = ('<?xml version="1.0"?><!DOCTYPE r [<!ENTITY xxe SYSTEM '
+                       '"file:///nonexistent-zd-control-9f3">]><root><x>&xxe;</x></root>')
         for url in targets:
             resp = ctx.client.post(url, data=XXE_BODY, headers={"Content-Type": "application/xml"})
             if resp is None:
                 continue
-            if any(m in resp.text for m in XXE_MARKERS):
-                findings.append(Finding(
+            markers = [m for m in XXE_MARKERS if m in resp.text]
+            if markers:
+                # Differential proof: marker must be absent from both
+                # negative controls, else it is page furniture.
+                controls = [ctx.client.post(url, data=c,
+                                            headers={"Content-Type": "application/xml"})
+                            for c in (benign, nonexistent)]
+                if any(c is not None and any(m in c.text for m in markers)
+                       for c in controls):
+                    continue
+                findings.append(Finding(confidence="confirmed", 
                     title="XML external entity injection (confirmed)",
                     severity="critical",
                     category="injection",
@@ -274,7 +292,7 @@ class CRLF(AttackModule):
                 if resp is None:
                     continue
                 if CRLF_INJECTED_HEADER.lower() in {k.lower() for k in resp.headers}:
-                    findings.append(Finding(
+                    findings.append(Finding(confidence="confirmed", 
                         title="CRLF / HTTP header injection (confirmed)",
                         severity="medium",
                         category="injection",
@@ -314,7 +332,7 @@ class HostHeader(AttackModule):
             if resp is None:
                 continue
             if HOST_CANARY in resp.text:
-                findings.append(Finding(
+                findings.append(Finding(confidence="suspected", 
                     title="Host-header injection / poisoning (confirmed)",
                     severity="medium",
                     category="misconfiguration",
@@ -393,7 +411,7 @@ class JsonSQLi(AttackModule):
                     continue
                 status, headers, text = r
                 if self._is_success(status, text) and not self._is_error(status, text):
-                    findings.append(Finding(
+                    findings.append(Finding(confidence="confirmed", 
                         title="SQL injection — authentication bypass (JSON, confirmed)",
                         severity="critical",
                         category="sql-injection",

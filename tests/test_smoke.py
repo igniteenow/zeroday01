@@ -55,7 +55,8 @@ def test_report_roundtrip():
     f = [_finding("x", "high")]
     info = {"tech": ["Server: x"], "waf": [], "toolchain": {}, "endpoints": [], "surface": []}
     j = json.loads(to_json(f, info, "http://x"))
-    assert j["summary"]["high"] == 1
+    # Unproven finding: lead, not counted in confirmed severity summary.
+    assert j["summary"]["high"] == 0 and j["summary"]["_leads"] == 1
     md = to_markdown(f, info, "http://x")
-    assert "## Findings" in md
+    assert "## Leads" in md and "## Confirmed vulnerabilities" in md
     assert "## Toolchain" in md

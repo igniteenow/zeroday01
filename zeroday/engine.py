@@ -275,7 +275,9 @@ class ReasoningEngine:
         ctx = {
             "target": target,
             "findings": [
-                {"title": f.title, "severity": f.severity, "endpoint": f.endpoint, "category": f.category}
+                {"title": f.title, "severity": f.severity, "endpoint": f.endpoint,
+                 "category": f.category,
+                 "classification": getattr(f, "classification", "lead")}
                 for f in (findings or [])[:30]
             ],
             "endpoints": (info.get("endpoints") or [])[:80],
@@ -288,7 +290,9 @@ class ReasoningEngine:
             "each {\"attack_class\", \"endpoint\", \"param\", \"confidence\", \"rationale\"}. "
             "\"attack_class\" MUST be one of: " + ", ".join(sorted(known)) + ". "
             "Each pivot must name a SPECIFIC endpoint (and a parameter where relevant) "
-            "suggested by a finding — do not restate broad hypotheses."
+            "suggested by a finding — do not restate broad hypotheses. "
+            "Findings classified lead/hardening are NOT vulnerabilities; "
+            "pivot to verify or dismiss them, never to escalate them as proven."
         )
         text = self.llm.complete(system, json.dumps(ctx, indent=2), temperature=0.2, max_tokens=1200)
         data = self.llm.parse_json(text)

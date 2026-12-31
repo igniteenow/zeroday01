@@ -18,10 +18,25 @@ SEVERITY_COLOR = {
 
 
 def _summary(findings: list[Finding]) -> dict:
+    """Severity counts over CONFIRMED vulnerabilities only; leads and
+    hardening are counted separately and never inflate the headline."""
+    from .validation import calibrate_all, counts as gate_counts
+    calibrate_all(findings)
     counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
     for f in findings:
-        counts[f.severity] = counts.get(f.severity, 0) + 1
+        if f.classification == "confirmed":
+            counts[f.severity] = counts.get(f.severity, 0) + 1
+    counts.update({f"_{k}": v for k, v in gate_counts(findings).items()})
     return counts
+
+
+def _exec_line(findings: list[Finding]) -> str:
+    from .validation import counts as gate_counts
+    c = gate_counts(findings)
+    return (f"{c['confirmed']} confirmed vulnerability(ies) with demonstrated "
+            f"impact; {c['leads']} unverified lead(s) requiring manual "
+            f"confirmation; {c['hardening']} hardening observation(s). "
+            "Only confirmed findings are vulnerabilities.")
 
 
 def _toolchain_lines(info: dict) -> list[str]:
@@ -204,7 +219,8 @@ def to_json(findings: list[Finding], info: dict, target: str) -> str:
         "target": target,
         "generated": datetime.now(timezone.utc).isoformat(),
         "summary": _summary(findings),
-        "executive_summary": info.get("executive_summary", ""),
+        "executive_summary": _exec_line(findings) + (
+            (" " + info["executive_summary"]) if info.get("executive_summary") else ""),
         "recon": info,
         "findings": [f.as_dict() for f in sort_findings(findings)],
     }
@@ -216,8 +232,11 @@ def to_markdown(findings: list[Finding], info: dict, target: str) -> str:
     s = _summary(findings)
     lines.append(
         "## Summary\n\n"
+        f"**{_exec_line(findings)}**\n\n"
+        "Confirmed vulnerabilities by severity:\n\n"
         f"| Severity | Count |\n|---|---|\n"
-        + "".join(f"| {k} | {v} |\n" for k, v in s.items())
+        + "".join(f"| {k} | {v} |\n" for k, v in s.items()
+                  if not k.startswith("_"))
     )
     if info.get("executive_summary"):
         lines.append("\n## Executive summary\n\n" + info["executive_summary"])
@@ -237,15 +256,26 @@ def to_markdown(findings: list[Finding], info: dict, target: str) -> str:
         lines.append("\n## TLS certificate\n\n- Subject: " + str(info["tls"].get("subject", "")))
         lines.append("- Issuer: " + str(info["tls"].get("issuer", "")))
         lines.append("- SANs: " + ", ".join(info["tls"].get("sans", [])))
-    lines.append("\n## Findings\n")
-    for f in sort_findings(findings):
-        lines.append(f"### [{f.severity.upper()}] {f.title}")
-        lines.append(f"- **Category:** {f.category}  \n- **Endpoint:** `{f.endpoint}`  \n- **Confidence:** {f.confidence}")
-        lines.append(f"- **Description:** {f.description}")
-        lines.append(f"- **Remediation:** {f.remediation}")
-        if f.poc:
-            lines.append(f"- **Reproduce:** `{f.poc}`")
-        lines.append("")
+    from .validation import calibrate_all
+    calibrate_all(findings)
+    sections = [
+        ("confirmed", "## Confirmed vulnerabilities (demonstrated impact)"),
+        ("lead", "## Leads — unverified, manual confirmation required"),
+        ("hardening", "## Hardening observations (not vulnerabilities)"),
+    ]
+    for cls, heading in sections:
+        group = [f for f in sort_findings(findings) if f.classification == cls]
+        lines.append(f"\n{heading}\n")
+        if not group:
+            lines.append("_None._\n")
+        for f in group:
+            lines.append(f"### [{f.severity.upper()}] {f.title}")
+            lines.append(f"- **Category:** {f.category}  \n- **Endpoint:** `{f.endpoint}`  \n- **Confidence:** {f.confidence}")
+            lines.append(f"- **Description:** {f.description}")
+            lines.append(f"- **Remediation:** {f.remediation}")
+            if f.poc and cls == "confirmed":
+                lines.append(f"- **Reproduce:** `{f.poc}`")
+            lines.append("")
     return "\n".join(lines)
 
 
@@ -300,11 +330,16 @@ def to_html(findings: list[Finding], info: dict, target: str) -> str:
             """
         )
     summary_cells = "".join(
-        f'<div class="cell"><b>{html.escape(str(k))}</b><br>{html.escape(str(v))}</div>' for k, v in s.items()
+        f'<div class="cell"><b>{html.escape(str(k))}</b><br>{html.escape(str(v))}</div>'
+        for k, v in s.items() if not str(k).startswith("_")
+    ) + "".join(
+        f'<div class="cell"><b>{html.escape(str(k)[1:])}</b><br>{html.escape(str(v))}</div>'
+        for k, v in s.items() if str(k).startswith("_")
     )
     tech = ", ".join(sorted(set(info.get("tech", [])))) or "—"
     waf = ", ".join(sorted(set(info.get("waf", [])))) or "—"
-    exec_summary = html.escape(info.get("executive_summary", "") or "—")
+    exec_summary = html.escape(_exec_line(findings) + (
+        (" " + info["executive_summary"]) if info.get("executive_summary") else ""))
     return f"""<!doctype html>
 <html><head><meta charset="utf-8"><title>zeroday — {html.escape(target)}</title>
 <style>

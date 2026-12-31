@@ -125,7 +125,7 @@ def test_verify_findings_never_replays_out_of_scope(tmp_path, monkeypatch):
 
     agent = _agent(tmp_path)
     agent.findings.append(Finding(
-        title="forged module evidence", severity="high", category="x",
+        title="forged module evidence", severity="high", category="x", confidence="confirmed",
         endpoint="/latest/meta-data", description="d", remediation="r",
         evidence=Evidence(method="GET", url="http://169.254.169.254/latest/meta-data",
                           status=200, response_body="iam")))
