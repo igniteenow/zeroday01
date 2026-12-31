@@ -1400,6 +1400,25 @@ class PentestAgent:
                 print(f"    [auth] logged in with operator credentials as {user}")
             else:
                 print("    [auth] operator credentials rejected by every login shape")
+        # Re-auth on 401 (token expiry mid-hunt) + plain-English auth
+        # guidance in chat: no session must say what to hand over.
+        if self.session is not None:
+            try:
+                self.client.set_reauth_callback(
+                    self.session.reauthenticate)
+            except Exception:
+                pass
+        try:
+            from .session import auth_guidance, detect_auth_surface
+            self.info["auth_surface"] = detect_auth_surface(surface,
+                                                            endpoints)
+            guidance = auth_guidance(
+                self.session, surface, endpoints,
+                operator_creds=bool(self.auth_creds))
+            self.info["auth_guidance"] = guidance
+            self._narrate(guidance, label="auth")
+        except Exception:
+            pass
         # Planner: an authenticated session arms an identity-diff
         # intent — but only when operator identities are configured
         # to diff against (otherwise it would block every hunt).

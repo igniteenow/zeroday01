@@ -225,6 +225,8 @@ class HttpClient:
         # retry with these headers appended (the "read error → fix → retry"
         # step of an authenticated multi-step flow).
         self._auth_headers: dict[str, str] = {}
+        self._reauth_callback = None
+        self._reauth_lock = threading.Lock()
         # Noise governor + budget (phase 6). Default governor derives
         # from the legacy spacing: rate_limit=0.15s -> ~6.7 req/s.
         # rate_limit=0 disables throttling (timing probes rely on it).
@@ -243,6 +245,13 @@ class HttpClient:
     def set_auth_headers(self, headers: dict[str, str]) -> None:
         """Attach authenticated-session headers for automatic 401/403 retry."""
         self._auth_headers = dict(headers or {})
+
+    def set_reauth_callback(self, callback) -> None:
+        """callback() -> fresh auth headers after a 401 (token expiry).
+
+        Called at most once per rejected request, under a lock so
+        parallel workers don't stampede the login endpoint."""
+        self._reauth_callback = callback
 
     def _throttle(self, url: str = "") -> None:
         """Governor gate. ``rate_limit == 0`` is the documented internal
@@ -272,6 +281,7 @@ class HttpClient:
         except Exception:
             pass
         twin._auth_headers = dict(self._auth_headers)
+        twin._reauth_callback = self._reauth_callback
         return twin
 
     def _record(
@@ -473,9 +483,27 @@ class HttpClient:
         # hold a session, and we did not already send its auth, retry once with
         # the auth headers merged in. Both attempts are recorded.
         auth = self._auth_headers
+        if retry_auth and resp is not None and \
+                resp.status_code in (401, 403) and \
+                self._reauth_callback is not None:
+            # Token may have expired mid-hunt: re-login once, then the
+            # retry below uses the fresh headers.
+            already = any(k.lower() in {kk.lower() for kk in merged}
+                          for k in auth) if auth else False
+            if True:  # expired or absent: refresh once
+                try:
+                    with self._reauth_lock:
+                        fresh = self._reauth_callback() or {}
+                    if fresh:
+                        self._auth_headers = dict(fresh)
+                        auth = self._auth_headers
+                except Exception:
+                    pass
         if retry_auth and auth:
             already_authed = any(k.lower() in {kk.lower() for kk in merged} for k in auth)
-            if (resp is not None and resp.status_code in (401, 403) and not already_authed):
+            if (resp is not None and resp.status_code in (401, 403)
+                    and (not already_authed
+                         or any(merged.get(k) != v for k, v in auth.items()))):
                 merged2 = {**merged, **auth}
                 if self.budget is not None:
                     self.budget.consume_request()

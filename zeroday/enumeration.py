@@ -96,11 +96,32 @@ def extract_input_surface(body: str, base_url: str) -> list[dict]:
             continue
         method = (form.get("method") or "get").upper()
         params: list[str] = []
+        hidden: list[str] = []
         for inp in form.find_all(["input", "select", "textarea"]):
-            name = inp.get("name")
+            name = inp.get("name") or inp.get("id")
             if name:
                 params.append(name)
-        surface.append({"method": method, "path": urlsplit(url).path or "/", "params": params})
+                if (inp.get("type") or "").lower() == "hidden":
+                    hidden.append(name)
+        row = {"method": method, "path": urlsplit(url).path or "/",
+               "params": list(dict.fromkeys(params)), "source": "form"}
+        if hidden:
+            row["hidden_params"] = hidden
+        if "json" in (form.get("enctype") or "").lower():
+            row["body"] = "json"
+        surface.append(row)
+
+    # Standalone inputs outside any form (SPA search boxes etc.).
+    form_inputs = {id(i) for f in soup.find_all("form")
+                   for i in f.find_all(["input", "select", "textarea"])}
+    loose = [i.get("name") or i.get("id")
+             for i in soup.find_all(["input", "select", "textarea"])
+             if id(i) not in form_inputs and (i.get("name") or i.get("id"))]
+    if loose:
+        surface.append({"method": "GET",
+                        "path": urlsplit(base_url).path or "/",
+                        "params": list(dict.fromkeys(loose)),
+                        "source": "loose-input"})
 
     for a in soup.find_all("a"):
         href = a.get("href") or ""
@@ -172,6 +193,190 @@ def guess_api_surface(paths: set[str]) -> list[dict]:
     return surface
 
 
+# --------------------------------------------------------------------------- #
+# JS bundle mining (phase 4): routes, API calls, params, secret shapes
+# --------------------------------------------------------------------------- #
+# Ahmi's hunt: 67 endpoints, 0 input surface, no auth session. The input
+# surface of a modern app lives in its JS bundle — fetch/axios calls with
+# methods and JSON body keys, template-literal path params, SPA routes —
+# not in HTML forms. Mining only "/api/..." substrings and guessing
+# params missed exactly that.
+
+_STATIC_EXT = re.compile(
+    r"\.(?:js|mjs|css|png|jpe?g|gif|svg|ico|woff2?|ttf|map|mp4|webp)$", re.I)
+_PATH_OK = re.compile(r"^/[A-Za-z0-9_.\-~!$&'()*+,;=:@%/{}$:]*$")
+_SECRET_ASSIGN = re.compile(
+    r"(?i)\b(api[_-]?key|client[_-]?secret|access[_-]?token|"
+    r"refresh[_-]?token|private[_-]?key|secret|password)\b\s*[:=]\s*"
+    r"[\"'`]([^\"'`\s]{8,})[\"'`]")
+_SECRET_SHAPES = [
+    ("aws-access-key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\."
+                       r"[A-Za-z0-9_-]{5,}\b")),
+    ("private-key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?"
+                               r"PRIVATE KEY-----")),
+    ("stripe-live-key", re.compile(r"\b[sp]k_live_[A-Za-z0-9]{16,}\b")),
+]
+_PLACEHOLDER = re.compile(
+    r"(?i)example|placeholder|your[-_]|changeme|xxxx|test|dummy|sample|"
+    r"redacted|\$\{|process\.env|import\.meta")
+
+
+def _normalize_bundle_path(raw: str) -> tuple[str, list[str]] | None:
+    """Bundle string -> (path, params) or None if not a route/API path.
+
+    Template segments (``${id}``, ``:id``, ``{id}``) become ``{id}``
+    path params; query strings contribute param names.
+    """
+    p = (raw or "").strip().strip("\"'`")
+    if not p.startswith("/") or p.startswith("//") or len(p) < 2:
+        return None
+    if _STATIC_EXT.search(p.split("?")[0]):
+        return None
+    if any(c in p for c in " <>\\^|"):
+        return None
+    params: list[str] = []
+    if "?" in p:
+        p, query = p.split("?", 1)
+        for kv in query.split("&"):
+            name = kv.split("=", 1)[0].strip()
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+                params.append(name)
+    # ${expr} / ${user.id} -> {id}; :id and {id} stay named params.
+    def _tmpl(m):
+        expr = m.group(1)
+        name = re.split(r"[.\[\]]", expr.strip())[-1] or "id"
+        name = re.sub(r"[^A-Za-z0-9_]", "", name) or "id"
+        params.append(name)
+        return "{" + name + "}"
+    p = re.sub(r"\$\{([^}]+)\}", _tmpl, p)
+    p = re.sub(r"/:([A-Za-z_][A-Za-z0-9_]*)",
+               lambda m: (params.append(m.group(1)),
+                          "/{" + m.group(1) + "}")[1], p)
+    for m in re.finditer(r"\{([A-Za-z_][A-Za-z0-9_]*)\}", p):
+        if m.group(1) not in params:
+            params.append(m.group(1))
+    p = p.rstrip("/.,;:)") or "/"
+    if not _PATH_OK.match(p) or p in ("/", "/api", "/rest"):
+        # Bare prefixes carry no input; keep only if params exist.
+        if not params:
+            return None
+    if re.search(r"/(node_modules|webpack|__webpack|static/js|assets)/", p):
+        return None
+    return p, list(dict.fromkeys(params))
+
+
+def _object_keys(snippet: str) -> list[str]:
+    """Top-level-ish keys of a JS object literal snippet (body/params)."""
+    keys = []
+    for m in re.finditer(
+            r"(?:^|(?<=[{,]))\s*[\"']?([A-Za-z_$][A-Za-z0-9_$]*)"
+            r"[\"']?\s*(?=[:},])",
+            snippet or ""):
+        k = m.group(1)
+        if k not in ("method", "headers", "params",
+                     "Content-Type", "Authorization") and k not in keys:
+            keys.append(k)
+    return keys[:16]
+
+
+def mine_js_bundle(text: str) -> dict:
+    """Mine one JS bundle: API surface, SPA routes, secret shapes.
+
+    Returns {"surface": [rows], "routes": [paths],
+    "secrets": [{"kind", "redacted"}]}. Secret VALUES never leave this
+    function — only kind + length, redacted.
+    """
+    body = text or ""
+    rows: dict[tuple, dict] = {}
+
+    def add(method: str, raw_path: str, params=(), source="bundle"):
+        norm = _normalize_bundle_path(raw_path)
+        if norm is None:
+            return
+        path, path_params = norm
+        key = (method.upper(), path)
+        row = rows.setdefault(key, {"method": method.upper(), "path": path,
+                                    "params": [], "source": source})
+        for p in list(path_params) + list(params):
+            if p and p not in row["params"]:
+                row["params"].append(p)
+
+    # fetch(url, {method, body: JSON.stringify({keys})}) / fetch(url)
+    for m in re.finditer(
+            r"fetch\s*\(\s*[\"'`]([^\"'`]+)[\"'`]([^)]{0,400})\)", body):
+        url, opts = m.group(1), m.group(2)
+        method_m = re.search(r"method\s*:\s*[\"'`](\w+)[\"'`]", opts, re.I)
+        method = method_m.group(1).upper() if method_m else "GET"
+        params = []
+        body_m = re.search(r"JSON\.stringify\s*\(\s*\{([^}]*)\}", opts)
+        if body_m:
+            params = _object_keys("{" + body_m.group(1) + "}")
+        add(method, url, params, "bundle-fetch")
+    # axios.get/post/put/patch/delete(url, {keys} | {params:{keys}})
+    for m in re.finditer(
+            r"axios\.(get|post|put|patch|delete)\s*\(\s*[\"'`]([^\"'`]+)"
+            r"[\"'`]([^)]{0,400})\)", body, re.I):
+        params = _object_keys(m.group(3))
+        add(m.group(1), m.group(2), params, "bundle-axios")
+    # $.ajax({url, method/type, data:{keys}}) and http.get/post (Angular)
+    for m in re.finditer(
+            r"(?:\$\.ajax|http\.(?:get|post|put|patch|delete))\s*\(\s*"
+            r"(?:[\"'`]([^\"'`]+)[\"'`]([^)]{0,400})\)|\{([^}]{0,500})\})",
+            body, re.I):
+        if m.group(1):
+            verb = re.search(r"http\.(\w+)", m.group(0), re.I)
+            add(verb.group(1) if verb else "GET", m.group(1),
+                _object_keys(m.group(2) or ""), "bundle-http")
+        else:
+            blob = m.group(3) or ""
+            url_m = re.search(r"url\s*:\s*[\"'`]([^\"'`]+)[\"'`]", blob)
+            meth_m = re.search(r"(?:method|type)\s*:\s*[\"'`](\w+)[\"'`]",
+                               blob, re.I)
+            if url_m:
+                add(meth_m.group(1) if meth_m else "GET", url_m.group(1),
+                    _object_keys(blob), "bundle-ajax")
+    # Generic API path literals (existing extractor) with guessed params,
+    # merged under the precise rows above.
+    for path in extract_api_paths(body):
+        for row in guess_api_surface({path}):
+            add(row["method"], row["path"], row["params"], "bundle-path")
+    # SPA routes: path: '/dashboard/:id', <Route path=...>, navigate('/x')
+    routes: list[str] = []
+    for pat in (r"path\s*:\s*[\"'`]([^\"'`]+)[\"'`]",
+                r"<Route[^>]*\bpath\s*=\s*[\"'`]([^\"'`]+)[\"'`]",
+                r"(?:navigate|push|replace)\s*\(\s*[\"'`]([^\"'`]+)[\"'`]"):
+        for m in re.finditer(pat, body):
+            norm = _normalize_bundle_path(
+                m.group(1) if m.group(1).startswith("/")
+                else "/" + m.group(1))
+            if norm and norm[0] not in routes:
+                routes.append(norm[0])
+                if norm[1]:  # route params are input surface too
+                    add("GET", norm[0], norm[1], "spa-route")
+    # Secret-shaped strings: kind + length only, value redacted here.
+    secrets: list[dict] = []
+    seen_kinds: set[str] = set()
+    for m in _SECRET_ASSIGN.finditer(body):
+        value = m.group(2)
+        if _PLACEHOLDER.search(value):
+            continue
+        kind = m.group(1).lower().replace("-", "_")
+        if kind not in seen_kinds:
+            seen_kinds.add(kind)
+            secrets.append({"kind": kind,
+                            "redacted": f"[redacted len={len(value)}]"})
+    for kind, rx in _SECRET_SHAPES:
+        m = rx.search(body)
+        if m and kind not in seen_kinds:
+            seen_kinds.add(kind)
+            secrets.append({"kind": kind,
+                            "redacted": f"[redacted len={len(m.group(0))}]"})
+    return {"surface": sorted(rows.values(),
+                              key=lambda r: (r["path"], r["method"])),
+            "routes": routes, "secrets": secrets}
+
+
 def _same_origin_scripts(html_body: str, base_url: str) -> list[str]:
     """Same-origin <script src> URLs from a page (bundle + sourcemap inputs)."""
     base_netloc = urlsplit(base_url).netloc
@@ -186,14 +391,19 @@ def _same_origin_scripts(html_body: str, base_url: str) -> list[str]:
     return scripts
 
 
-def discover_api_surface(client: HttpClient, base_url: str, html_body: str, max_bundles: int = 12) -> list[dict]:
-    """Fetch same-origin JS bundles and recover the app's REST/API endpoints.
+def discover_bundle_surface(client: HttpClient, base_url: str,
+                            html_body: str, max_bundles: int = 12):
+    """Fetch same-origin JS bundles and mine the real input surface.
 
-    Returns a surface list (method/path/params) ready to feed the attack
-    battery. Never leaves the target origin. Capped to bound cost.
+    Returns (findings, surface, info): surface rows carry method/path/
+    params/source from fetch/axios calls, template path params, SPA
+    routes and API literals; secret-shaped strings become ONE grouped
+    lead with values redacted. Never leaves the target origin.
     """
     scripts = _same_origin_scripts(html_body, base_url)
-    paths: set[str] = set()
+    rows: dict[tuple, dict] = {}
+    routes: list[str] = []
+    secrets: list[dict] = []
     fetched = 0
     for su in scripts:
         if fetched >= max_bundles:
@@ -202,17 +412,55 @@ def discover_api_surface(client: HttpClient, base_url: str, html_body: str, max_
         if r is None:
             continue
         fetched += 1
-        # Only JS-like content. Scan the whole bundle: minified Angular/React
-        # bundles are multi-MB and the API paths live near the end, so a small
-        # window here would silently drop most of the attack surface.
         ctype = r.headers.get("Content-Type", "")
-        if "javascript" in ctype or "text/plain" in ctype or su.endswith(".js") or su.endswith(".mjs"):
-            paths |= extract_api_paths(r.text)
-    return guess_api_surface(paths)
+        if not ("javascript" in ctype or "text/plain" in ctype
+                or su.endswith((".js", ".mjs"))):
+            continue
+        mined = mine_js_bundle(r.text)
+        for row in mined["surface"]:
+            key = (row["method"], row["path"])
+            existing = rows.setdefault(key, dict(row, params=[]))
+            for param in row["params"]:
+                if param not in existing["params"]:
+                    existing["params"].append(param)
+        for route in mined["routes"]:
+            if route not in routes:
+                routes.append(route)
+        for secret in mined["secrets"]:
+            if secret["kind"] not in {x["kind"] for x in secrets}:
+                secrets.append(secret)
+    findings: list[Finding] = []
+    if secrets:
+        kinds = ", ".join(f"{x['kind']} {x['redacted']}" for x in secrets)
+        findings.append(Finding(
+            confidence="suspected",
+            title=(f"Secret-shaped value in JS bundle "
+                   f"({len(secrets)} grouped, redacted)"),
+            severity="medium", category="information-disclosure",
+            endpoint=base_url,
+            description=(f"Client bundle contains secret-shaped "
+                         f"assignment(s): {kinds}. Values are redacted "
+                         "in this report; verify whether they are live "
+                         "credentials or public client identifiers."),
+            remediation=("Move secrets server-side; rotate anything live "
+                         "that shipped in a client bundle."),
+            evidence=Evidence(method="GET", url=base_url, status=200,
+                              response_headers={},
+                              response_body=kinds),
+            tags=["secret-shaped", "js-bundle", "client-side"]))
+    info = {"bundles_fetched": fetched, "spa_routes": routes,
+            "secret_kinds": [x["kind"] for x in secrets]}
+    return findings, sorted(rows.values(),
+                            key=lambda r: (r["path"], r["method"])), info
 
 
-# ---------------------------------------------------------------------------
-# OpenAPI / Swagger / API-documentation discovery
+def discover_api_surface(client: HttpClient, base_url: str, html_body: str, max_bundles: int = 12) -> list[dict]:
+    """Surface-only bundle discovery (compat wrapper)."""
+    _findings, surface, _info = discover_bundle_surface(
+        client, base_url, html_body, max_bundles=max_bundles)
+    return surface
+
+
 # ---------------------------------------------------------------------------
 
 # Locations where an OpenAPI 2/3 spec (or Swagger UI) is commonly served. We
@@ -336,44 +584,77 @@ def _resolve_ref(spec: dict, ref: str) -> dict | None:
     return node if isinstance(node, dict) else None
 
 
+def _schema_params(spec: dict, schema, depth: int = 0) -> list[str]:
+    """Field names from a JSON/form schema: properties, $ref, allOf/
+    oneOf/anyOf composition, nested object properties (bounded)."""
+    if not isinstance(schema, dict) or depth > 3:
+        return []
+    if "$ref" in schema:
+        schema = _resolve_ref(spec, schema.get("$ref")) or {}
+    params: list[str] = []
+    props = schema.get("properties") or {}
+    if isinstance(props, dict):
+        for name, sub in props.items():
+            params.append(str(name))
+            params.extend(_schema_params(spec, sub, depth + 1))
+    for combiner in ("allOf", "oneOf", "anyOf"):
+        for sub in schema.get(combiner) or []:
+            params.extend(_schema_params(spec, sub, depth + 1))
+    items = schema.get("items")
+    if isinstance(items, dict):
+        params.extend(_schema_params(spec, items, depth + 1))
+    return list(dict.fromkeys(params))
+
+
 def _surface_from_openapi(spec: dict, base_url: str) -> list[dict]:
     """Extract (method, path, params, needs_auth) sinks from an OpenAPI spec.
 
-    Params include *body/request-body field names* (e.g. ``orderLinesData``), so
-    downstream modules can target the exact field instead of guessing.
+    Params include path/query/header parameters (path-level and
+    operation-level, ``$ref``-resolved) and *body field names* from
+    JSON, form-urlencoded and multipart request bodies — exact fields
+    for downstream modules instead of guesses.
     """
     servers = _collect_servers(spec, base_url)
     surface: list[dict] = []
     security_global = bool(spec.get("security"))
+
+    def param_names(raw_params) -> list[str]:
+        names = []
+        for p in raw_params or []:
+            if isinstance(p, dict) and "$ref" in p:
+                p = _resolve_ref(spec, p.get("$ref")) or {}
+            if isinstance(p, dict) and p.get("name"):
+                names.append(str(p["name"]))
+                # Swagger 2.0 body parameter carries a schema.
+                names.extend(_schema_params(spec, p.get("schema") or {}))
+        return names
+
     for path, item in (spec.get("paths") or {}).items():
         if not isinstance(item, dict):
             continue
+        path_params = param_names(item.get("parameters"))
+        # Template params in the path itself ({id}) are input surface.
+        template_params = re.findall(r"\{([A-Za-z_][A-Za-z0-9_]*)\}", path)
         for method, op in item.items():
             if method.upper() not in ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"):
                 continue
             if not isinstance(op, dict):
                 continue
-            params: list[str] = []
-            for p in op.get("parameters") or []:
-                name = p.get("name") if isinstance(p, dict) else None
-                if name:
-                    params.append(name)
-            # Body field names from the requestBody schema (JSON bodies),
-            # resolving `$ref` into components/schemas when the schema is
-            # referenced rather than inlined.
+            params = list(dict.fromkeys(
+                template_params + path_params +
+                param_names(op.get("parameters"))))
             rb = op.get("requestBody") or {}
             if isinstance(rb, dict):
-                content = rb.get("content") or {}
-                for ctype, media in content.items():
-                    if not isinstance(media, dict) or "json" not in ctype:
+                if "$ref" in rb:
+                    rb = _resolve_ref(spec, rb.get("$ref")) or {}
+                for ctype, media in (rb.get("content") or {}).items():
+                    if not isinstance(media, dict):
                         continue
-                    schema = media.get("schema") or {}
-                    if "$ref" in schema:
-                        schema = _resolve_ref(spec, schema.get("$ref")) or schema
-                    props = schema.get("properties") or {}
-                    if isinstance(props, dict):
-                        params.extend(k for k in props.keys())
-                    break
+                    if any(k in ctype for k in
+                           ("json", "form-urlencoded", "multipart")):
+                        params.extend(_schema_params(
+                            spec, media.get("schema") or {}))
+            params = list(dict.fromkeys(params))
             needs_auth = security_global or bool(op.get("security"))
             for server in servers:
                 full = server.rstrip("/") + "/" + path.lstrip("/")
@@ -382,6 +663,7 @@ def _surface_from_openapi(spec: dict, base_url: str) -> list[dict]:
                     "path": urlsplit(full).path or "/",
                     "params": params,
                     "needs_auth": needs_auth,
+                    "source": "openapi",
                 })
     return surface
 
@@ -557,9 +839,14 @@ def enumerate_endpoints(
 
     # 3. SPA/API discovery: recover REST/GraphQL endpoints from JS bundles.
     if root_resp is not None and "text/html" in root_resp.headers.get("Content-Type", ""):
-        for s in discover_api_surface(client, client.base_url, root_resp.text):
+        bundle_findings, bundle_surface, bundle_info = \
+            discover_bundle_surface(client, client.base_url, root_resp.text)
+        findings.extend(bundle_findings)
+        for s in bundle_surface:
             endpoints.add(s["path"])
             surface.append(s)
+        for route in bundle_info.get("spa_routes") or []:
+            endpoints.add(route)
         # 3b. Sourcemap mining: <bundle>.js.map ships the original unminified
         # sources — API route literals survive there when the minified bundle
         # strips them.
@@ -606,6 +893,9 @@ def enumerate_endpoints(
         key = (s["method"], s["path"])
         if key not in uniq:
             uniq[key] = {"method": s["method"], "path": s["path"], "params": []}
+            for extra in ("source", "needs_auth", "hidden_params", "body"):
+                if s.get(extra) is not None:
+                    uniq[key][extra] = s[extra]
         for p in s["params"]:
             if p not in uniq[key]["params"]:
                 uniq[key]["params"].append(p)

@@ -909,8 +909,17 @@ def _params_of(ex: Exchange) -> list[str]:
         if "json" in ctype or body.lstrip().startswith(("{", "[")):
             try:
                 data = json.loads(body)
-                if isinstance(data, dict):
-                    names += [str(k) for k in data]
+                def _keys(obj, depth=0):
+                    if depth > 3:
+                        return
+                    if isinstance(obj, dict):
+                        for k, v in obj.items():
+                            names.append(str(k))
+                            _keys(v, depth + 1)
+                    elif isinstance(obj, list):
+                        for v in obj[:3]:
+                            _keys(v, depth + 1)
+                _keys(data)
             except ValueError:
                 pass
         elif "=" in body:
