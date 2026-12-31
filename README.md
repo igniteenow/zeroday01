@@ -31,8 +31,8 @@ You need **Python 3.10 or newer** and **git**. Then, in any terminal
 (Kali, Linux, macOS, or Windows PowerShell):
 
 ```bash
-git clone https://github.com/igniteenow/zeroday.git
-cd zeroday
+git clone https://github.com/igniteenow/zeroday01.git
+cd zeroday01
 ```
 
 ### Step 2 — Install (one command)
@@ -144,14 +144,14 @@ own or have explicit permission to test.**
 **Terminal 1** — start the demo target (leave it running):
 
 ```bash
-cd zeroday
+cd zeroday01
 .venv/bin/python demo/app.py 5001     # Windows: .venv\Scripts\python.exe demo\app.py 5001
 ```
 
 **Terminal 2** — start zeroday and tell it to hunt:
 
 ```bash
-cd zeroday
+cd zeroday01
 zeroday
 ```
 
@@ -252,8 +252,8 @@ That's it — you're deployed. The rest of this README is the deep dive.
 ## Quickstart (5 minutes, zero config)
 
 ```bash
-git clone https://github.com/igniteenow/zeroday.git
-cd zeroday
+git clone https://github.com/igniteenow/zeroday01.git
+cd zeroday01
 
 # one-command install (finds Python, creates the venv, installs, verifies)
 ./install.sh        # Windows: powershell -ExecutionPolicy Bypass -File install.ps1
@@ -345,8 +345,8 @@ Python 3.10+, creates the virtualenv, installs zeroday into it, and verifies
 the result with `zeroday doctor`:
 
 ```bash
-git clone https://github.com/igniteenow/zeroday.git
-cd zeroday
+git clone https://github.com/igniteenow/zeroday01.git
+cd zeroday01
 
 # Linux / macOS / git-bash
 ./install.sh
