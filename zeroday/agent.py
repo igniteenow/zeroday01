@@ -3132,7 +3132,7 @@ class PentestAgent:
         line twice). Benchmark/library runs without a feed keep the
         plain console log."""
         if getattr(self, "on_event", None) is None:
-            self._log(*args)
+            print(*args)
 
     def _emit(self, event: dict) -> None:
         """Fine-grained live event -> UI (dict protocol; legacy (key,label)
