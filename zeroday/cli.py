@@ -441,6 +441,127 @@ def _run_oast(argv: list[str]) -> int:
     return 2
 
 
+def _run_identities(argv: list[str]) -> int:
+    """`zeroday identities [--json]` — configured test identities.
+
+    Names/roles/env-var-names only; credential values are never shown.
+    """
+    from .identities import identities_text, load_identities
+    rows = load_identities()
+    if "--json" in argv:
+        print(json.dumps([i.as_dict() for i in rows], indent=2))
+    else:
+        print(identities_text(rows))
+    return 0
+
+
+def _run_authz_matrix(argv: list[str]) -> int:
+    """`zeroday authz-matrix <target|report.json> [--endpoint PATH ...]
+    [--owner userA] [--auth-required] [--target BASE] [--yes] [--json]`
+
+    Replays the endpoint/finding request set as anon/userA/userB/admin
+    and confirms BOLA/IDOR only on cross-identity exposure. Exit:
+    0 no confirmed finding, 1 confirmed, 2 error/approval/usage.
+    """
+    import argparse as _ap
+    from .identities import (MatrixRequest, load_identities,
+                             requests_from_endpoints, requests_from_report,
+                             run_authz_matrix)
+    from .livefeed import print_event
+    from .replay import find_latest_report, is_loopback_url, load_report
+    ap = _ap.ArgumentParser(prog="zeroday authz-matrix")
+    ap.add_argument("source", nargs="?",
+                    help="target URL, or a hunt report JSON whose "
+                         "endpoint/finding requests are replayed")
+    ap.add_argument("--endpoint", action="append", default=[],
+                    metavar="PATH",
+                    help="endpoint path/URL to replay (repeatable)")
+    ap.add_argument("--owner", metavar="NAME",
+                    help="identity that owns the endpoint object(s)")
+    ap.add_argument("--auth-required", action="store_true",
+                    help="treat the endpoint(s) as auth-required "
+                         "(anon success then confirms broken access)")
+    ap.add_argument("--report", metavar="PATH",
+                    help="report JSON to take the request set from")
+    ap.add_argument("--target", metavar="BASE",
+                    help="target origin (rebase report requests onto it)")
+    ap.add_argument("--yes", action="store_true",
+                    help="approve replay against a non-loopback target "
+                         "(only for targets you are authorized to test)")
+    ap.add_argument("--json", action="store_true",
+                    help="machine-readable matrix (secrets redacted)")
+    ap.add_argument("--timeout", type=float, default=10.0)
+    ap.add_argument("--limit", type=int, default=200,
+                    help="max requests replayed (default 200)")
+    args = ap.parse_args(argv)
+
+    report_path = args.report
+    target = args.target
+    if args.source and (args.source.endswith(".json")
+                        or os.path.isfile(args.source)):
+        report_path = report_path or args.source
+    elif args.source:
+        target = target or _validate_target(args.source)
+    requests: list = []
+    if report_path or (not target and not args.endpoint):
+        path = report_path or find_latest_report()
+        if not path:
+            print("[!] no target/report — usage: zeroday authz-matrix "
+                  "<target|report.json> [--endpoint /api/users/1]",
+                  file=sys.stderr)
+            return 2
+        try:
+            data = load_report(path)
+        except (OSError, ValueError) as e:
+            print(f"[!] {e}", file=sys.stderr)
+            return 2
+        target = target or data.get("target")
+        if not target:
+            print("[!] report has no target — pass --target BASE",
+                  file=sys.stderr)
+            return 2
+        requests = requests_from_report(data, target_base=args.target,
+                                        limit=max(1, args.limit))
+    if args.endpoint:
+        requests += requests_from_endpoints(
+            target, args.endpoint, owner=args.owner,
+            auth_required=True if args.auth_required else None)
+    if not requests:
+        requests = [MatrixRequest(
+            method="GET", url=target, owner=args.owner,
+            auth_required=True if args.auth_required else None,
+            label="target")]
+    # Dedupe, preserving order.
+    seen, unique = set(), []
+    for req in requests:
+        if req.key() not in seen:
+            seen.add(req.key())
+            unique.append(req)
+    requests = unique[:max(1, args.limit)]
+
+    approved = bool(args.yes)
+    if not approved and not is_loopback_url(target) and sys.stdin.isatty():
+        answer = input(
+            f"Replay {len(requests)} request(s) as each identity against "
+            f"non-loopback {target}? Only if authorized. [y/N] "
+        ).strip().lower()
+        approved = answer in ("y", "yes")
+        if not approved:
+            print("[!] authz-matrix not approved — nothing sent")
+            return 2
+    result = run_authz_matrix(
+        target, requests, load_identities(), approved=approved,
+        timeout=args.timeout,
+        on_event=None if args.json else print_event)
+    if args.json:
+        print(json.dumps(result.as_dict(), indent=2))
+    else:
+        print(_clean(result.render()))
+    if result.error:
+        return 2
+    return 1 if result.confirmed else 0
+
+
 def _run_schedule(argv: list[str]) -> int:
     """`zeroday schedule add|list|cancel` — 24/7 recurring hunts."""
     import argparse as _ap
@@ -543,6 +664,10 @@ def _main_impl(argv: list[str] | None = None) -> int:
         return _run_oast(argv[1:])
     if argv and argv[0] == "replay":
         return _run_replay(argv[1:])
+    if argv and argv[0] == "identities":
+        return _run_identities(argv[1:])
+    if argv and argv[0] in ("authz-matrix", "identity-diff"):
+        return _run_authz_matrix(argv[1:])
     if argv and argv[0] == "schedule":
         return _run_schedule(argv[1:])
     if argv and argv[0] == "daemon":

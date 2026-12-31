@@ -76,6 +76,10 @@ Talk to me in plain words — I drive the whole engine from here:
   replay finding 3                    re-send finding 3's payload, verdict
                                       still-reproducible / fixed / changed
   canary status                       OAST listener + callbacks (blind proof)
+  identities                          configured anon/userA/userB/admin
+  identity diff · authz matrix        replay endpoints as each identity;
+                                      BOLA/IDOR confirmed only on
+                                      cross-identity exposure
   report                              write JSON/MD/HTML reports
   schedule <url> every 2h · jobs      24/7 recurring watch
   doctor · skills · modules · status  environment / library / state
@@ -299,6 +303,16 @@ def parse_intent(text: str, session: AgentChatSession | None = None) -> Intent:
                "/canary", "/oast") or re.search(
                    r"\b(canary|oast)\b.*\b(status|callbacks?|hits?)\b", blow):
         return Intent("canary_status")
+    if low in ("identities", "/identities", "list identities",
+               "show identities", "who are the identities"):
+        return Intent("identities")
+    if re.search(r"\b(identity[ -]?diff|authz[ -]?matrix)\b", blow):
+        url = extract_url(body)
+        path = extract_path(body)
+        endpoint = path if path and path.startswith("/") and \
+            (not url or path not in url) else None
+        return Intent("identity_diff",
+                      {"target": url, "endpoint": endpoint})
     if low in ("doctor", "/doctor", "check yourself", "self check",
                "self-check", "environment check"):
         return Intent("doctor")
@@ -725,6 +739,13 @@ class AgentChat:
         # Chat-level tools first.
         if name == "replay":
             return self._tool_replay(args, on_event)
+        if name == "identities":
+            from .identities import identities_text, load_identities
+            rows = load_identities()
+            return {"text": identities_text(rows),
+                    "identities": [i.as_dict() for i in rows]}
+        if name == "identity_diff":
+            return self._tool_identity_diff(args, on_event)
         if name == "hunt":
             return self._tool_hunt(args, on_event)
         if name == "set_target":
@@ -812,6 +833,54 @@ class AgentChat:
             return {"error": str(e)}
         out = result.as_dict()
         out["report"] = path
+        return out
+
+    def _tool_identity_diff(self, args: dict, on_event) -> dict:
+        """Replay the endpoint/finding request set as anon/userA/userB/
+        admin; BOLA/IDOR confirms only on cross-identity exposure."""
+        from .identities import (MatrixRequest, load_identities,
+                                 requests_from_endpoints,
+                                 requests_from_report, run_authz_matrix)
+        target = args.get("target") or self.session.target
+        if not target:
+            return {"error": "no target set — say 'identity diff "
+                             "http://host/api/users/1' or pin a target first"}
+        self.session.target = target
+        requests: list = []
+        endpoint = args.get("endpoint")
+        if endpoint:
+            requests = requests_from_endpoints(target, [endpoint])
+        elif self._agent is not None and (
+                getattr(self._agent, "findings", None)
+                or (getattr(self._agent, "info", {}) or {}).get("endpoints")):
+            info = getattr(self._agent, "info", {}) or {}
+            report = {
+                "target": target,
+                "findings": [f.as_dict() if hasattr(f, "as_dict") else f
+                             for f in getattr(self._agent, "findings", [])],
+                "info": {"endpoints": info.get("endpoints") or [],
+                         "surface": info.get("surface") or []},
+            }
+            requests = requests_from_report(report)
+        if not requests:
+            requests = [MatrixRequest(method="GET", url=target,
+                                      label="target")]
+        result = run_authz_matrix(
+            target, requests, load_identities(),
+            approved=bool(args.get("approved")),
+            on_event=lambda ev: self._emit(on_event, ev))
+        # Confirmed authz findings join the session findings (deduped).
+        if result.findings and self._agent is not None and \
+                isinstance(getattr(self._agent, "findings", None), list):
+            known = {getattr(f, "stable_id", "") for f in self._agent.findings}
+            for finding in result.findings:
+                if finding.stable_id not in known:
+                    self._agent.findings.append(finding)
+            self._findings_summary()
+        out = result.as_dict()
+        out["text"] = result.render()
+        if result.error:
+            out["error"] = result.error
         return out
 
     def _tool_hunt(self, args: dict, on_event) -> dict:
@@ -916,6 +985,14 @@ class AgentChat:
                                "description": "e.g. 'every 2h'"}},
                     ["target", "every"]),
             _schema("jobs", "List scheduled hunt jobs.", {}),
+            _schema("identities", "List configured test identities "
+                    "(anon/userA/userB/admin; names only, never secrets).",
+                    {}),
+            _schema("identity_diff", "Replay endpoints as anon/userA/"
+                    "userB/admin and diff; BOLA/IDOR confirmed only on "
+                    "cross-identity exposure of private data.",
+                    {"target": {"type": "string"},
+                     "endpoint": {"type": "string"}}),
         ]
         return build_tool_schemas() + extra
 
@@ -1025,6 +1102,16 @@ class AgentChat:
                     {"target": target},
                     {"kind": "tool", "name": "hunt",
                      "args": {"target": target}})
+        if name == "identity_diff":
+            target = args.get("target") or self.session.target
+            if target and not is_loopback_target(target):
+                return self._gate(
+                    "identity_diff",
+                    f"identity diff against {target} (non-loopback target)",
+                    {"target": target},
+                    {"kind": "tool", "name": "identity_diff",
+                     "args": {**args, "target": target,
+                              "approved": True}})
         return None
 
     # ------------------------------------------------------------ handle
@@ -1362,6 +1449,31 @@ class AgentChat:
                                        data=oast.status())
             from .oast import status_text as _oast_status
             return AgentChatResult(_oast_status(), intent="canary_status")
+        if name == "identities":
+            r = self._execute_tool("identities", {}, on_event)
+            return AgentChatResult(r.get("text", ""), intent="identities",
+                                   data=r)
+        if name == "identity_diff":
+            target = args.get("target") or self.session.target
+            if not target:
+                return AgentChatResult(
+                    "Which target? Say **identity diff "
+                    "http://host/api/users/1** (identities come from "
+                    "ZERODAY_ID_* env vars — say **identities** to check).",
+                    intent="identity_diff", ok=False)
+            gate = self._maybe_gate_tool(
+                "identity_diff",
+                {"target": target, "endpoint": args.get("endpoint")})
+            if gate is not None:
+                return gate
+            r = self._execute_tool(
+                "identity_diff",
+                {"target": target, "endpoint": args.get("endpoint"),
+                 "approved": True}, on_event)
+            return AgentChatResult(
+                self._render_tool_result("identity_diff", r),
+                intent="identity_diff",
+                ok=not r.get("error"), data=r)
         if name == "doctor":
             r = self._execute_tool("doctor", {}, on_event)
             return AgentChatResult(f"```\n{r.get('report', '')}\n```",
@@ -1445,6 +1557,8 @@ class AgentChat:
                                data={"result": result.result})
 
     def _render_tool_result(self, name: str, r: dict) -> str:
+        if name in ("identity_diff", "identities") and r.get("text"):
+            return r["text"]
         if r.get("error"):
             return f"⚠ {r['error']}"
         if name == "replay":

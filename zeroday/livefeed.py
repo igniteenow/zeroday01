@@ -90,7 +90,8 @@ def format_plain(event: dict) -> str:
         if state == "waiting":
             return f"💭 {name}…"
         return f"▸ {name} — {state}" + (f" · {detail}" if detail else "")
-    if kind in ("replay", "canary", "oast"):
+    if kind in ("replay", "canary", "oast", "identity", "authz",
+                "coverage", "graph"):
         return str(event.get("text") or kind)
     if kind == "tally":
         return f"📊 {event.get('text', '')}"

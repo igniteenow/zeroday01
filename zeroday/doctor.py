@@ -125,7 +125,13 @@ def run_checks(ping: bool = False) -> dict:
         sched = {"jobs": len(load_jobs()), "daemon": daemon_status()}
     except Exception:
         sched = {"jobs": 0, "daemon": {"running": False}}
+    try:
+        from .identities import load_identities
+        identities = [i.as_dict() for i in load_identities()]
+    except Exception:
+        identities = []
     report = {
+        "identities": identities,
         "engines": [{"name": n, "posture": d} for n, d in engine_status()],
         "scheduler": sched,
         "platform": {
@@ -185,6 +191,14 @@ def format_text(report: dict) -> str:
     lines.append("Engines:")
     for e in report.get("engines", []):
         lines.append(f"  {e['name']:<10}{e['posture']}")
+    identities = report.get("identities") or []
+    if identities:
+        desc = ", ".join(
+            f"{i['name']}[{i['role']}]"
+            + ("" if i.get("configured") else " (not configured)")
+            for i in identities)
+        lines.append(f"  identities {desc}  (zeroday identities / "
+                     "authz-matrix; values never shown)")
     sched = report.get("scheduler") or {}
     lines.append(f"  scheduler {sched.get('jobs', 0)} job(s), daemon "
                  f"{'running' if (sched.get('daemon') or {}).get('running') else 'stopped'}"

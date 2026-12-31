@@ -310,6 +310,57 @@ export ZERODAY_OAST_PORT=8899        # optional: pin the loopback port
 The listener itself only ever binds `127.0.0.1` — exposing it is your
 explicit choice. Legacy `PENTEST_CALLBACK_URL` still works as the base URL.
 
+### Step 11 — Identity diff (prove BOLA/IDOR across users)
+
+Some bugs only show up when you compare users: user B reading user A's
+private record, or a logged-out visitor reading data that needs a login.
+zeroday replays the same requests as **anon / userA / userB / admin** and
+diffs the answers. It confirms BOLA/IDOR **only** when one identity
+actually receives another identity's private data — identical public
+pages and `401`/`403` for non-owners are never flagged.
+
+You need test accounts you own. Credentials come from environment
+variables only (never typed into chat, never stored in reports):
+
+```bash
+# 1. Start the identity-diff demo target (Terminal 1, leave it running):
+.venv/bin/python demo/authz_app.py 5003
+
+# 2. In Terminal 2, point zeroday at the demo's fake test accounts.
+#    A "marker" is the email/username as it appears in that user's own
+#    private data — it is what turns a diff into proof.
+export ZERODAY_ID_USERA_COOKIE="session=usera-demo-session"
+export ZERODAY_ID_USERA_MARKER="alice@example.test"
+export ZERODAY_ID_USERB_COOKIE="session=userb-demo-session"
+export ZERODAY_ID_USERB_MARKER="bob@example.test"
+export ZERODAY_ID_ADMIN_COOKIE="session=admin-demo-session"
+export ZERODAY_ID_ADMIN_MARKER="admin@example.test"
+
+# 3. Check what is configured (names only — values are never shown):
+zeroday identities
+
+# 4. Run the matrix. Exit 1 = a confirmed authz finding, 0 = clean:
+zeroday authz-matrix http://127.0.0.1:5003 \
+  --endpoint /api/users/1 --endpoint /api/users/2 \
+  --endpoint /api/public --endpoint /api/private/notes/1
+#    → userB reading alice's record and anon reading her private note
+#      are CONFIRMED; bob's protected record and the public page are not.
+
+# Or replay a whole hunt report's endpoint/finding requests:
+zeroday authz-matrix reports/zeroday-<timestamp>.json
+# In the chat box the same thing is:  ❯ identity diff   (or: authz matrix)
+```
+
+For a real target you are authorized to test, use your own test
+accounts the same way (`ZERODAY_ID_USERA_AUTHORIZATION="Bearer …"` also
+works, as do custom names via `ZERODAY_IDENTITIES`). Non-loopback
+targets ask for approval first (`--yes` skips the prompt). If two users
+get identical sensitive data but you set no markers, zeroday reports a
+**lead**, not a confirmed finding — set the markers and re-run to prove
+whose data it is. Config files may hold env-var *names*
+(`{"identities": {"userA": {"cookie_env": "MY_COOKIE"}}}` in
+`~/.zeroday/config.json`), never credential values.
+
 ### Approval prompts — why it sometimes asks yes/no
 
 Before running a shell command, creating a tool, or hunting a

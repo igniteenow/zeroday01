@@ -112,6 +112,10 @@ def load_config() -> dict:
         "base_url": "",
         "api_key": "",
         "created_at": None,
+        # Identity-diff refs: {"userA": {"cookie_env": "MY_COOKIE",
+        # "markers": [...], "role": "user"}} — env var NAMES only,
+        # never credential values (see zeroday.identities).
+        "identities": {},
     }
     try:
         data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
@@ -311,6 +315,7 @@ def run_first_run_wizard() -> dict:
         "base_url": base_url,
         "api_key": api_key,
         "created_at": prev.get("created_at") or time.time(),
+        "identities": prev.get("identities") or {},
     }
     save_config(cfg)
     _layer_soul(agent_name, persona)
