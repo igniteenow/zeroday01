@@ -201,8 +201,12 @@ CHALLENGE_SIGNATURES: dict[str, dict] = {
     "manipulateClockChallenge": {"patterns": [r"self-minted coupon"], "note": "Minted coupon"},
     "yamlBombChallenge": {"patterns": [r"yaml bomb accepted"], "note": "YAML bomb"},
     "svgInjectionChallenge": {
-        "patterns": [r"cross-site imaging|svg"],
-        "note": "Cross-site imaging; SVG injection",
+        "patterns": [r"svg injection|svg.*(?:upload|xss|script)"],
+        "note": "SVG injection",
+    },
+    "crossSiteImagingChallenge": {
+        "patterns": [r"cross-site imaging"],
+        "note": "Cross-site imaging (external profile image fetch, OAST-confirmed)",
     },
     # "Vulnerable Infrastructure": access the misplaced IaC files — our
     # Terraform/IaC exposure finding is exactly that proof.

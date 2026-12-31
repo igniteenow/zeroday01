@@ -185,7 +185,8 @@ def _serve_demo(name: str):
     return httpd, f"http://127.0.0.1:{httpd.server_address[1]}"
 
 
-def _hunt(target: str, workers: int, use_llm: bool = False) -> dict:
+def _hunt(target: str, workers: int, use_llm: bool = False,
+          browser: bool = False) -> dict:
     """One full deterministic hunt; returns findings + timing + usage."""
     from .agent import PentestAgent
     llm = None
@@ -196,7 +197,7 @@ def _hunt(target: str, workers: int, use_llm: bool = False) -> dict:
     with tempfile.TemporaryDirectory(prefix="zeroday-bench-") as td:
         agent = PentestAgent(
             target, rate_limit=0, out_dir=td, use_toolchain=False,
-            enable_browser=False, auto_skill=False, workers=workers,
+            enable_browser=browser, auto_skill=False, workers=workers,
             graph_db=str(Path(td) / "graph.db"),
             enable_learning=False, enable_research=False, llm=llm)
         result = agent.run()
@@ -292,7 +293,10 @@ def run_benchmark(*, workers: int = 4, benign_only: bool = False,
 
     def default_hunt(kind, hunt_workers):
         if kind == "juice":
-            return _hunt(juice_url, hunt_workers, use_llm=use_llm)
+            # Browser on for Juice: DOM/reflected/client-side XSS
+            # app-solves only trigger on real execution.
+            return _hunt(juice_url, hunt_workers, use_llm=use_llm,
+                         browser=True)
         httpd, base = _serve_demo(
             "benign_app" if kind == "benign" else "app")
         servers.append(httpd)
