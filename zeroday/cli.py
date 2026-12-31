@@ -953,6 +953,48 @@ def _run_browser(argv: list[str]) -> int:
     return 0 if result["ok"] else 2
 
 
+def _run_ingest(argv: list[str]) -> int:
+    """`zeroday ingest <file> [--format auto|nmap|nuclei|httpx|ffuf]
+    [--target URL] [--graph-db PATH] [--json]` — scanner output into
+    the dual graph. Sends nothing; findings are leads only, never
+    auto-confirmed; --target scopes which hosts are graphed."""
+    import argparse as _ap
+    from .ingest import FORMATS, ingest_file, render_ingest
+    ap = _ap.ArgumentParser(prog="zeroday ingest")
+    ap.add_argument("file", help="scanner output file (nmap XML / "
+                    "nuclei JSONL / httpx JSONL / ffuf JSON)")
+    ap.add_argument("--format", default="auto",
+                    choices=["auto", *FORMATS],
+                    help="input format (default: auto-detect)")
+    ap.add_argument("--target", metavar="URL",
+                    help="declared scope: only in-scope hosts are "
+                         "graphed, the rest skipped+counted "
+                         "(scope never widens)")
+    ap.add_argument("--graph-db", metavar="PATH")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+    try:
+        summary = ingest_file(
+            args.file, fmt=args.format, graph_db=args.graph_db,
+            target=_validate_target(args.target) if args.target else None)
+    except (OSError, ValueError) as e:
+        print(f"[!] ingest: {e}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(summary, indent=2, default=str))
+    else:
+        print(_clean(render_ingest(summary)))
+    return 0
+
+
+def _run_mcp(argv: list[str]) -> int:
+    """`zeroday mcp [--graph-db PATH] [--traffic-db PATH]
+    [--report PATH] [--out DIR]` — MCP server over stdio (JSON-RPC).
+    Dangerous tools require approval=true + explicit scope target."""
+    from .mcp_server import main as mcp_main
+    return mcp_main(argv)
+
+
 def _run_identities(argv: list[str]) -> int:
     """`zeroday identities [--json]` — configured test identities.
 
@@ -1241,6 +1283,10 @@ def _main_impl(argv: list[str] | None = None) -> int:
         return _run_repeater(argv[1:])
     if argv and argv[0] == "browser":
         return _run_browser(argv[1:])
+    if argv and argv[0] == "ingest":
+        return _run_ingest(argv[1:])
+    if argv and argv[0] == "mcp":
+        return _run_mcp(argv[1:])
     if argv and argv[0] == "replay":
         return _run_replay(argv[1:])
     if argv and argv[0] == "retest":

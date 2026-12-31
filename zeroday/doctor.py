@@ -163,7 +163,15 @@ def run_checks(ping: bool = False) -> dict:
         browser_info = browser_status()
     except Exception:
         browser_info = {}
+    try:
+        from .ingest import FORMATS as _ingest_formats
+        from .mcp_server import TOOL_NAMES as _mcp_tools
+        mcp_info = {"transport": "stdio (JSON-RPC)", "tools": _mcp_tools,
+                    "ingest_formats": list(_ingest_formats)}
+    except Exception:
+        mcp_info = {}
     report = {
+        "mcp": mcp_info,
         "browser": browser_info,
         "traffic": traffic_info,
         "graph": graph_info,
@@ -263,6 +271,16 @@ def format_text(report: dict) -> str:
                  + "; install: " + browser_info.get("install_hint", ""))
         lines.append(f"  browser    {state} "
                      "(zeroday browser <url> / browser status)")
+    mcp_info = report.get("mcp") or {}
+    if mcp_info:
+        lines.append(f"  mcp        stdio JSON-RPC · "
+                     f"{len(mcp_info.get('tools') or [])} tools "
+                     "(zeroday mcp; dangerous tools need approval=true "
+                     "+ scope target)")
+        lines.append(f"  ingest     "
+                     f"{'/'.join(mcp_info.get('ingest_formats') or [])} "
+                     "into the dual graph, leads only "
+                     "(zeroday ingest <file>)")
     lines.append("  governor   workers 4 default · ~6.7 req/s per host "
                  "(--rate 0.15) + burst/jitter + 429/503 backoff · "
                  "budgets --max-requests/--max-time/--max-tokens")

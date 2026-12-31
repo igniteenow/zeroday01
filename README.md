@@ -585,6 +585,52 @@ no screenshot, client-side surface reported UNKNOWN — never as safe. Hunts
 keep running either way; only browser-execution proof (DOM XSS) waits for a
 real Chromium.
 
+### Step 17 — Feed it other scanners, and drive it from an MCP client
+
+Already ran nmap / nuclei / httpx / ffuf? Don't throw that work away —
+ingest it. zeroday reads the file, puts hosts/services/endpoints/facts
+into the dual graph (so the next hunt's enumeration and coverage see
+that surface), and files scanner hits as **leads only**:
+
+```bash
+nmap -oX scan.xml 127.0.0.1
+nuclei -u http://127.0.0.1:5001 -jsonl -o nuclei.jsonl
+httpx -l hosts.txt -json -o httpx.jsonl
+ffuf -u http://127.0.0.1:5001/FUZZ -w words.txt -of json -o ffuf.json
+
+zeroday ingest scan.xml                      # format auto-detected
+zeroday ingest nuclei.jsonl --target http://127.0.0.1:5001
+zeroday ingest ffuf.json --format ffuf --json
+zeroday coverage http://127.0.0.1:5001       # ingested surface counts
+```
+
+The rules: ingest **sends nothing**, a scanner's say-so is **never
+auto-confirmed** (even a critical nuclei hit with proof-shaped output
+lands as `LEAD (unverified)`, severity capped — zeroday confirms only
+what zeroday demonstrates), and `--target` scopes which hosts get
+graphed — out-of-scope records are skipped and counted, scope never
+widens. Then hunt the target and the leads get verified or dropped.
+
+Want another AI tool to drive zeroday? It is an **MCP server** over
+stdio (JSON-RPC, no extra install). Point your MCP client at:
+
+```bash
+zeroday mcp        # stdio; stdout is JSON-RPC only, logs on stderr
+# client config equivalent: command "zeroday", args ["mcp"]
+# pin state if you like: zeroday mcp --graph-db ~/.zeroday/graph.db \
+#   --traffic-db ~/.zeroday/traffic/traffic.db --report reports/zeroday-<ts>.json
+```
+
+Tools: `hunt`, `coverage`, `graph`, `findings`, `replay`, `retest`,
+`identities`, `authz_matrix`, `traffic`, `oast_status`, `doctor`,
+`ingest` — each with a documented schema. Read tools send nothing and
+never expose credential values. Dangerous tools (`hunt`, `replay`,
+`retest`, `authz_matrix`, `ingest`) refuse unless the call carries
+**`approval: true` and an explicit scope `target`** you are authorized
+to test; a loopback scope refuses non-loopback `allow_hosts`. No
+approval, no packets — the refusal is an error result, not a prompt
+the model can talk its way around.
+
 ### Approval prompts — why it sometimes asks yes/no
 
 Before running a shell command, creating a tool, or hunting a
