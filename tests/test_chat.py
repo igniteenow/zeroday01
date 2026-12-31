@@ -196,6 +196,57 @@ def test_401_error_is_actionable_and_draft_survives():
     _run(go())
 
 
+class _FakeDriver:
+    """Minimal stand-in for the Textual Linux driver."""
+
+    def __init__(self):
+        self.writes: list[str] = []
+        self.enabled = 0
+
+    def write(self, data: str) -> None:
+        self.writes.append(data)
+
+    def flush(self) -> None:
+        pass
+
+    def _enable_mouse_support(self) -> None:
+        self.enabled += 1
+        self.writes.append("ENABLE")
+
+
+class _FakeApp:
+    pass
+
+
+def test_disable_hover_tracking_writes_1003_off_and_1002_on():
+    from zeroday.chat import disable_hover_tracking
+    app = _FakeApp()
+    app._driver = _FakeDriver()
+    assert disable_hover_tracking(app) is True
+    writes = app._driver.writes
+    assert "\x1b[?1003l" in writes      # any-event tracking OFF
+    assert "\x1b[?1002h" in writes      # button-event tracking ON
+    assert writes.index("\x1b[?1003l") < writes.index("\x1b[?1002h")
+
+
+def test_disable_hover_tracking_survives_resume_reenable():
+    from zeroday.chat import disable_hover_tracking
+    app = _FakeApp()
+    app._driver = _FakeDriver()
+    disable_hover_tracking(app)
+    before = len(app._driver.writes)
+    app._driver._enable_mouse_support()  # Textual resume re-enables
+    new = app._driver.writes[before:]
+    assert "ENABLE" in new               # original enable ran
+    assert "\x1b[?1003l" in new          # hover re-disabled right after
+    assert "\x1b[?1002h" in new
+
+
+def test_disable_hover_tracking_noop_without_driver():
+    from zeroday.chat import disable_hover_tracking
+    assert disable_hover_tracking(_FakeApp()) is False
+
+
 def test_layout_holds_at_small_terminal_size():
     from zeroday.chat import ChatApp
 

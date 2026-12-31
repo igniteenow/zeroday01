@@ -142,6 +142,49 @@ def strip_mouse_sequences(text: str) -> str:
     return text
 
 
+def disable_hover_tracking(app) -> bool:
+    """Stop any-event mouse tracking (mode 1003) at the source.
+
+    Textual's driver enables ``\\x1b[?1003h`` (ANY-event tracking), so the
+    terminal emits an SGR mouse report for every pointer MOVE, not just
+    clicks/wheel. On setups where those reports leak as input (Kali in
+    Windows Terminal), merely moving the pointer over the chat types
+    numbers ('35;79;24M[<35;80;24M...') into the composer — the
+    cross-key recognizer in ChatBox is only a net; this turns the flood
+    off at the tap. Hover is unneeded: clicks, wheel and scrollbar drags
+    only require modes 1000 (clicks) + 1002 (button-event tracking), so
+    1003 goes OFF and 1002 goes ON. The driver's own enable method is
+    instance-wrapped so a suspend/resume re-enable re-applies the fix.
+    Safe no-op on drivers without escape-sequence mouse setup (win32).
+    """
+    driver = getattr(app, "_driver", None)
+    enable = getattr(driver, "_enable_mouse_support", None)
+    write = getattr(driver, "write", None)
+    flush = getattr(driver, "flush", None)
+    if driver is None or not callable(enable) or not callable(write):
+        return False
+
+    def _apply() -> None:
+        try:
+            write("\x1b[?1003l")   # any-event OFF: hover reports nothing
+            write("\x1b[?1002h")   # button-event ON: drags still tracked
+            if callable(flush):
+                flush()
+        except Exception:
+            pass
+
+    def _enable_without_hover():
+        enable()
+        _apply()
+
+    try:
+        driver._enable_mouse_support = _enable_without_hover
+    except Exception:
+        pass
+    _apply()
+    return True
+
+
 class ScrollFollow:
     """Auto-follow-tail for a VerticalScroll transcript.
 
@@ -563,6 +606,7 @@ class ChatApp(ScrollFollow, App):
                      " · Ctrl+C quit", id="hintline")
 
     def on_mount(self) -> None:
+        disable_hover_tracking(self)  # hover must never type numbers
         brain = self._get_brain()
         warnings = validate_brain(brain)
         self._paint_header(brain)

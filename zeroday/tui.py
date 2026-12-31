@@ -359,6 +359,8 @@ class Deck(ScrollFollow, App):
         yield Static(id="footer", markup=True)
 
     def on_mount(self) -> None:
+        from .chat import disable_hover_tracking
+        disable_hover_tracking(self)  # hover must never type numbers
         tree = self.query_one("#activity", Tree)
         tree.show_root = True
         tree.root.expand()
