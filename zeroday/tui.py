@@ -304,9 +304,15 @@ class Deck(ScrollFollow, App):
             brain_on = bool(getattr(self._llm(), "enabled", False))
         except Exception:
             pass
+        scope = None
+        if self._agent_chat is not None:
+            try:
+                scope = self._agent_chat._scope_text().replace("**", "")
+            except Exception:
+                scope = None
         return collect_info(brain_label=self._brain_label(), brain_on=brain_on,
                             session_id=self._session_id, target=self.target,
-                            source_root=self.source_root)
+                            source_root=self.source_root, scope=scope)
 
     def _mount_welcome(self) -> None:
         """Robo/Hermes startup block: wordmark + info grid + sections."""
@@ -809,6 +815,20 @@ class Deck(ScrollFollow, App):
         # A pending agent approval (yes/no) outranks everything else.
         if self._agent_chat is not None and \
                 self._agent_chat.pending_approval is not None:
+            self._run_agent_chat(text)
+            return
+        # Scope statements, multi-part plans, hands actions and status
+        # questions go to AgentChat FIRST — the hunt shortcut below
+        # would otherwise start a hunt that ignores "only X" scope,
+        # the download step, and the approval presentation.
+        from .agent_chat import parse_intent as _parse_intent_early
+        _early_session = self._agent_chat.session \
+            if self._agent_chat else None
+        _early = _parse_intent_early(text, _early_session)
+        if _early.name in ("task_plan", "set_scope", "download",
+                           "visit", "fuzz_dirs", "install_tool",
+                           "tool_status", "write_file", "run_code",
+                           "status") or _early.args.get("scope"):
             self._run_agent_chat(text)
             return
         target = _extract_target(text)

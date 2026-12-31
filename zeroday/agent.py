@@ -111,6 +111,9 @@ class PentestAgent:
         llm: LLM | LLMRouter | None = None,
         use_toolchain: bool = True,
         scope_file: str | None = None,
+        include_subdomains: bool = True,
+        extra_allowed_hosts: list[str] | None = None,
+        excluded_hosts: list[str] | None = None,
         wordlist: str | None = None,
         enable_smuggling: bool = True,
         enable_race: bool = True,
@@ -210,7 +213,15 @@ class PentestAgent:
                                      if ln.strip() and not ln.lstrip().startswith("#")]
             except OSError:
                 extra_allowed = []
-        self.scope = Scope.from_target(target, extra_allowed=extra_allowed)
+        # Conversational scope (chat "only microsoft.com, don't touch
+        # admin.…") arrives as include_subdomains/extra/excluded and is
+        # baked into the one Scope every request/command is checked
+        # against. Exact-host scope means subdomains are NOT attacked.
+        extra_allowed = extra_allowed + list(extra_allowed_hosts or [])
+        self.scope = Scope.from_target(
+            target, extra_allowed=extra_allowed,
+            include_subdomains=include_subdomains,
+            excluded=list(excluded_hosts or []))
         self.client.scope = self.scope
         # Built-in OAST canary: blind SSRF/XXE confirm ONLY on a
         # token-matched callback. Loopback listener; external base via

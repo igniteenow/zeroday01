@@ -45,7 +45,8 @@ def _esc(s: str) -> str:
 
 
 def collect_info(*, brain_label: str, brain_on: bool, session_id: str,
-                 target: str | None, source_root: str | None = None) -> dict:
+                 target: str | None, source_root: str | None = None,
+                 scope: str | None = None) -> dict:
     """Live startup facts; every probe is fail-soft so the deck always opens."""
     from . import __version__
     provider, _, model = brain_label.partition(" · ")
@@ -78,6 +79,7 @@ def collect_info(*, brain_label: str, brain_on: bool, session_id: str,
         "version": __version__, "provider": provider, "model": model,
         "brain_on": brain_on, "session": session_id, "target": target,
         "source_root": source_root, "workspace": cwd, "tools": tools,
+        "scope": scope,
         "skills": skills, "jobs": jobs, "daemon": daemon,
     }
 
@@ -105,7 +107,8 @@ def welcome_markup(info: dict, width: int = 120) -> str:
         _kv("brain", brain),
         _kv("workspace", info["workspace"]),
         _kv("target", info["target"] or "none — say hunt <url>"),
-        _kv("scope", "authorized only · approval gate on"),
+        _kv("scope", info.get("scope")
+            or "authorized only · approval gate on"),
     ]
     right = [
         _kv("session", str(info["session"])),

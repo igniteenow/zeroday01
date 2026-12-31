@@ -551,7 +551,11 @@ class ToolExecutor:
     @property
     def _scope(self) -> Scope:
         if self._scope_obj is None:
-            self._scope_obj = Scope.from_target(self.agent.target)
+            # Reuse the agent's engagement scope (exact-host/exclusions
+            # from conversational scope live there); rebuilding from the
+            # target alone would silently re-widen to all subdomains.
+            self._scope_obj = getattr(self.agent, "scope", None) or \
+                Scope.from_target(self.agent.target)
         return self._scope_obj
 
     def _confine_code_path(self, path: str) -> tuple[str | None, str | None]:

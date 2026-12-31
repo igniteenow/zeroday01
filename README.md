@@ -955,7 +955,30 @@ findings and reports. Talk in plain words; follow-ups use session state:
 ❯ read ./app/auth.py        →  then: read that file
 ❯ schedule http://127.0.0.1:3000 every 2h
 ❯ doctor · skills · modules · status · stop
+❯ only example.com, download the HAR from https://example.com/cap.har and hunt deep
+❯ download https://example.com/app.js · visit https://example.com/login
+❯ fuzz directories on http://127.0.0.1:5001 · install ffuf · tool status
+❯ write probe.py with content: print(1) · run python code: print(6*7)
+❯ what are you doing · where did you stop · why did you stop
 ```
+
+Work orders are never treated as small talk, even when they start with
+"hey": any action verb, host, URL, path or scope statement routes to
+work. **Conversational scope** — `only <host>` pins exact-host scope
+(subdomains excluded until you say `include subdomains`;
+`don't touch <host>` excludes a host) and is enforced on hunts,
+downloads, visits, fuzzing and every redirect hop. Multi-part requests
+become a visible plan (download/parse the HAR first, then hunt) with
+plan+scope+approval in one message. The agent keeps a persistent task
+record (plan, phase, last action, blocker, stop reason) in the
+session, so status questions answer from real state, even after a
+restart. **Hands:** `download` (50 MB cap, sha256, saved under
+`~/.zeroday/downloads`, HAR/JS/HTML/JSON summarized with secrets
+redacted, never executed), `visit`, `fuzz directories` (ffuf+wordlist
+when present, else a builtin prober), `install <tool>` (fixed argv
+plan per OS, dry-run available, approval-gated, version verified),
+`write`/`edit` files confined to the workspace, and sandboxed
+`run python/bash code` (approval-gated).
 
 Explicit entries:
 
@@ -973,8 +996,9 @@ can never widen scope or grant itself permission. With **no LLM**, a
 deterministic intent router understands the same plain English — no fake
 answers, unknown requests get the capability list.
 
-**Approval model (default on):** `run_command`, `create_tool` and starting
-a hunt on a **non-loopback** target pause for operator approval in chat
+**Approval model (default on):** `run_command`, `create_tool`, `run_code`,
+tool installs, out-of-scope downloads/visits, and starting a hunt or
+directory fuzz on a **non-loopback** target pause for operator approval in chat
 (reply `yes`/`no`). Loopback hunts and read-only work run immediately.
 Disable with `--no-approval` or `ZERODAY_AGENT_CHAT_APPROVAL=off`. The
 scope gate stays enforced either way; source reading is confined to the

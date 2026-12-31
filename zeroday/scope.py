@@ -12,6 +12,9 @@ Scope model
   is added so sibling subdomains are in scope.
 * ``extra_allowed`` hosts are added verbatim (they may be bare hosts or
   ``*.`` wildcards).
+* ``excluded`` hosts (bare or ``*.`` wildcards) are denied even when an
+  allowed entry would match — "only example.com, don't touch
+  admin.example.com" is exact-host scope plus an explicit exclusion.
 * Loopback targets (``127.0.0.1``, ``localhost``, ``::1``) restrict scope to
   loopback addresses only — a loopback lab must never fan out to the public
   internet.
@@ -175,9 +178,12 @@ class Scope:
         include_subdomains: bool,
         scheme: str = "http",
         port: int | None = None,
+        excluded=(),
     ) -> None:
         self.target_host = target_host
         self.allowed = frozenset(allowed)
+        self.excluded = frozenset(
+            str(e).strip().lower() for e in excluded if str(e).strip())
         self.target_is_ip = target_is_ip
         self.target_is_loopback = target_is_loopback
         self.include_subdomains = include_subdomains
@@ -193,6 +199,7 @@ class Scope:
         target: str,
         extra_allowed: list[str] | None = None,
         include_subdomains: bool = True,
+        excluded: list[str] | None = None,
     ) -> "Scope":
         """Build a scope from a target URL (or bare host).
 
@@ -232,9 +239,8 @@ class Scope:
             extra = extra.strip().lower()
             if not extra:
                 continue
-            if target_is_loopback and not (
-                extra.startswith("*.") or _is_loopback_host(extra.lstrip("*."))
-            ):
+            if target_is_loopback and not _is_loopback_host(
+                    extra[2:] if extra.startswith("*.") else extra):
                 # Loopback scope stays loopback-only, extras cannot widen it.
                 continue
             allowed.add(extra)
@@ -247,13 +253,26 @@ class Scope:
             include_subdomains=include_subdomains,
             scheme=scheme,
             port=port,
+            excluded=excluded or (),
         )
 
     # ------------------------------------------------------------------ #
     # membership
     # ------------------------------------------------------------------ #
+    def _host_excluded(self, host: str) -> bool:
+        host = host.rstrip(".").lower()
+        for entry in self.excluded:
+            if entry.startswith("*."):
+                if host == entry[2:] or host.endswith(entry[1:]):
+                    return True
+            elif host == entry:
+                return True
+        return False
+
     def _host_allowed(self, host: str) -> bool:
         host = host.rstrip(".").lower()
+        if self._host_excluded(host):
+            return False
         if self.target_is_loopback:
             return _is_loopback_host(host)
         for entry in self.allowed:
@@ -283,6 +302,8 @@ class Scope:
             return False, f"unparseable (fail-closed): {url!r}"
         if self._host_allowed(host):
             return True, f"{host} in scope"
+        if self._host_excluded(host):
+            return False, f"{host} explicitly excluded from scope"
         if self.target_is_loopback:
             return False, f"{host} denied: loopback scope is loopback-only"
         return False, f"{host} outside scope {sorted(self.allowed)}"
@@ -465,6 +486,7 @@ class Scope:
             "target_is_loopback": self.target_is_loopback,
             "include_subdomains": self.include_subdomains,
             "allowed": sorted(self.allowed),
+            "excluded": sorted(self.excluded),
         }
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid

@@ -369,7 +369,17 @@ class HttpClient:
         ``set_auth_headers``). It is opt-in because auth-differential modules
         (JWT forging, IDOR baselines) must observe the *unauthenticated* result
         precisely and would be corrupted by a silent retry.
+
+        ``allow_redirects=True`` is followed *manually*, hop by hop, with
+        the scope gate re-checked before every hop: requests' built-in
+        following would dial the redirect target before any scope check
+        could refuse it, so an in-scope 302 to an out-of-scope host must
+        stop here and return the redirect response itself.
         """
+        if allow_redirects:
+            return self._request_following_redirects(
+                method, url, params=params, data=data, json=json,
+                files=files, headers=headers, retry_auth=retry_auth)
         if not url.startswith(("http://", "https://")):
             url = urljoin(self.base_url + "/", url.lstrip("/"))
         merged = {**DEFAULT_HEADERS, **(headers or {})}
@@ -492,6 +502,50 @@ class HttpClient:
                     self.governor.note_response(
                         final_url, resp.status_code,
                         dict(resp.headers or {}))
+        return resp
+
+    def _request_following_redirects(self, method, url, *, params=None,
+                                     data=None, json=None, files=None,
+                                     headers=None, retry_auth=False,
+                                     max_hops: int = 5):
+        """Manual redirect following with a scope check on every hop."""
+        current_method, current_url = method, url
+        current_data, current_json, current_files = data, json, files
+        resp = None
+        for hop in range(max_hops + 1):
+            resp = self.request(
+                current_method, current_url,
+                params=params if hop == 0 else None,
+                data=current_data, json=current_json, files=current_files,
+                headers=headers, allow_redirects=False,
+                retry_auth=retry_auth)
+            if resp is None or resp.status_code not in (
+                    301, 302, 303, 307, 308):
+                return resp
+            location = resp.headers.get("Location")
+            if not location:
+                return resp
+            base = current_url if current_url.startswith(
+                ("http://", "https://")) else self.base_url + "/"
+            nxt = urljoin(base, location)
+            if urlsplit(nxt).scheme not in ("http", "https"):
+                return resp  # never follow off-scheme; report the 30x
+            if self.scope is not None:
+                allowed, _ips, reason = \
+                    self.scope.egress_resolved_allowed(nxt)
+                if not allowed:
+                    self._record(current_method, nxt,
+                                 {**DEFAULT_HEADERS, **(headers or {})},
+                                 None,
+                                 error=f"redirect out of scope not "
+                                       f"followed: {reason}")
+                    return resp
+            if resp.status_code == 303 or (
+                    resp.status_code in (301, 302)
+                    and current_method.upper() not in ("GET", "HEAD")):
+                current_method = "GET"
+                current_data = current_json = current_files = None
+            current_url = nxt
         return resp
 
     def authed_get(self, url: str, **kw: Any) -> requests.Response | None:
