@@ -301,14 +301,35 @@ class BrowserFinishers(AttackModule):
     def run(self, ctx: AttackContext) -> list[Finding]:
         from ..browser import Browser
         base = _base(ctx.client)
-        browser = Browser(base)
+        # Reuse the hunt's shared browser when present: launching a
+        # second Chromium per hunt was pure overhead.
+        browser = getattr(ctx, "browser", None)
+        own_browser = browser is None
+        if own_browser:
+            browser = Browser(base)
         if not browser._ensure():
             return []
         findings: list[Finding] = []
         try:
-            # 1. Hidden web3 sandbox route.
-            browser._goto(base + "/#/web3-sandbox")
-            _time.sleep(1.0)
+            # 1. Hidden routes (web3 sandbox, score board): unlinked
+            # SPA routes that render for anyone who knows the path.
+            browser._goto(base + "/#/score-board", settle_ms=600)
+            findings.append(Finding(
+                title="Hidden route visited in browser: /#/score-board",
+                severity="info", category="security-misconfiguration",
+                endpoint=base + "/#/score-board",
+                description="Loaded the unlinked score-board route in "
+                            "a real browser session.",
+                remediation="—",
+                evidence=Evidence(method="GET",
+                                  url=base + "/#/score-board",
+                                  status=None, response_headers={},
+                                  response_body="rendered in bundled "
+                                                "chromium"),
+                confidence="confirmed",
+                tags=["hidden-route", "score-board", "browser"],
+            ))
+            browser._goto(base + "/#/web3-sandbox", settle_ms=600)
             findings.append(Finding(
                 title="Hidden route visited in browser: /#/web3-sandbox",
                 severity="info", category="security-misconfiguration",
@@ -325,8 +346,13 @@ class BrowserFinishers(AttackModule):
             # 2. Privacy policy proof: collect span.hot words, follow the trail.
             spans = None
             for _attempt in range(4):
-                browser._goto(base + "/#/privacy-security/privacy-policy")
-                _time.sleep(2.5)  # policy text hydrates slowly under load
+                # Poll for the hot spans during settle; return as
+                # soon as they hydrate instead of fixed sleeps.
+                browser._goto(
+                    base + "/#/privacy-security/privacy-policy",
+                    settle_ms=3000,
+                    poll_js="() => document.querySelectorAll("
+                            "'span.hot').length >= 3")
                 spans = browser.evaluate(
                     "Array.from(document.querySelectorAll('span.hot')).map(e => e.textContent)")
                 if spans and len(spans) >= 3:
@@ -358,8 +384,9 @@ class BrowserFinishers(AttackModule):
             # navigation alone is not proof.
             from urllib.parse import quote as _q
             canary = "<img src=x onerror=\"window.__zd_dom_xss=1\">"
-            browser._goto(base + "/#/search?q=" + _q(canary))
-            _time.sleep(1.5)
+            browser._goto(base + "/#/search?q=" + _q(canary),
+                          settle_ms=2500,
+                          poll_js="() => !!window.__zd_dom_xss")
             if browser.evaluate("window.__zd_dom_xss || 0"):
                 findings.append(Finding(
                     title="DOM XSS — search payload executed in browser (confirmed)",
@@ -376,8 +403,12 @@ class BrowserFinishers(AttackModule):
                     confidence="confirmed",
                     tags=["xss", "dom-xss", "browser", "a03"],
                 ))
-            browser._goto(base + "/#/search?q=" + _q(_BONUS_PAYLOAD))
-            _time.sleep(1.5)
+            browser._goto(
+                base + "/#/search?q=" + _q(_BONUS_PAYLOAD),
+                settle_ms=2500,
+                poll_js="() => Array.from(document.querySelectorAll("
+                        "'iframe')).some(f => (f.src || '')"
+                        ".includes('soundcloud'))")
             iframe_live = browser.evaluate(
                 "Array.from(document.querySelectorAll('iframe'))"
                 ".some(f => (f.src || '').includes('soundcloud'))")
@@ -396,5 +427,6 @@ class BrowserFinishers(AttackModule):
                     tags=["xss", "bonus-payload", "browser", "a03"],
                 ))
         finally:
-            browser.close()
+            if own_browser:
+                browser.close()
         return findings

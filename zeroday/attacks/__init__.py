@@ -30,4 +30,5 @@ from . import finishers    # noqa: F401  (registers lore resets / password-chang
 from . import finishers2   # noqa: F401  (registers source-informed logins / ghost account / ephemeral accountant / 2FA theft / browser finishers)
 from . import finishers3   # noqa: F401  (registers coupon minting / GDPR export theft / YAML bomb / cross-site imaging)
 from . import finishers4   # noqa: F401  (registers content disclosures / hidden paywall / token-sale pixel / exact encoding / NFT unlock / imaginary continue code / CSP-bypass username XSS / cloud-admin JWT)
+from . import finishers5   # noqa: F401  (registers JSONP email leak / CAPTCHA reuse / CSRF profile proof / nested ROT13 / leaked API key disclosure)
 from . import crypto_oracle  # noqa: F401  (registers the CBC padding-oracle attack)
