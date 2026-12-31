@@ -18,7 +18,7 @@ Issues = "https://github.com/igniteenow/zeroday01/issues"
 
 [project.optional-dependencies]
 test = [
-    "pytest>=8.3.4,<9",
+    "pytest>=9.2.0,<10",
 ]
 browser = [
     "playwright>=1.49.1,<2",  # floor past CVE-2025-59288 (SSL verify)
