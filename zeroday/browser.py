@@ -159,13 +159,14 @@ class Browser:
             return False
 
     def _dispatch(self, fn, *args):
-        if self._executor is not None:
-            return self._executor.submit(fn, *args).result()
-        if self._loop_running():
+        # Always park on the dedicated thread: if the first call happens
+        # on a plain thread and later calls arrive from an asyncio-loop
+        # thread (parallel workers), Playwright sync objects created on
+        # the first thread refuse to run under the loop.
+        if self._executor is None:
             import concurrent.futures
             self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-            return self._executor.submit(fn, *args).result()
-        return fn(*args)
+        return self._executor.submit(fn, *args).result()
 
     # ------------------------------------------------------------ lifecycle
 
@@ -184,31 +185,39 @@ class Browser:
             self._available = False
             return False
         last_err: Exception | None = None
-        # Under engagement load the first launch can time out — retry once.
-        for _attempt in range(2):
+        # Start Playwright once: a second sync_playwright().start() in
+        # the same thread after stop() dies with "Sync API inside the
+        # asyncio loop". Launch fallbacks share the one driver.
+        try:
+            self._pw = sync_playwright().start()
+        except Exception as e:
+            last_err = e
+            self._pw = None
+        if self._pw is not None:
+            # Own browser first: bundled headless shell, then the full
+            # bundled Chromium binary (headless-shell download is a
+            # separate artifact that may be missing), then system
+            # channels.
+            attempts: list[dict] = [{"headless": True}]
             try:
-                self._pw = sync_playwright().start()
-                launched = None
-                # Own browser first: the bundled Chromium is the agent's browser,
-                # independent of the host OS. System channels are the fallback.
-                for channel in (None, "msedge", "chrome"):  # None = bundled chromium
-                    try:
-                        kw = {"headless": True}
-                        if channel:
-                            kw["channel"] = channel
-                        launched = self._pw.chromium.launch(**kw)
-                        break
-                    except Exception as e:
-                        last_err = e
-                        continue
-                if launched is not None:
-                    self._browser = launched
-                    break
-            except Exception as e:
-                last_err = e
+                exe = self._pw.chromium.executable_path
+                if exe:
+                    attempts.append({"headless": True,
+                                     "executable_path": exe})
+            except Exception:
+                pass
+            attempts += [{"headless": True, "channel": c}
+                         for c in ("chrome", "msedge")]
+            for kw in attempts:
                 try:
-                    if self._pw is not None:
-                        self._pw.stop()
+                    self._browser = self._pw.chromium.launch(**kw)
+                    break
+                except Exception as e:
+                    last_err = e
+                    continue
+            if self._browser is None:
+                try:
+                    self._pw.stop()
                 except Exception:
                     pass
                 self._pw = None
