@@ -1090,10 +1090,41 @@ zeroday --no-auto-skill <target>            # disable auto-creation
 zeroday --skills-dir ./my-skills <target>   # add your own skills dir
 ```
 
-Before an engagement the agent scores every skill against the goal + target and
-injects the top matches into its context, so accumulated experience is *used*,
-not just stored. A lightweight curator tracks usage and flags stale skills
-(never deletes).
+20 builtin skills ship in the registry, each structured — trigger
+conditions, procedure steps, the attack modules/tools it drives, success
+criteria, and capability `requires`/`grants`. In the decision phase the
+agent selects skills by *observed surface* triggers (paths, params, tech,
+headers, authenticated state), boosts their modules in the attack plan,
+shows `skill used: <name> (trigger: …)` in the live feed, and records the
+outcome (success = a confirmed finding from the skill's modules) to the
+capability ledger, dual graph and knowledge store, with success stats
+persisted across runs. Chat: `skills`, `skills jwt`.
+
+## Intercept rules, capability ledger, trace search, frontier
+
+- **Argv intercept rules** (`zeroday/intercept.py`): operator allow/deny/ask
+  rules in `~/.zeroday/intercept_rules.json` (argv-prefix or regex,
+  configurable default), compiled fail-closed — an invalid config denies
+  everything. Pipelines/substitutions/wrappers never inherit an allow;
+  a builtin deny floor (`rm -rf /`, secret-file reads, env dump, exfil
+  upload shapes, out-of-scope fetch verbs) cannot be overridden by a user
+  allow. Every decision is persisted. Chat: `intercept rules`;
+  CLI: `zeroday intercept rules|check <command>`.
+- **Capability ledger** (`~/.zeroday/ledger.db`): per-module/per-skill
+  record of what was tried, where, and the outcome, across hunts — plus
+  verified capability grants (confirmed outcomes only) and unlocked-chain
+  computation over skill requires/grants. Chat: `capabilities` / `ledger`;
+  CLI: `zeroday capabilities [target]`.
+- **Cross-worker trace search**: every worker/module/skill/frontier
+  decision leaves a trace event; one query searches the trace ledger,
+  dual-graph exploration records and knowledge findings. The plan phase
+  consults prior traces for the host and identical dispatches are not
+  repeated. Chat: `trace search <query>`; CLI: `zeroday trace search <query>`.
+- **Coverage-frontier termination**: frontier cells (path × risk-module ×
+  authenticated actor) are seeded at plan time; surface discovered late
+  during waves extends the frontier and vetoes termination until its
+  cells are dispatched or the budget is spent. The feed shows frontier
+  size after every wave; untested remainder is reported UNKNOWN, never safe.
 
 ## Durable knowledge store (cross-run memory)
 
@@ -1499,8 +1530,8 @@ machine-dependent, recall/FP are not.
 ## zeroday vs ARTEX (sourced comparison)
 
 Full aspect-by-aspect scorecard with evidence for both sides:
-[`SCORECARD.md`](SCORECARD.md). Summary — **11 wins, 9 loses, 10 ties
-(win-or-tie 21/30 = 70.0%)**, scored from a source-level read of
+[`SCORECARD.md`](SCORECARD.md). Summary — **11 wins, 4 loses, 15 ties
+(win-or-tie 26/30 = 86.7%)**, scored from a source-level read of
 `github.com/BaaRai/ARTEX` @ `main` (v0.7.2+; see
 `docs/research/artex-architecture.md`) against this repo's measured
 numbers. No ARTEX run was executed: ARTEX ships a Juice Shop harness
@@ -1517,12 +1548,14 @@ tracker exports, scope gate on actual command/request egress, secrets
 hygiene for agent-run commands, chat TUI.
 
 Where ARTEX is ahead (named loses): planner sophistication
-(event-driven, todos, steer/kill), coverage-frontier termination gate,
-dual-graph richness, skills library (18 vs 4), argv-level intercept
-rules, sandbox egress-allowlist network enforcement, MITM proxy
-maturity (hash-addressed evidence, offline verify), capability
-ledger, cross-worker trace search. Closing those is future work, not
-a claim made here.
+(event-driven, todos, steer/kill), dual-graph richness, sandbox
+egress-allowlist network enforcement, MITM proxy maturity
+(hash-addressed evidence, offline verify). Coverage-frontier
+termination, skills (20 structured, surface-selected), argv intercept
+rules, capability ledger + grants/chains, and cross-worker trace
+search were closed to ties in the scorecard-gap iteration — residual
+ARTEX edges (MCP skill unlocking, resumable worker sessions) are named
+in `SCORECARD.md`, which is why those are ties, not wins.
 
 ## Hardening (Phase 13)
 

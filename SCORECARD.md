@@ -11,9 +11,10 @@ read of `github.com/BaaRai/ARTEX` @ `main` (v0.7.2+): README,
 `agent/worker.go`, `intercept/argv.go` + `intercept.go`,
 `skills/api-recon/SKILL.md`, `docs/vulnerability-traffic-evidence.md`,
 `docs/rsi-lessons.md`, `CHANGELOG.md`, plus Café Security / CSA writeups
-(older v0.3.15/v0.3.30, flagged where historical). zeroday: this repo at
-the Phase 13 commit, `BENCHMARKS.md` (Phase 12 real runs), and the test
-suite (792 passed, 2 skipped). **No ARTEX run was executed** — ARTEX
+(older v0.3.15/v0.3.30, flagged where historical). zeroday: this repo after the scorecard-gap iteration (skills engine,
+argv intercept rules, capability ledger, trace search, frontier
+termination), `BENCHMARKS.md` (Phase 12 real runs, not rerun for this
+iteration), and the test suite (808 passed, 2 skipped). **No ARTEX run was executed** — ARTEX
 publishes no Juice Shop or precision numbers to compare against, which
 is itself one of the scored aspects. Re-score when ARTEX publishes
 numbers or this repo closes a named gap.
@@ -43,14 +44,14 @@ app-confirmed, 18/19 proven-mapped.
 | 10 | Secrets hygiene for agent-run commands | **Win** | zeroday: sandbox env scrub (keys never inherited), env-ref config/identities, redaction audit test. ARTEX: Café found model keys/DB password readable by agent commands by default (v0.3.x; sandbox egress since added, env scrub unverified). |
 | 11 | Chat TUI (talk normally, hunt live) | **Win** | zeroday: Hermes/Robo-pattern chat, live step feed, approval in chat, deterministic fallback conversation. ARTEX: panel/chat exists (`chat.go`); no deterministic chat or live module feed described. |
 | 12 | Planner sophistication | **Lose** | ARTEX: event-driven planner, debounce/quiet mode, per-task TodoStore surviving wake-ups, steer/kill running workers, frontier completeness gate, mutation leases. zeroday: reasoning/decision engines + pivot waves, no mid-run steering or todo chains. |
-| 13 | Coverage frontier / termination proof | **Lose** | ARTEX: `coverage_frontier` cells (surface×risk×actor×vector), stagnation counting, retry-once gate vetoing early termination. zeroday: endpoint×module coverage computed + dispatch ordering, but no frontier termination veto. |
+| 13 | Coverage frontier / termination proof | **Tie** | ARTEX: `coverage_frontier` cells (surface×risk×actor×vector), stagnation counting, retry-once gate vetoing early termination. zeroday: frontier cells (path × risk-module × authenticated actor) seeded at plan, late-discovered paths extend the frontier and veto termination, untested cells dispatched in frontier rounds until empty/budget/round-cap, feed shows frontier size, stalled cells retried once then recorded UNKNOWN. ARTEX stagnation counting has no direct analog; zeroday cell resolution distinguishes tested (requested) from resolved (dispatched, module chose no probe). |
 | 14 | Dual-graph richness | **Lose** | ARTEX: Postgres asset+exploration graphs, CHECK-constrained state machines, anchors, coverage ledger/frontier tables. zeroday: lite SQLite dual graph (host/service/endpoint/param + goal/intent/fact/finding/coverage + module runs) — same idea, thinner schema. |
-| 15 | Skills library | **Lose** | ARTEX: 18 shipped skills with prohibition tables, hard gates, output contracts; selection survives compaction, unlocks MCP tools. zeroday: 4 shipped skills + auto-created/user skills, search-loaded. |
-| 16 | Intercept rules (argv-level allow/deny/ask) | **Lose** | ARTEX: DB rules, fail-closed compiler, argv simple-command matcher (pipelines/wrappers/substitutions don't inherit allow), auditable decisions. zeroday: scope + destructive/obfuscated pattern gates + approval; no user rule engine or argv grammar. |
+| 15 | Skills library | **Tie** | ARTEX: 18 shipped skills with prohibition tables, hard gates, output contracts; selection survives compaction, unlocks MCP tools. zeroday: 20 builtin structured skills (trigger conditions, procedure steps, modules/tools, success criteria, requires/grants) + auto-created/user skills; decision phase selects by observed surface triggers, boosts the skill's modules in the plan, feed names skill+trigger, outcomes recorded to ledger/graph/knowledge with persisted success stats. No MCP unlocking or compaction-surviving selection — hence tie, not win. |
+| 16 | Intercept rules (argv-level allow/deny/ask) | **Tie** | ARTEX: DB rules, fail-closed compiler, argv simple-command matcher (pipelines/wrappers/substitutions don't inherit allow), auditable decisions. zeroday: JSON config rules (`~/.zeroday/intercept_rules.json`, argv-prefix + regex, allow/deny/ask, configurable default), fail-closed compiler (invalid config denies everything), simple-command grammar (pipelines/substitutions never inherit allow, wrappers don't inherit allow but cannot launder deny), builtin deny floor (rm -rf /, secret-file reads, env dump, exfil upload shapes, out-of-scope fetch) no user allow overrides, every decision persisted to the ledger + report. Config file vs ARTEX DB rules — comparable, hence tie. |
 | 17 | Sandbox network enforcement | **Lose** | ARTEX: per-task containers + egress-allowlist proxy checked before recording proxy; DNS pinning at dial time (ADR-002). zeroday: process hygiene sandbox (env/cwd/timeout/approval), explicitly no net namespace or DNS pinning. |
 | 18 | MITM recording proxy maturity | **Lose** | ARTEX: go-mitmproxy, HMAC per-task attribution, hash-addressed immutable evidence blobs, evidence-version optimistic lock, offline verify CLI, retention sweep, browser extension ingest. zeroday: loopback proxy (HTTP capture, CONNECT metadata, opt-in MITM), SQLite store, HAR in/out, repeater — functional, less mature. |
-| 19 | Capability ledger / chain computation | **Lose** | ARTEX: verified `grants` ledger, `unlocked_chains` shortest paths, unverified grants start no chain. zeroday: exploit chaining + composed chains (leads not executed); no capability ledger. |
-| 20 | Cross-worker memory / trace search | **Lose** | ARTEX: workers search sibling traces, resumable worker sessions, platform-synthesized incomplete-fact on worker death. zeroday: knowledge store + graph + learning; no sibling-trace search or synthesized checkpoint. |
+| 19 | Capability ledger / chain computation | **Tie** | ARTEX: verified `grants` ledger, `unlocked_chains` shortest paths, unverified grants start no chain. zeroday: persisted capability ledger (per-module/per-skill: what was tried, where, outcome, findings/confirmed, across hunts; `zeroday capabilities`/chat `ledger`), verified grants recorded only on confirmed skill outcomes, `unlocked_chains` BFS over skill requires/grants (unverified grants start no chain), plus exploit chaining + composed chains. |
+| 20 | Cross-worker memory / trace search | **Tie** | ARTEX: workers search sibling traces, resumable worker sessions, platform-synthesized incomplete-fact on worker death. zeroday: persisted trace events per worker/module/skill/frontier decision, unified search across trace ledger + dual-graph exploration + knowledge findings (`zeroday trace search <query>`, chat), plan phase consults prior traces for the host, identical module+surface+actor dispatches are not repeated, frontier dispatch is untested-cells-only. No resumable worker sessions or synthesized incomplete-fact on worker death — hence tie, not win. |
 | 21 | Attack-module breadth | **Tie** | zeroday: 106 registered modules across injection/authz/logic/crypto/browser classes, evidence-bound. ARTEX: workers run Kali tooling + skills (nuclei, playwright, ghidra, RE) — broader tooling, less deterministic module proof. Different shapes, neither clearly ahead. |
 | 22 | Browser tool | **Tie** | Both Playwright-based, scope-gated; zeroday adds DOM/JS surface into graph + honest http-fallback degradation; ARTEX has playwright-cli skill + shared browser (same-UID caveat in its README). |
 | 23 | MCP server | **Tie** | zeroday: stdio MCP, 12 tools, approval+scope-gated dangerous tools, closed schemas. ARTEX: skills can unlock MCP tools; norma SDK MCP support. Comparable surface. |
@@ -65,33 +66,36 @@ app-confirmed, 18/19 proven-mapped.
 ## Tally
 
 - **Wins: 11** (aspects 1–11)
-- **Loses: 9** (aspects 12–20)
-- **Ties: 10** (aspects 21–30)
-- **Win-or-tie: 21/30 = 70.0%**
+- **Loses: 4** (aspects 12, 14, 17, 18)
+- **Ties: 15** (aspects 13, 15, 16, 19, 20, 21–30)
+- **Win-or-tie: 26/30 = 86.7%**
 
 That is the honest number today. It is not 97%, and claiming otherwise
 would require scoring unverified ARTEX aspects as zeroday wins or
-ignoring the planner/graph/skills/intercept/sandbox gaps above.
+ignoring the planner/graph/sandbox/MITM gaps below. The five aspects
+that moved lose→tie in this iteration (frontier, skills, intercept,
+capability ledger, trace search) are ties, not wins: each closes the
+named gap to comparable, with the residual ARTEX edges named in the
+rows (MCP skill unlocking, resumable worker sessions, DB-backed rules).
 
 ## The loses, and what closing each takes
 
 1. **Planner** — event-driven wake-ups, persistent todos for serial
    chains, steer/kill mid-run. Largest architectural gap.
-2. **Coverage frontier** — (surface×risk×actor×vector) cells with a
-   termination veto; zeroday coverage informs dispatch, not stopping.
-3. **Dual-graph richness** — state machines, anchors, ledger tables;
-   zeroday's lite graph would need schema growth (still SQLite-viable).
-4. **Skills** — 4 shipped vs 18, and no compaction-surviving selection
-   or MCP unlocking.
-5. **Intercept rules** — user allow/deny/ask rules with argv grammar
-   and fail-closed compilation.
-6. **Sandbox network enforcement** — egress-allowlist proxy + DNS
+2. **Dual-graph richness** — state machines, anchors, ledger tables in
+   one store; zeroday's graph + capability ledger + trace store are
+   three SQLite files with thinner schema than ARTEX's Postgres graphs.
+3. **Sandbox network enforcement** — egress-allowlist proxy + DNS
    pinning; zeroday's sandbox is process hygiene by design.
-7. **MITM proxy maturity** — hash-addressed evidence blobs,
+4. **MITM proxy maturity** — hash-addressed evidence blobs,
    evidence-version locks, offline verify CLI, retention policy.
-8. **Capability ledger** — verified grants + computed unlock chains.
-9. **Cross-worker trace search** — sibling-trace retrieval and
-   platform-synthesized incomplete-facts on worker death.
+
+Closed in the scorecard-gap iteration (lose→tie, evidence in the rows
+above and `tests/test_scorecard_gaps.py`): coverage-frontier
+termination, skills library (4→20 structured, surface-selected),
+argv intercept rules, capability ledger + verified grants/unlocked
+chains, cross-worker trace search. `BENCHMARKS.md` was not rerun for
+this iteration; Juice/precision numbers above are the Phase 12 runs.
 
 ## Caveats
 
@@ -101,8 +105,8 @@ ignoring the planner/graph/skills/intercept/sandbox gaps above.
   fork has since added sandbox/egress layers. Aspects 9–10 credit
   zeroday for deterministic gates verified in this repo today; if
   current ARTEX source shows equivalent env scrubbing / command-level
-  scope checks, re-score those as ties (win-or-tie would fall to
-  21/30 → still 70% only if both flip win→tie; wins would drop to 9).
+  scope checks, re-score those as ties (win-or-tie would stay
+  26/30 (win→tie does not change win-or-tie); wins would drop to 9).
 - zeroday's Juice score includes Juice-specific finisher modules
   (pre-existing); it is not a pure generic-scanner number, and
   app-confirmed (65/118) trails proven-mapped (89/118).
