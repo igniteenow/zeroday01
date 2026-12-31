@@ -39,7 +39,7 @@ from textual.containers import Container, Horizontal, VerticalScroll
 from textual.widgets import Static, Tree
 
 from .assistant import ChatController, HandlerResult
-from .chat import ChatBox, _actionable
+from .chat import ChatBox, ScrollFollow, _actionable
 from .scheduler import Scheduler, add_job, load_jobs
 from .tui_theme import (ACCENT, MUTED, PRIMARY, SEV, STATUS_CRIT,
                         STATUS_GOOD, STATUS_WARN, TEXT)
@@ -150,7 +150,7 @@ class _StepReporter:
         self._deck._a_set(node, state, result)
 
 
-class Deck(App):
+class Deck(ScrollFollow, App):
     """The zeroday operations deck: Chat + Activity + composer."""
 
     CSS = THEME_CSS
@@ -161,22 +161,55 @@ class Deck(App):
         Binding("tab", "toggle_activity", "activity", show=False),
         Binding("pageup", "scroll_up", "scroll up", show=False),
         Binding("pagedown", "scroll_down", "scroll down", show=False),
+        Binding("ctrl+home", "scroll_top", "scroll top", show=False),
+        Binding("ctrl+end", "scroll_bottom", "scroll bottom", show=False),
     ]
 
-    def run(self, *args, mouse: bool = False, **kwargs):
-        # Mouse capture OFF: SGR mouse reports leaked into the composer as
-        # typed numbers in Kali/Windows Terminal. PgUp/PgDn scroll chat.
+    def run(self, *args, mouse: bool = True, **kwargs):
+        # Mouse capture ON (Robo/Hermes): wheel = real mouse-scroll
+        # events that scroll the chat; clicks never type. Capture OFF
+        # made Windows Terminal alternate-scroll send arrow-key
+        # fragments ('[A[A[B[B') into the composer. Leaked escape
+        # fragments are additionally stripped in ChatBox.
         return super().run(*args, mouse=mouse, **kwargs)
 
     def action_scroll_up(self) -> None:
-        t = self._transcript()
-        if t is not None:
-            t.scroll_page_up(animate=False)
+        self._user_scroll(self._transcript(), "page_up")
 
     def action_scroll_down(self) -> None:
+        self._user_scroll(self._transcript(), "page_down")
+
+    def action_scroll_top(self) -> None:
+        self._user_scroll(self._transcript(), "top")
+
+    def action_scroll_bottom(self) -> None:
+        self._user_scroll(self._transcript(), "bottom")
+
+    def on_chat_box_scroll_chat(self, event: ChatBox.ScrollChat) -> None:
+        self._user_scroll(self._transcript(), event.action)
+        self._paint_footer()
+
+    def on_mouse_scroll_up(self, event) -> None:
+        self._wheel(event, "line_up")
+
+    def on_mouse_scroll_down(self, event) -> None:
+        self._wheel(event, "line_down")
+
+    def _wheel(self, event, action: str) -> None:
+        """Wheel anywhere scrolls the chat. Over the transcript,
+        VerticalScroll already handled it natively (no double scroll);
+        over composer/activity/header we route it there ourselves."""
         t = self._transcript()
-        if t is not None:
-            t.scroll_page_down(animate=False)
+        if t is None:
+            return
+        x = getattr(event, "screen_x", None)
+        y = getattr(event, "screen_y", None)
+        if x is None or not t.region.contains(int(x), int(y)):
+            self._user_scroll(t, action)
+        else:
+            # Native scroll applied on refresh; then pause/resume follow.
+            self.call_after_refresh(lambda: self._after_native_scroll(t))
+        self._paint_footer()
 
     def __init__(self, target: str | None = None,
                  source_root: str | None = None, agent_chat=None,
@@ -291,7 +324,7 @@ class Deck(App):
                       id="welcome", classes="sys-row")
         body._raw = welcome_plain(info, width)  # type: ignore[attr-defined]
         t.mount(body)
-        t.scroll_end(animate=False)
+        self._maybe_follow(t, force=True)
 
     def _seed_activity(self) -> None:
         """Activity opens populated (engines/tools/scope), never empty."""
@@ -352,7 +385,7 @@ class Deck(App):
             # Live hunt: spinner/phase/elapsed/tally FIRST, never truncated.
             from rich.markup import escape as _esc
             text = (f"[{ACCENT}]{_esc(activity)}[/] [{MUTED}]| target "
-                    f"{self.target or 'none'} · PgUp/PgDn scroll · "
+                    f"{self.target or 'none'} · wheel/PgUp/PgDn scroll · "
                     f"stop = cancel · ^C quit[/]")
         else:
             text = (f"[{STATUS_GOOD}]● {state}[/] [{MUTED}]· {self._brain_label()} "
@@ -361,11 +394,15 @@ class Deck(App):
                     f"Ctrl+J newline · Tab activity · ^C quit · ^L clear · /help[/]")
             if activity:
                 text += f"  [{ACCENT}]{activity}[/]"
+        if not self._follow_tail and self._new_steps:
+            text += (f"  [{STATUS_WARN}]▼ {self._new_steps} new step(s) "
+                     f"below — PgDn/End to follow[/]")
         if text != self._last_footer:
             self._last_footer = text
             self.query_one("#footer", Static).update(text)
 
     def _tick(self) -> None:
+        self._sync_follow(self._transcript())
         if self._live is not None and self._live_since is not None:
             from .livefeed import SPINNER, tally_text
             spin = SPINNER[int(time.monotonic() * 8) % len(SPINNER)]
@@ -466,6 +503,8 @@ class Deck(App):
         if anchor is not None:
             try:
                 anchor.scroll_visible(animate=False)
+                self._follow_tail = False
+                self._sync_follow(self._transcript())
             except Exception:
                 pass
 
@@ -497,8 +536,9 @@ class Deck(App):
         t = self._transcript()
         if t is None:
             return
+        self._before_row(t)
         t.mount(Static(Text.from_markup(text), classes="sys-row"))
-        t.scroll_end(animate=False)
+        self._maybe_follow(t)
 
     def _feed(self, event: dict) -> None:
         """One live step line in Chat (Robo/Hermes feed) + tally tracking."""
@@ -516,12 +556,13 @@ class Deck(App):
             row = Static(Text.from_markup(format_markup(event)),
                          classes="sys-row feed-row")
         row._raw = format_plain(event)  # type: ignore[attr-defined]
+        self._before_row(t)
         # Keep feed above the live spinner row when present.
         if self._live is not None:
             t.mount(row, before=self._live)
         else:
             t.mount(row)
-        t.scroll_end(animate=False)
+        self._maybe_follow(t)
 
     def _add_turn(self, role: str, text: str = "") -> Static | None:
         """Mount a labeled You/Assistant turn; returns the body widget.
@@ -543,8 +584,9 @@ class Deck(App):
                            markup=True)
             body = Static(RichMarkdown(text or "…"), classes="turn")
         body._raw = text  # type: ignore[attr-defined]
+        self._before_row(t)
         t.mount(label, body)
-        t.scroll_end(animate=False)
+        self._maybe_follow(t, force=(role == "user"))
         return body
 
     def _update_turn(self, body, text: str) -> None:
@@ -552,10 +594,12 @@ class Deck(App):
             self._say(text)
             return
         body._raw = text
-        body.update(RichMarkdown(text or "…"))
         t = self._transcript()
         if t is not None:
-            t.scroll_end(animate=False)
+            self._before_row(t)
+        body.update(RichMarkdown(text or "…"))
+        if t is not None:
+            self._maybe_follow(t)
 
     def _fail_turn(self, body, draft: str, msg: str) -> None:
         """Brief explanation in Chat; the draft goes back into the composer."""
@@ -569,7 +613,7 @@ class Deck(App):
         box.focus()
         t = self._transcript()
         if t is not None:
-            t.scroll_end(animate=False)
+            self._maybe_follow(t)
 
     def action_clear_chat(self) -> None:
         t = self._transcript()
@@ -654,8 +698,9 @@ class Deck(App):
                 self._live = Static(Text("⠋ working…", style=ACCENT),
                                     classes="sys-row")
                 self._live._raw = "working…"  # type: ignore[attr-defined]
+                self._before_row(t)
                 t.mount(self._live)
-                t.scroll_end(animate=False)
+                self._maybe_follow(t)
         self.call_from_thread(_begin_live)
 
         def on_event(event: dict) -> None:

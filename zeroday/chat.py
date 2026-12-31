@@ -20,6 +20,7 @@ Layout (Hermes-pattern, chat-only):
 from __future__ import annotations
 
 import re
+import time
 
 from rich.markdown import Markdown as RichMarkdown
 from rich.text import Text
@@ -99,24 +100,147 @@ _MOUSE_SEQ = re.compile(
     r"|(?:\x1b)?\[\d{1,3};\d{1,4};\d{1,4}[Mm]"  # SGR w/o '<'
     r"|\d{1,3};\d{1,4}M")  # leaked fragment '129;27M'
 
+# Other terminal escape fragments that must never type into the composer:
+# bracketed-paste markers, and *runs* of arrow-key fragments. With mouse
+# capture off, Windows Terminal alternate-scroll turns wheel turns into
+# ESC[A / ESC[B; when the ESC is eaten the composer sees '[A[A[B[B...'.
+# A single '[A' inside pasted code is legitimate text and is preserved;
+# only runs of 2+ fragments (or a string that is nothing but fragments)
+# are stripped here. Key-event leaks are handled in ChatBox._on_key.
+_TERM_SEQ = re.compile(
+    r"(?:\x1b)?\[20[01]~"                       # bracketed paste on/off
+    r"|(?:\x1b\[[ABCD]|\x1bO[ABCD])+"           # real CSI/SS3 arrows
+    r"|(?:\[[ABCD]){2,}"                       # leaked '[A[A[B' runs
+    r"|(?:O[ABCD]){3,}")                       # leaked SS3 runs
+
 
 def strip_mouse_sequences(text: str) -> str:
-    """Remove terminal mouse-report escape sequences (SGR/X10) that some
-    terminals (Kali in Windows Terminal) leak into input as literal text
-    like '[<35;112;31M'. Mouse must never type into the composer."""
-    return _MOUSE_SEQ.sub("", text or "")
+    """Remove terminal mouse/escape sequences that some terminals (Kali in
+    Windows Terminal) leak into input as literal text like
+    '[<35;112;31M' or '[A[A[B'. Mouse/scroll must never type into the
+    composer. A lone '[A' in pasted code survives (see _TERM_SEQ)."""
+    text = _MOUSE_SEQ.sub("", text or "")
+    text = _TERM_SEQ.sub("", text)
+    if re.fullmatch(r"(?:\[[ABCD]|O[ABCD])+", text.strip()):
+        return ""
+    return text
+
+
+class ScrollFollow:
+    """Auto-follow-tail for a VerticalScroll transcript.
+
+    Follows new rows while the user is at the bottom; when the user has
+    scrolled up to read history, new rows do NOT yank the view down —
+    they are counted ('▼ N new steps') until the user returns to the
+    bottom, which resumes following.
+    """
+
+    _follow_tail = True
+    _new_steps = 0
+
+    @staticmethod
+    def _at_bottom(t) -> bool:
+        try:
+            # Destination, not the animated offset (which lags behind).
+            pos = float(t.scroll_target_y)
+            return t.max_scroll_y <= 0 or pos >= t.max_scroll_y - 2
+        except Exception:
+            return True
+
+    def _maybe_follow(self, t, force: bool = False) -> None:
+        """Call AFTER mounting/updating a row."""
+        if t is None:
+            return
+        if force or self._follow_tail:
+            self._follow_tail = True
+            self._new_steps = 0
+            t.scroll_end(animate=False)
+        else:
+            self._new_steps += 1
+
+    def _before_row(self, t) -> None:
+        """Call BEFORE mounting a row: if the user is not at the bottom,
+        they are reading history — pause following."""
+        if t is not None and not self._at_bottom(t):
+            self._follow_tail = False
+
+    def _user_scroll(self, t, action: str) -> None:
+        """Apply a user scroll action and update follow state."""
+        if t is None:
+            return
+        if action == "page_up":
+            t.scroll_page_up(animate=False)
+        elif action == "page_down":
+            t.scroll_page_down(animate=False)
+        elif action == "line_up":
+            t.scroll_relative(y=-3, animate=False)
+        elif action == "line_down":
+            t.scroll_relative(y=3, animate=False)
+        elif action == "top":
+            t.scroll_home(animate=False)
+        elif action == "bottom":
+            t.scroll_end(animate=False)
+        # scroll_* applies on refresh, so decide by action now and
+        # re-check the real position after refresh.
+        if action in ("page_up", "line_up", "top"):
+            if t.max_scroll_y > 0:
+                self._follow_tail = False
+        elif action == "bottom":
+            self._follow_tail = True
+            self._new_steps = 0
+        else:  # page_down / line_down: resume only if bottom reached
+            self._follow_tail = False
+            refresh = getattr(self, "call_after_refresh", None)
+            if refresh is not None:
+                refresh(lambda: self._sync_follow(t))
+
+    def _after_native_scroll(self, t) -> None:
+        if self._at_bottom(t):
+            self._follow_tail = True
+            self._new_steps = 0
+        elif t.max_scroll_y > 0:
+            self._follow_tail = False
+
+    def _sync_follow(self, t) -> None:
+        """Resume following if the user scrolled back to the bottom by
+        any route (native wheel over the transcript, scrollbar drag)."""
+        if t is not None and not self._follow_tail and self._at_bottom(t):
+            self._follow_tail = True
+            self._new_steps = 0
 
 
 class ChatBox(TextArea):
-    """Bordered multiline composer: Enter sends, Ctrl+J inserts a newline."""
+    """Bordered multiline composer: Enter sends, Ctrl+J inserts a newline.
+
+    Scroll keys are intercepted HERE, in the focused widget — TextArea's
+    own bindings (pageup = cursor_page_up, up/down/home/end = cursor)
+    otherwise swallow them before app bindings ever see them, which is
+    why PgUp/PgDn didn't scroll the chat. PgUp/PgDn always scroll the
+    transcript; Up/Down/Home/End scroll it when the composer is empty
+    (multiline editing untouched otherwise); Ctrl+Up/Down/Home/End
+    always scroll.
+    """
 
     class Submitted(Message):
         def __init__(self, box: "ChatBox") -> None:
             self.box = box
             super().__init__()
 
+    class ScrollChat(Message):
+        def __init__(self, action: str) -> None:
+            self.action = action
+            super().__init__()
+
+    # A '[' (or SS3 'O') immediately followed (<60ms) by A/B/C/D is a
+    # leaked arrow-key fragment from alternate-scroll, not typing: the
+    # '[' is removed and A/B scroll the chat instead. Typing a literal
+    # '[A' slower than that, or pasting it, keeps the text.
+    _FRAG_WINDOW_S = 0.06
+
     def __init__(self) -> None:
         super().__init__(id="composer", show_line_numbers=False, soft_wrap=True)
+        self._frag_char = ""
+        self._frag_at = 0.0
 
     def insert(self, text, *args, **kwargs):
         return super().insert(strip_mouse_sequences(str(text)), *args, **kwargs)
@@ -131,34 +255,91 @@ class ChatBox(TextArea):
             return
         await super()._on_paste(event)
 
+    def _scroll(self, event, action: str) -> None:
+        event.prevent_default()
+        event.stop()
+        self.post_message(self.ScrollChat(action))
+
     async def _on_key(self, event) -> None:
-        # Swallow leaked mouse-report fragments whole; never type them.
+        key = event.key
         ch = getattr(event, "character", None) or ""
+        now = time.monotonic()
+        # Leaked arrow fragment: '[A' / '[B' / 'OA' arriving as key chars.
+        # Burst timing, or a lone '[' in an otherwise empty composer
+        # (wheel leak while hunting); 'arr[A' typed as code is preserved.
+        lone_bracket = (self._frag_char == "["
+                        and self.text.strip() == "[")
+        if (ch in "ABCD" and self._frag_char in "[O"
+                and (now - self._frag_at <= self._FRAG_WINDOW_S
+                     or lone_bracket)):
+            self._frag_char = ""
+            event.prevent_default()
+            event.stop()
+            self.action_delete_left()  # remove the '[' just inserted
+            if ch == "A":
+                self.post_message(self.ScrollChat("line_up"))
+            elif ch == "B":
+                self.post_message(self.ScrollChat("line_down"))
+            return
+        if ch in "[O":
+            self._frag_char, self._frag_at = ch, now
+        elif ch:
+            self._frag_char = ""
+        # Swallow leaked mouse-report fragments whole; never type them.
         if ch and strip_mouse_sequences(ch) != ch:
             event.prevent_default()
             event.stop()
             return
-        if event.key == "enter":
+        if key == "escape":
+            event.prevent_default()
+            event.stop()
+            return
+        if key == "enter":
             event.prevent_default()
             event.stop()
             self.post_message(self.Submitted(self))
             return
-        if event.key == "ctrl+j":
+        if key == "ctrl+j":
             event.prevent_default()
             event.stop()
             self.insert("\n")
             return
+        # --- transcript scrolling (see class docstring) ---
+        if key == "pageup":
+            return self._scroll(event, "page_up")
+        if key == "pagedown":
+            return self._scroll(event, "page_down")
+        if key == "ctrl+up":
+            return self._scroll(event, "line_up")
+        if key == "ctrl+down":
+            return self._scroll(event, "line_down")
+        if key == "ctrl+home":
+            return self._scroll(event, "top")
+        if key == "ctrl+end":
+            return self._scroll(event, "bottom")
+        if not self.text.strip():
+            if key == "up":
+                return self._scroll(event, "line_up")
+            if key == "down":
+                return self._scroll(event, "line_down")
+            if key == "home":
+                return self._scroll(event, "top")
+            if key == "end":
+                return self._scroll(event, "bottom")
         await super()._on_key(event)
 
 
-class ChatApp(App):
+class ChatApp(ScrollFollow, App):
     """The zeroday chat surface.
 
-    Mouse capture is OFF by default: in Kali/Windows Terminal, SGR mouse
-    reports leaked into the composer as typed numbers. Keyboard scrolls.
+    Mouse capture is ON: the wheel then arrives as proper mouse-scroll
+    events and scrolls the transcript (Robo/Hermes behaviour). Capture
+    OFF was worse — Windows Terminal alternate-scroll turned wheel
+    turns into arrow-key fragments ('[A[A[B') typed into the composer.
+    Any escape fragment that still leaks is stripped in ChatBox.
     """
 
-    def run(self, *args, mouse: bool = False, **kwargs):
+    def run(self, *args, mouse: bool = True, **kwargs):
         return super().run(*args, mouse=mouse, **kwargs)
 
     CSS = CSS
@@ -179,8 +360,8 @@ class ChatApp(App):
             pass
         with Container(id="composer-wrap"):
             yield ChatBox()
-        yield Static(f"Enter send · Ctrl+J newline · Ctrl+C quit",
-                     id="hintline")
+        yield Static("Enter send · Ctrl+J newline · wheel/PgUp/PgDn scroll"
+                     " · Ctrl+C quit", id="hintline")
 
     def on_mount(self) -> None:
         brain = self._get_brain()
@@ -200,11 +381,36 @@ class ChatApp(App):
 
     # ------------------------------------------------------------ transcript
 
+    def _transcript(self) -> VerticalScroll:
+        return self.query_one("#transcript", VerticalScroll)
+
+    def on_chat_box_scroll_chat(self, event: ChatBox.ScrollChat) -> None:
+        self._user_scroll(self._transcript(), event.action)
+
+    def on_mouse_scroll_up(self, event) -> None:
+        self._wheel(event, "line_up")
+
+    def on_mouse_scroll_down(self, event) -> None:
+        self._wheel(event, "line_down")
+
+    def _wheel(self, event, action: str) -> None:
+        # Over the transcript, VerticalScroll already scrolled natively;
+        # anywhere else (composer/header) route the wheel to the chat.
+        t = self._transcript()
+        x = getattr(event, "screen_x", None)
+        y = getattr(event, "screen_y", None)
+        if x is None or not t.region.contains(int(x), int(y)):
+            self._user_scroll(t, action)
+        else:
+            # Native scroll applied on refresh; then pause/resume follow.
+            self.call_after_refresh(lambda: self._after_native_scroll(t))
+
     def _system_row(self, text: str) -> None:
         row = Static(f"[{MUTED}]{text}[/]", classes="sys-row", markup=True)
-        t = self.query_one("#transcript", VerticalScroll)
+        t = self._transcript()
+        self._before_row(t)
         t.mount(row)
-        t.scroll_end(animate=False)
+        self._maybe_follow(t)
 
     def _add_turn(self, role: str, text: str = "") -> Static:
         """Mount a labeled turn; returns the body widget for updates.
@@ -222,15 +428,18 @@ class ChatApp(App):
                            markup=True)
             body = Static(RichMarkdown(text or "…"), classes="turn")
         body._raw = text  # type: ignore[attr-defined]
-        t = self.query_one("#transcript", VerticalScroll)
+        t = self._transcript()
+        self._before_row(t)
         t.mount(label, body)
-        t.scroll_end(animate=False)
+        self._maybe_follow(t, force=(role == "user"))
         return body
 
     def _update_turn(self, body: Static, text: str) -> None:
         body._raw = text  # type: ignore[attr-defined]
+        t = self._transcript()
+        self._before_row(t)
         body.update(RichMarkdown(text or "…"))
-        self.query_one("#transcript", VerticalScroll).scroll_end(animate=False)
+        self._maybe_follow(t)
 
     def _fail_turn(self, body: Static, draft: str, msg: str) -> None:
         """Show the actionable error where the reply would appear, then give
@@ -240,7 +449,7 @@ class ChatApp(App):
         box = self.query_one("#composer", ChatBox)
         box.text = draft
         box.focus()
-        self.query_one("#transcript", VerticalScroll).scroll_end(animate=False)
+        self._maybe_follow(self._transcript())
 
     # ------------------------------------------------------------ input
 

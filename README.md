@@ -168,8 +168,11 @@ phase banners (🔍 RECON → 🗺 ENUMERATE → 🧭 DECISION → ⚔ ATTACK �
 and findings the moment they are found, severity-colored
 (🔴 CRITICAL / 🟠 HIGH / 🟡 MEDIUM), with a spinner + elapsed timer +
 running tally in the status bar. The Activity panel mirrors the same
-feed. Scroll with **PgUp/PgDn** (mouse capture is off on purpose, so
-mouse movement can never type into the input).
+feed. Scroll back anytime with the **mouse wheel, PgUp/PgDn, or
+Up/Down** (composer empty); **Home/End** jump to top/bottom. While you
+are scrolled up reading, new steps don't yank the view down — the
+footer counts them (`▼ N new steps below`) until you return to the
+bottom. Clicking/moving the mouse never types into the input.
 When it finishes, keep talking in the same chat:
 
 ```

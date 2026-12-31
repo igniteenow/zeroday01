@@ -91,8 +91,9 @@ def test_mouse_sequences_never_type_into_composer():
     assert strip_mouse_sequences(leak + "hunt x") == "hunt x"
     assert strip_mouse_sequences("hunt http://127.0.0.1:5001") == \
         "hunt http://127.0.0.1:5001"
-    # Root cause fix: mouse capture off by default.
-    assert inspect.signature(Deck.run).parameters["mouse"].default is False
+    # Root cause fix: mouse capture ON (wheel = real scroll events;
+    # capture OFF made alternate-scroll type '[A[A[B' into the composer).
+    assert inspect.signature(Deck.run).parameters["mouse"].default is True
 
     async def go():
         app = Deck()
