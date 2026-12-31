@@ -1869,3 +1869,15 @@ in `SCORECARD.md`, which is why those are ties, not wins.
 ```bash
 uv run pytest tests/ -q
 ```
+
+
+## Brain — think like a human pentester
+
+Every hunt runs the thinking layer after enumeration: it walks the
+discovered surface, gets curious about odd responses, keeps a
+hypothesis notebook, pokes differentially, chains tiny bugs, and
+narrates in the feed. In chat just say `think like a human on
+<target>` or hunt normally. CLI: brain is on by default;
+`--no-brain` skips it, `--brain-requests N` caps its requests.
+State-changing pokes follow your approval mode (manual = denied
+unless you approve); scope and budgets are the hunt's own.

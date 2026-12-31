@@ -157,6 +157,9 @@ class PentestAgent:
         max_planner_dispatches: int = 24,
         planner_debounce_s: float = 2.0,
         exact_scope_hosts: list[str] | None = None,
+        enable_brain: bool = True,
+        brain_approval=None,
+        brain_max_requests: int = 220,
     ) -> None:
         self.target = target
         self.rate_limit = rate_limit
@@ -251,6 +254,10 @@ class PentestAgent:
         self.enable_race = enable_race
         self.enable_browser = enable_browser
         self.max_waves = max_waves
+        self.enable_brain = enable_brain
+        self.brain_approval = brain_approval
+        self.brain_max_requests = brain_max_requests
+        self.brain_result = None
         self.auto_skill = auto_skill
         self.verify_findings = verify_findings
         self.enable_learning = enable_learning
@@ -1095,6 +1102,7 @@ class PentestAgent:
             self._stack_sig = stack_signature(self.info, self.target)
             self.research_phase()
             self.enumerate_phase()
+            self.brain_phase()
             plan = self.plan_phase()
             self.attack_phase(plan)
             self._raise_if_budget_exhausted()
@@ -1202,6 +1210,68 @@ class PentestAgent:
             self.info["probe_cache"] = dict(_cache.stats)
         self._emit_budget('hunt end')
         return self.finalize()
+
+    def brain_phase(self):
+        """Human-pentester thinking layer (Ahmi's HackerBrain), wired in.
+
+        Runs after enumeration so it thinks over discovered surface,
+        before the module plan so its findings/hypotheses inform the
+        attack. Scope/governor/budget are the hunt's own (shared
+        client); state-changing pokes go through brain_approval when
+        the operator surface supplied one (chat approval modes),
+        otherwise the hunt order itself is the authorization for
+        in-scope work. Findings already passed the validation gate
+        inside the brain; they merge deduped here.
+        """
+        if not getattr(self, "enable_brain", True):
+            return None
+        self._phase("brain", "Brain: thinking like a human pentester")
+        surface = list(self.info.get("surface") or [])
+        if not surface:
+            surface = [{"method": "GET", "path": p, "params": []}
+                       for p in (self.info.get("endpoints") or [])]
+        if not surface:
+            surface = [{"method": "GET", "path": "/", "params": []}]
+        from .brain import HackerBrain
+        from .governor import BudgetExceeded
+        approval = self.brain_approval
+        brain = HackerBrain(
+            self.client, llm=self.llm, knowledge=self.knowledge,
+            approval=approval,
+            allow_state_changing=approval is None,
+            max_requests=max(20, int(self.brain_max_requests or 220)))
+        try:
+            result = brain.hunt(surface)
+        except BudgetExceeded:
+            raise
+        except Exception as exc:  # brain failure never fails the hunt
+            self._log(f"    [brain] stopped early ({exc}); "
+                      "untested threads are UNKNOWN, never safe")
+            self.info["brain"] = {"error": str(exc), "verdict": "UNKNOWN"}
+            return None
+        self.brain_result = result
+        for line in result.transcript:
+            self._emit({"type": "narration", "agent": "brain",
+                        "text": line})
+            self._log(f"    [brain] {line}")
+        existing = {(f.title, f.endpoint) for f in self.findings}
+        added = [f for f in result.findings
+                 if (f.title, f.endpoint) not in existing]
+        self.findings.extend(added)
+        if added:
+            try:
+                self._planner_observe(added)
+            except Exception:
+                pass
+        self.info["brain"] = {
+            "verdict": result.verdict, "stats": result.stats,
+            "transcript": result.transcript[-80:],
+            "notebook": brain.notebook.counts(),
+            "findings_added": len(added)}
+        self._emit({"type": "agent", "agent": "brain",
+                    "text": f"Brain done: {result.verdict} "
+                            f"({len(added)} new finding(s))"})
+        return result
 
     # ------------------------------------------------------------ phases
     # Each phase is exposed as a callable step so an agent can interleave

@@ -1078,6 +1078,10 @@ def parse_intent(text: str, session: AgentChatSession | None = None) -> Intent:
         _src = _wb.group(1).rstrip(" ,.!?").strip("\"'")
         _tgt = extract_url(_wb.group(2) or "")
         return Intent("whitebox", {"source": _src, "target": _tgt})
+    if re.search(r"\b(think like a human|use your brain|brain notebook|"
+                 r"what is your brain|brain status)\b", low):
+        _bt = extract_host_url(body) or (session.target if session else None)
+        return Intent("hunt", {"target": _bt, "brain": True})
     if low in ("five agents", "specialists", "show agents",
                "agent roster", "/agents"):
         return Intent("specialists", {})
@@ -2373,6 +2377,10 @@ class AgentChat:
             kwargs.setdefault("knowledge_db", str(self.knowledge_db))
         kwargs.setdefault("out_dir", self.out_dir)
         kwargs.setdefault("llm", self.llm)
+        kwargs.setdefault("enable_brain", True)
+        kwargs.setdefault(
+            "brain_approval",
+            (lambda action: self.approval_mode != "manual"))
         kwargs.setdefault("source_dir", self.session.source_root)
         if on_event is not None:
             kwargs.setdefault("on_event",

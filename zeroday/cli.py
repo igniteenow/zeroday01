@@ -90,6 +90,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-smuggling", action="store_true", help="Skip raw-socket request-smuggling probes.")
     p.add_argument("--no-race", action="store_true", help="Skip race-condition probes.")
     p.add_argument("--no-browser", action="store_true", help="Skip headless-browser probes (DOM XSS / client-side).")
+    p.add_argument("--no-brain", action="store_true", help="Skip the human-pentester thinking layer (HackerBrain).")
+    p.add_argument("--brain-requests", type=int, default=220, help="Request budget for the thinking layer (default 220).")
     p.add_argument("--fleet", action="store_true", help="XBOW-shaped attack wave: short-lived parallel workers + coordinator + ledger (wave 1).")
     p.add_argument("--classic", action="store_true", help="Classic shell instead of the operations deck (bare invocation).")
     p.add_argument("--daemon", action="store_true", help="Headless 24/7: run scheduled hunts from ~/.zeroday/jobs.json forever.")
@@ -2297,6 +2299,8 @@ def _main_impl(argv: list[str] | None = None) -> int:
         graph_db=args.graph_db,
         enable_graph=not args.no_graph,
         resume=args.resume,
+        enable_brain=not args.no_brain,
+        brain_max_requests=args.brain_requests,
     )
 
     if args.focus:

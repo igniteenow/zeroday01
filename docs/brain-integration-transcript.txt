@@ -1,0 +1,129 @@
+
+========================================================================
+  LAB: SHOP        http://127.0.0.1:32951
+========================================================================
+  [explore] walking the app like a user first — 5 surface entries (goals: admin, rce, data)
+  [explore] GET http://127.0.0.1:32951/ → 200 (45b)
+  [explore] GET http://127.0.0.1:32951/product?item=zdprobe&price=10 → 200 (29b)
+  [curiosity] http://127.0.0.1:32951/product?item=zdprobe&price=10: parameter 'item' is reflected — the app evaluates what I send
+  [hypothesis] H1 opened: price-tamper on /product (parameter 'price' is price-tamper-shaped)
+  [hypothesis] H2 opened: injection on /product (curiosity: parameter 'item' is reflected — the app evaluates what I send)
+  [explore] GET http://127.0.0.1:32951/order?item=zdprobe&price=10 → 200 (17b)
+  [hypothesis] H3 opened: price-tamper on /order (parameter 'price' is price-tamper-shaped)
+  [hypothesis] H4 opened: price-tamper on /order (path '/order' is price-tamper-shaped)
+  [explore] GET http://127.0.0.1:32951/checkout?step=1 → 200 (32b)
+  [hypothesis] H5 opened: workflow-skip on /checkout (parameter 'step' is workflow-skip-shaped)
+  [hypothesis] H6 opened: price-tamper on /checkout (path '/checkout' is price-tamper-shaped)
+  [explore] POST http://127.0.0.1:32951/coupon/redeem → 200 (12b)
+  [hypothesis] H7 opened: coupon-abuse on /coupon/redeem (parameter 'code' is coupon-abuse-shaped)
+  [explore] GET http://127.0.0.1:32951/coupon/redeem → 404 (9b)
+  [poke] H2 → GET http://127.0.0.1:32951/product?item=x%27 [error-probe]
+  [hypothesis] H2 parked — angles exhausted for now (error-probe)
+  [poke] H1 → GET http://127.0.0.1:32951/product?price=-50 [negative-price]
+  [hypothesis] H1 parked — angles exhausted for now (negative-price)
+  [poke] H3 → GET http://127.0.0.1:32951/order?price=-50 [negative-price]
+  [judgment] H3 CONFIRMED (price-manipulation) — negative-price marker matched on payload response (200) and is absent from the control response
+  [proof] IMPACT: price-manipulation via negative-price — negative-price marker matched on payload response (200) and is absent from the control response
+  [judgment] H4 duplicates an already-proven price-manipulation — counted once, not re-fired
+  [poke] H6 → GET http://127.0.0.1:32951/checkout?price=-50 [negative-price]
+  [hypothesis] H6 parked — angles exhausted for now (negative-price)
+  [poke] H7 → POST http://127.0.0.1:32951/coupon/redeem body=code=ZD-608CF8051 [coupon-reuse]
+  [poke] H7 → POST http://127.0.0.1:32951/coupon/redeem twice (baseline, then the same code again; generated probes (app advertised no code))
+  [judgment] H7 CONFIRMED (coupon-reuse) — the same code redeemed twice with discount applied both times — single-use limit not enforced server-side
+  [proof] IMPACT: coupon-reuse via coupon-reuse — the same code redeemed twice with discount applied both times — single-use limit not enforced server-side
+  [poke] H5 → GET http://127.0.0.1:32951/checkout?step=3 [skip-to-step-3]
+  [judgment] H5 CONFIRMED (workflow-skip) — skip-to-step-3 marker matched on payload response (200) and is absent from the control response
+  [proof] IMPACT: workflow-skip via skip-to-step-3 — skip-to-step-3 marker matched on payload response (200) and is absent from the control response
+  [judgment] H1 closed — every angle tried (negative-price)
+  [judgment] H2 closed — every angle tried (error-probe)
+  [judgment] H6 closed — every angle tried (negative-price)
+  [verdict] UNKNOWN until proven otherwise: 3 confirmed finding(s), 0 lead(s); hypotheses 3 confirmed, 3 refuted, 0 escalated, 1 duplicate, 0 blocked-by-approval, 0 open threads revisit later — 'looks hardened' is a state of budget, not a state of target
+  → proven: ['coupon-reuse', 'price-manipulation', 'workflow-skip']
+  ✓ all expected impact proven
+
+========================================================================
+  LAB: RACE        http://127.0.0.1:46813
+========================================================================
+  [explore] walking the app like a user first — 1 surface entry (goals: admin, rce, data)
+  [explore] POST http://127.0.0.1:46813/redeem → 200 (12b)
+  [hypothesis] H1 opened: coupon-abuse on /redeem (parameter 'code' is coupon-abuse-shaped)
+  [poke] H1 → POST http://127.0.0.1:46813/redeem body=code=ZD-48AB0A981 [coupon-reuse]
+  [poke] H1 → POST http://127.0.0.1:46813/redeem twice (baseline, then the same code again; generated probes (app advertised no code))
+  [judgment] H1 sequential reuse refused ('already used') — is the check-then-redeem window racy?
+  [poke] H1 → POST http://127.0.0.1:46813/redeem body=code=ZD-6F8CB4682 [coupon-race]
+  [poke] H1 → 6 concurrent POST http://127.0.0.1:46813/redeem (TOCTOU window, governor and rate limit intact)
+  [judgment] H1 CONFIRMED (race-condition) — 6/6 concurrent redeems succeeded — the check-then-redeem window is racy
+  [proof] IMPACT: race-condition via coupon-race — 6/6 concurrent redeems succeeded — the check-then-redeem window is racy
+  [verdict] UNKNOWN until proven otherwise: 1 confirmed finding(s), 0 lead(s); hypotheses 1 confirmed, 0 refuted, 0 escalated, 0 duplicate, 0 blocked-by-approval, 0 open threads revisit later — 'looks hardened' is a state of budget, not a state of target
+  → proven: ['race-condition']
+  ✓ all expected impact proven
+
+========================================================================
+  LAB: CHAIN       http://127.0.0.1:41407
+========================================================================
+  [explore] walking the app like a user first — 5 surface entries (goals: admin, rce, data)
+  [explore] GET http://127.0.0.1:41407/ → 200 (46b)
+  [explore] GET http://127.0.0.1:41407/api/users/1 → 200 (54b)
+  [curiosity] http://127.0.0.1:41407/api/users/1: body leaks an admin role marker — whose account is this, and can I get one?
+  [curiosity] http://127.0.0.1:41407/api/users/1: body carries 1 email identity — personal data in reach
+  [hypothesis] H1 opened: idor on /api/users/1 (numeric object id in the path — swap it)
+  [hypothesis] H2 opened: mass-assignment on /api/users/1 (response JSON carries 'role' — mass-assignment-shaped field)
+  [explore] POST http://127.0.0.1:41407/register → 200 (39b)
+  [curiosity] http://127.0.0.1:41407/register: parameter 'user' is reflected — the app evaluates what I send
+  [hypothesis] H3 opened: mass-assignment on /register (path '/register' is mass-assignment-shaped)
+  [hypothesis] H4 opened: injection on /register (curiosity: parameter 'user' is reflected — the app evaluates what I send)
+  [explore] POST http://127.0.0.1:41407/login → 200 (24b)
+  [curiosity] http://127.0.0.1:41407/login: parameter 'user' is reflected — the app evaluates what I send
+  [hypothesis] H5 opened: injection on /login (curiosity: parameter 'user' is reflected — the app evaluates what I send)
+  [explore] GET http://127.0.0.1:41407/admin → 403 (9b)
+  [curiosity] http://127.0.0.1:41407/admin: answered 403 where 1 sibling(s) answered 200 — this door behaves differently, check why
+  [hypothesis] H6 opened: mass-assignment on /admin (curiosity: answered 403 where 1 sibling(s) answered 200 — this door behaves differently, check why (privileged path behaves differently))
+  [explore] GET http://127.0.0.1:41407/register → 404 (9b)
+  [curiosity] http://127.0.0.1:41407/register: answered 404 where 2 sibling(s) answered 200 — this door behaves differently, check why
+  [explore] GET http://127.0.0.1:41407/login → 404 (9b)
+  [curiosity] http://127.0.0.1:41407/login: answered 404 where 3 sibling(s) answered 200 — this door behaves differently, check why
+  [poke] H2 → FLOW http://127.0.0.1:41407/admin [register-role-admin]
+  [chain] H2 tiny+tiny=critical: register trusts client role fields + account authorizes /admin — self-made privileged account
+  [judgment] H2 CONFIRMED (admin-access) — registered with client-supplied role fields, authenticated, /admin answered 200 with privileged content ('ADMIN PANEL: users=2 flag=ZD{tiny_plus_tiny_equals_critical}'); unauthenticated control answered 403
+  [proof] IMPACT: admin-access via register-role-admin — registered with client-supplied role fields, authenticated, /admin answered 200 with privileged content ('ADMIN PANEL: users=2 flag=ZD{tiny_plus_tiny_equals_critical}'); unauthenticated control answered 403
+  [judgment] H6 duplicates an already-proven admin-access — counted once, not re-fired
+  [poke] H1 → GET http://127.0.0.1:41407/api/users/2 [swap-id-2]
+  [judgment] H1 CONFIRMED (data-read) — swapped id 1→2 returned another identity's data ['2', 'bob@lab.local'] — absent from own-id and nonexistent-id controls
+  [proof] IMPACT: data-read via swap-id-2 — swapped id 1→2 returned another identity's data ['2', 'bob@lab.local'] — absent from own-id and nonexistent-id controls
+  [judgment] H3 duplicates an already-proven admin-access — counted once, not re-fired
+  [poke] H4 → GET http://127.0.0.1:41407/register?user=x%27 [error-probe]
+  [hypothesis] H4 parked — angles exhausted for now (error-probe)
+  [poke] H5 → GET http://127.0.0.1:41407/login?user=x%27 [error-probe]
+  [hypothesis] H5 parked — angles exhausted for now (error-probe)
+  [judgment] H4 closed — every angle tried (error-probe)
+  [judgment] H5 closed — every angle tried (error-probe)
+  [verdict] UNKNOWN until proven otherwise: 2 confirmed finding(s), 0 lead(s); hypotheses 2 confirmed, 2 refuted, 0 escalated, 2 duplicate, 0 blocked-by-approval, 0 open threads revisit later — 'looks hardened' is a state of budget, not a state of target
+  → proven: ['admin-access', 'data-read']
+  ✓ all expected impact proven
+
+========================================================================
+  LAB: WAF         http://127.0.0.1:41697
+========================================================================
+  [explore] walking the app like a user first — 1 surface entry (goals: admin, rce, data)
+  [explore] GET http://127.0.0.1:41697/search?q=zdprobe → 200 (22b)
+  [curiosity] http://127.0.0.1:41697/search?q=zdprobe: parameter 'q' is reflected — the app evaluates what I send
+  [hypothesis] H1 opened: injection on /search (parameter 'q' is injection-shaped)
+  [poke] H1 → GET http://127.0.0.1:41697/search?q=x%27 [error-probe]
+  [chain] H1 error text shows input reaches a query — opening sqli extraction thread (lead only, nothing claimed)
+  [hypothesis] H2 opened: sqli on /search (chained from H1: SQL error on single-quote probe, absent from benign control)
+  [poke] H2 → GET http://127.0.0.1:41697/search?q=x%27+UNION+SELECT+version%28%29%2C%27ZD%27%7C%7C%287%2A191%29%7C%7C%27CANARY%27--+- [union-extract]
+  [judgment] H2 blocked (403) — the filter saw the payload; mutating it
+  [hypothesis] H3 opened: waf-bypass on /search (WAF blocked H2's payload — evolve it)
+  [poke] H3 → GET http://127.0.0.1:41697/search?q=x%27+UnIoN+SeLeCt+vErSiOn%28%29%2C%27Zd%27%7C%7C%287%2A191%29%7C%7C%27cAnArY%27--+- [mutate-case]
+  [judgment] H3 mutate-case still blocked (403) — next mutation family
+  [poke] H3 → GET http://127.0.0.1:41697/search?q=x%27%2F%2A%2A%2FUNION%2F%2A%2A%2FSELECT%2F%2A%2A%2Fversion%28%29%2C%27ZD%27%7C%7C%287%2A191%29%7C%7C%27CANARY%27--%2F%2A%2A%2F- [mutate-comment]
+  [judgment] H3 CONFIRMED (sqli) — extracted DB version token 3.40.1 in payload response, absent from benign control http://127.0.0.1:41697/search?q=zdbenignterm
+  [proof] IMPACT: sqli via mutate-comment — extracted DB version token 3.40.1 in payload response, absent from benign control http://127.0.0.1:41697/search?q=zdbenignterm
+  [learning] remembered: mutation family 'comment' beats this filter — starting warm next time
+  [verdict] UNKNOWN until proven otherwise: 1 confirmed finding(s), 0 lead(s); hypotheses 1 confirmed, 0 refuted, 2 escalated, 0 duplicate, 0 blocked-by-approval, 0 open threads revisit later — 'looks hardened' is a state of budget, not a state of target
+  → proven: ['sqli']
+  ✓ all expected impact proven
+
+========================================================================
+  ✓ brain proven on all four bug classes
+========================================================================
