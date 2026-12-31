@@ -14,19 +14,19 @@ read of `github.com/BaaRai/ARTEX` @ `main` (v0.7.2+): README,
 (older v0.3.15/v0.3.30, flagged where historical). zeroday: this repo after the scorecard-gap iteration (skills engine,
 argv intercept rules, capability ledger, trace search, frontier
 termination), `BENCHMARKS.md` (Phase 12 real runs, not rerun for this
-iteration), and the test suite (897 passed, 2 skipped). **No ARTEX run was executed** — ARTEX
+iteration), and the test suite (988 passed, 2 skipped). **No ARTEX run was executed** — ARTEX
 publishes no Juice Shop or precision numbers to compare against, which
 is itself one of the scored aspects. Re-score when ARTEX publishes
 numbers or this repo closes a named gap.
 
 **Headline numbers (zeroday, measured):** Juice Shop v20.5.0 fresh
-instance, deterministic, $0: 90/118 proven-mapped (76.3%), 67/118
-app-confirmed, 87/105 automatable proven; audited precision 72/72
+instance, deterministic, $0, browser on: 99/118 proven-mapped (83.9%), 74/118
+app-confirmed, 95/105 automatable proven; audited precision 77/77
 confirmed real (100% on that run); benign fixture 0 confirmed; demo
 recall 24/25 planted. ARTEX: Juice harness ships (19-challenge suite)
 but no published results; its docs state judge precision/gates are
-"unmeasured". On ARTEX's own 19-challenge subset zeroday scored 10/19
-app-confirmed, 18/19 proven-mapped.
+"unmeasured". Demo hunt 143s/2604 requests after frontier/dispatch
+dedupe (was 876s/14108), recall 24/25, benign 0 confirmed.
 
 ## Scorecard
 
@@ -78,10 +78,10 @@ attribution/extension ingest), which is why they are ties, not wins.
 
 ## Former loses — closed to tie, residual edges
 
-1. **Planner** — intent-granularity steering, deterministic rules; ARTEX LLM rounds steer mid-tool-call. No chat/CLI steer surface yet (API only).
+1. **Planner** — intent-granularity steering, deterministic rules; ARTEX LLM rounds steer mid-tool-call. Chat/CLI steer surface wired (`zeroday planner steer|kill|pause|resume`, chat intents, approval-gated kill).
 2. **Dual-graph** — SQLite single-writer; agent doesn't yet pass identity/intent into every graph write.
 3. **Sandbox egress** — proxy-only mode cooperative on Windows/macOS/no-userns; same UID, no mount namespace.
-4. **MITM** — no HMAC per-task attribution, no browser-extension ingest, HTTP/1.1 only, no CLI wiring for rules/verify (API + live JSON).
+4. **MITM** — no HMAC per-task attribution, no browser-extension ingest, HTTP/1.1 only, CLI/chat wiring for rules/verify added (`zeroday proxy rules|verify`).
 
 ## Caveats
 
@@ -95,7 +95,7 @@ attribution/extension ingest), which is why they are ties, not wins.
   26/30 (win→tie does not change win-or-tie); wins would drop to 9).
 - zeroday's Juice score includes Juice-specific finisher modules
   (pre-existing); it is not a pure generic-scanner number, and
-  app-confirmed (67/118) trails proven-mapped (90/118).
+  app-confirmed (74/118) trails proven-mapped (99/118).
 - Aspect selection is ours. A buyer weighting planner autonomy or
   sandbox isolation above measured precision would rank ARTEX ahead;
   a buyer weighting reproducible numbers, $0 deterministic runs, and
