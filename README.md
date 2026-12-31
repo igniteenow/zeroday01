@@ -214,6 +214,40 @@ Same chat box, plain English:
 `stop` cancels a running task. For a real target you are authorized to
 test: `❯ let's hunt https://your-authorized-target.example`.
 
+### Step 7b — Talk to it like a pentester (exact phrases that work)
+
+Copy-paste these into the chat box (swap in a target you own or are
+authorized to test). A work order is never treated as small talk, even
+when it starts with "hey":
+
+```
+❯ Hey We are going to hunt on only microsoft.com and that is the only domain allowed so you need to thoroughly download the har file and go through all of that and also make sure if you can deeply run a hunt on it without ignoring a single gap or anything
+❯ only example.com, download the HAR from https://example.com/cap.har and hunt deep
+❯ start recon on http://127.0.0.1:5001
+❯ enumerate subdomains of example.com
+❯ fuzz directories on http://127.0.0.1:5001
+❯ port scan 127.0.0.1
+❯ check live hosts · collect urls for example.com · look at the subdomains · look at live targets
+❯ extract endpoints from JS on http://127.0.0.1:5001 · find parameters on http://127.0.0.1:5001/search
+❯ fingerprint http://127.0.0.1:5001 · plan of attack for example.com · what would you check next
+❯ download https://example.com/app.js · visit https://example.com/login · import capture.har
+❯ install ffuf dry run · install ffuf · tool status · is ffuf installed
+❯ write probe.py with content: print(1) · run python code: print(6*7)
+❯ what are you doing · where did you stop · why did you stop · are you stuck
+❯ only example.com · scope is example.com, include subdomains · don't touch admin.example.com · clear scope
+```
+
+What to expect: `only <host>` pins **exact-host scope** (subdomains
+excluded, reported passive-only, never probed, until you say
+`include subdomains`). A multi-part order becomes a visible plan with
+plan + scope + approval in **one** message — reply `yes` to run it,
+`no` to cancel; nothing contacts the target before that. Loopback
+(local demo) hunts run immediately. Status questions answer from the
+persistent task record, even after a restart, and never eat a pending
+approval. `install <tool> dry run` shows the exact fixed command for
+your OS and runs nothing; plain `install <tool>` asks first, then
+verifies the installed version.
+
 ### Step 8 — Run it 24/7 (autonomous, on a schedule)
 
 zeroday can hunt on a clock while you sleep. You schedule only targets you

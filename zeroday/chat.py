@@ -706,6 +706,10 @@ def main(argv: list[str] | None = None) -> int:
     Optional positional target / ``--source DIR`` pin the session context.
     """
     argv = list(argv or [])
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print("usage: zeroday chat [target] [--source DIR] "
+              "[--session ID] [--pure]")
+        return 0
     if "--pure" in argv:
         ChatApp().run()  # pragma: no cover - interactive entry point
         return 0

@@ -542,6 +542,9 @@ def _run_export(argv: list[str]) -> int:
 def _run_oast(argv: list[str]) -> int:
     """`zeroday oast status|serve [--port N]` — the OAST canary listener."""
     cmd = argv[0] if argv else "status"
+    if cmd in ("-h", "--help", "help"):
+        print("usage: zeroday oast status|serve [--port N]")
+        return 0
     if cmd == "status":
         from .oast import status_text
         print(status_text())
@@ -2026,6 +2029,9 @@ def _run_daemon(argv: list[str]) -> int:
     """`zeroday daemon start|stop|status|run` — the 24/7 autonomous mode."""
     from .scheduler import daemon_start, daemon_status, daemon_stop
     cmd = argv[0] if argv else "status"
+    if cmd in ("-h", "--help", "help"):
+        print("usage: zeroday daemon start|stop|status|run")
+        return 0
     if cmd == "run":
         return _main_impl(["--daemon"])
     fn = {"start": daemon_start, "stop": daemon_stop,
@@ -2046,6 +2052,10 @@ def _main_impl(argv: list[str] | None = None) -> int:
         argv = list(argv)
     # `zeroday setup` re-runs the first-run wizard (name, persona, brain).
     if argv and argv[0] == "setup":
+        if len(argv) > 1 and argv[1] in ("-h", "--help", "help"):
+            print("usage: zeroday setup  # first-run wizard: name, "
+                  "persona, provider, model, API key")
+            return 0
         from .config import run_first_run_wizard
         run_first_run_wizard()
         return 0

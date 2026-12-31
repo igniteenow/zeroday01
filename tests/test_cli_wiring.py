@@ -653,3 +653,17 @@ def test_chat_llm_loop_kill_gate(tmp_path):
     store.close()
     r = ctl.handle("yes")
     assert r.ok and r.intent == "planner_kill" and "Killed" in r.text
+
+
+def test_subcommand_help_never_opens_tui_or_wizard(capsys):
+    """Phase 3 verify: `zeroday chat --help` used to open the TUI and
+    `setup --help` the wizard; daemon/oast --help exited 2."""
+    from zeroday.cli import _main_impl
+    for argv, needle in [
+            (["setup", "--help"], "zeroday setup"),
+            (["chat", "--help"], "zeroday chat"),
+            (["agent-chat", "--help"], "zeroday agent-chat"),
+            (["daemon", "--help"], "zeroday daemon"),
+            (["oast", "--help"], "zeroday oast")]:
+        assert _main_impl(argv) == 0, argv
+        assert needle in capsys.readouterr().out

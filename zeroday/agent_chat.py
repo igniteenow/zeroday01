@@ -580,9 +580,11 @@ def _parse_actions(text: str, session=None,
         if all(a["kind"] != action["kind"] for _p, a in found):
             found.append((pos, action))
 
+    download_url = None
     m = re.search(r"\b(download|fetch|grab|save)\b", low)
     if m:
         url = _host_url_in(text)
+        download_url = url
         # A bare scope host is not a download URL ("download the har
         # file" with scope microsoft.com): only take a URL that has a
         # path/file or was written as a full URL.
@@ -609,10 +611,11 @@ def _parse_actions(text: str, session=None,
     m = re.search(r"\b(visit|go to|check out|open)\b", low)
     if m and _host_url_in(text):
         add(m.start(), {"kind": "visit", "url": _host_url_in(text)})
-    m = re.search(r"\b(write|create|make|edit)\b[^\n]{0,80}?"
+    _low_nourl = _URL_RE.sub(" ", low)
+    m = re.search(r"\b(write|create|make(?!\s+sure\b)|edit)\b[^\n]{0,80}?"
                   r"(\b(script|file|code|program)\b|"
                   r"[\w.\-]+\.(?:py|sh|js|ts|rb|pl|txt|md|json|ya?ml|"
-                  r"env)\b|\.env\b|/[^\s]+)", low)
+                  r"env)\b|\.env\b|/[^\s]+)", _low_nourl)
     if m:
         path_m = re.search(r"\b([\w.\-]+\.(?:py|sh|js|ts|rb|pl|txt|md|"
                            r"json|ya?ml))\b", low)
@@ -653,6 +656,18 @@ def _parse_actions(text: str, session=None,
     # "enumerate subdomains" is not endpoint enumeration.
     _tgt = _target_in(text, scope) or (session.target if session
                                        else None)
+    _urls = [_clean_token(u) for u in _URL_RE.findall(text or "")]
+    _non_dl = [u for u in _urls if u != download_url and
+               not urlsplit(u).path.lower().endswith(".har")]
+    if _non_dl and _tgt in _urls and _tgt not in _non_dl:
+        _hm = re.search(r"\b(hunt|hunting|pentest)\b", low)
+        _after = [u for u in _non_dl
+                  if _hm and low.find(u.lower()) > _hm.start()]
+        _tgt = _after[0] if _after else _non_dl[-1]
+    elif _tgt and urlsplit(_tgt).path.lower().endswith(".har"):
+        _hosts = list((scope or {}).get("hosts") or [])
+        _tgt = (_smart_url(_hosts[0]) if _hosts else
+                f"{urlsplit(_tgt).scheme}://{urlsplit(_tgt).netloc}")
     _host = (urlsplit(_tgt).hostname if _tgt else None) or (
         _bare_hosts(text)[0] if _bare_hosts(text) else None)
     m = re.search(r"\b(subdomains?|subdomain enum)\b", low)
@@ -889,6 +904,17 @@ def parse_intent(text: str, session: AgentChatSession | None = None) -> Intent:
         return Intent("set_scope", {"scope": _scope})
     if _scope and _actions and _actions[0]["kind"] in (
             "hunt", "recon", "enumerate"):
+        _a = _actions[0]
+        return Intent(_a["kind"],
+                      {"target": _a.get("target"), "scope": _scope,
+                       "deep": _a.get("deep", False),
+                       "limits": extract_limits(body)})
+    # One hunt/recon order in any wording ("make sure you hunt X",
+    # "deeply run a hunt on X") is work, not chat — questions excepted.
+    if len(_actions) == 1 and _actions[0]["kind"] in (
+            "hunt", "recon", "enumerate") and _actions[0].get("target") \
+            and not re.match(r"(how|what|why|when|where|who|is|are|"
+                             r"does|do)\b", low):
         _a = _actions[0]
         return Intent(_a["kind"],
                       {"target": _a.get("target"), "scope": _scope,
