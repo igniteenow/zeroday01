@@ -1,6 +1,6 @@
 {
-  "generated": "2026-12-31T08:43:57.938460+00:00",
-  "commit": "56bd1d1",
+  "generated": "2026-12-31T09:47:00.989319+00:00",
+  "commit": "e721b46",
   "environment": {
     "python": "3.12.3",
     "platform": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
@@ -10,21 +10,21 @@
   },
   "benign": {
     "confirmed": 0,
-    "leads": 14,
-    "hardening": 23,
+    "leads": 13,
+    "hardening": 24,
     "total": 37,
     "false_positive_rate_pct": 0.0,
-    "seconds": 115.5,
-    "requests": 2568,
+    "seconds": 102.9,
+    "requests": 2231,
     "confirmed_titles": []
   },
   "vuln_demo": {
-    "confirmed": 34,
+    "confirmed": 33,
     "leads": 13,
     "hardening": 14,
-    "total": 61,
-    "seconds": 143.3,
-    "requests": 2604,
+    "total": 60,
+    "seconds": 131.6,
+    "requests": 2371,
     "recall": {
       "planted": 25,
       "found": 24,
@@ -186,12 +186,12 @@
     }
   },
   "speed": {
-    "serial_seconds": 243.1,
-    "serial_requests": 2633,
-    "parallel_seconds": 143.3,
-    "parallel_requests": 2604,
+    "serial_seconds": 212.7,
+    "serial_requests": 2398,
+    "parallel_seconds": 131.6,
+    "parallel_requests": 2371,
     "workers": 4,
-    "speedup_x": 1.7
+    "speedup_x": 1.62
   },
   "cost": {
     "mode": "deterministic",
@@ -201,13 +201,36 @@
     "note": "deterministic benchmark: $0, 0 tokens (no LLM configured; LLM cost n/a)"
   },
   "juice_shop": {
-    "confirmed": 77,
+    "confirmed": 81,
     "leads": 45,
-    "hardening": 36,
-    "total": 158,
+    "hardening": 37,
+    "total": 163,
     "url": "http://127.0.0.1:3000",
-    "seconds": 428.2,
-    "requests": 11170,
+    "seconds": 359.4,
+    "requests": 7996,
+    "probe_cache": {
+      "hits": 739,
+      "misses": 5831,
+      "coalesced": 169,
+      "invalidations": 793
+    },
+    "module_durations_s": {
+      "blind_command_injection": 68.6,
+      "blind_sqli": 59.98,
+      "command_injection": 53.31,
+      "security_question_reset": 49.07,
+      "ldap_injection": 48.56,
+      "username_csp_xss": 46.92,
+      "websocket": 46.05,
+      "nosql_injection": 46.03,
+      "api_xss": 45.93,
+      "source_informed_logins": 44.08,
+      "ssti_auth": 43.38,
+      "dom_xss": 43.35,
+      "cross_site_imaging": 42.9,
+      "xpath_injection": 42.58,
+      "typosquat_informer": 42.08
+    },
     "confirmed_titles": [
       "JWT alg=none accepted (confirmed)",
       "JWT algorithm confusion (RS256\u2192HS256, confirmed)",
@@ -222,8 +245,8 @@
       "Login uvogin@juice-sh.op via SQLi auth bypass (confirmed)",
       "Login bender@juice-sh.op via SQLi auth bypass (confirmed)",
       "Login mc.safesearch@juice-sh.op via SQLi auth bypass (confirmed)",
-      "Security-question reset pwned: bjoern@owasp.org (answer 'Zaya' from public lore)",
       "Login jim@juice-sh.op via SQLi auth bypass (confirmed)",
+      "Security-question reset pwned: bjoern@owasp.org (answer 'Zaya' from public lore)",
       "Security-question reset pwned: bjoern@juice-sh.op (answer 'West-2082' from public lore)",
       "Security-question reset pwned: john@juice-sh.op (answer 'Daniel Boone National Forest' from public lore)",
       "Security-question reset pwned: emma@juice-sh.op (answer 'ITsec' from public lore)",
@@ -237,12 +260,12 @@
       "Login support@juice-sh.op via circulated credential (identity-proven)",
       "Login testing@juice-sh.op via circulated credential (identity-proven)",
       "Login J12934@juice-sh.op via circulated credential (identity-proven)",
+      "Server-side template injection (SSTI) via /profile (confirmed)",
       "Login bjoern.kimminich@gmail.com via circulated credential (identity-proven)",
       "Ghost login: deleted account chris.pike@juice-sh.op resurrected (deletedAt filter commented out via SQLi)",
-      "Server-side template injection (SSTI) via /profile (confirmed)",
       "2FA defeated: TOTP secret stolen via SQLi, second factor minted for wurstbrot@juice-sh.op",
-      "XXE file disclosure via XML upload (confirmed)",
       "Legal file overwritten via archive traversal (depth 2)",
+      "XXE file disclosure via XML upload (confirmed)",
       "DOM/reflected XSS \u2014 payload executed (confirmed)",
       "SQLi exploited \u2014 schema enumerated (22 tables), 8 credential rows dumped from Users (confirmed)",
       "Password hashes leaked via SQLi dump (8 hash-shaped values from `Users`, confirmed)",
@@ -253,10 +276,10 @@
       "Account takeover exploited \u2014 mc.safesearch@juice-sh.op session reaches privileged API (confirmed)",
       "Account takeover exploited \u2014 jim@juice-sh.op session reaches privileged API (confirmed)",
       "Server-side XSS protection bypass \u2014 nested-tag sanitizer evasion stores active payload (confirmed)",
+      "Authenticated horizontal IDOR (confirmed)",
+      "Authenticated horizontal IDOR (confirmed)",
+      "Authenticated horizontal IDOR (confirmed)",
       "Stored XSS via review/feedback (confirmed \u2014 canary returned unescaped)",
-      "Authenticated horizontal IDOR (confirmed)",
-      "Authenticated horizontal IDOR (confirmed)",
-      "Authenticated horizontal IDOR (confirmed)",
       "Authenticated horizontal IDOR (confirmed)",
       "Negative quantity accepted \u2014 order total can go negative (Payback Time)",
       "Forged review \u2014 posted as another user (confirmed)",
@@ -276,22 +299,27 @@
       "DOM XSS \u2014 search payload executed in browser (confirmed)",
       "Insecure direct object reference (IDOR)",
       "Exposed metrics endpoint",
+      "CAPTCHA bypass \u2014 single solved challenge accepted 10 times (confirmed)",
+      "CSRF \u2014 profile username changed from foreign Origin without token (confirmed)",
       "Zero-star feedback accepted (client-side validation only)",
       "Review liked 6x by a single identity (no anti-replay)",
       "Imaginary challenge restored \u2014 continue-code oracle minted (id 999)",
       "Hidden seasonal product purchased: Christmas Super-Surprise-Box (2014 Edition)",
+      "Email leak via JSONP callback on identity endpoint (confirmed)",
+      "Nested secret: ROT13 of encoded pointer /gur/qrif/ner/fb/shaal/gurl/uvq/na/rnfgre/rtt/jvguva/gur/rnfgre/rtt resolves to live content (confirmed)",
       "Open redirect \u2014 outdated allowlist entry accepted (confirmed)",
       "Bonus payload fired: rich-embed iframe executed in DOM search",
       "Weak password policy accepted (confirmed)",
-      "Cross-site imaging \u2014 SVG decal traversal + redirect allowlist bypass renders cross-domain image (confirmed)",
       "Premium paywall bypassed \u2014 hidden content URL from source",
+      "Cross-site imaging \u2014 SVG decal traversal + redirect allowlist bypass renders cross-domain image (confirmed)",
       "Missing encoding: asset reachable only fully percent-encoded"
     ],
-    "app_confirmed_solved": 74,
+    "app_confirmed_solved": 78,
     "app_solved_keys": [
       "accessLogDisclosureChallenge",
       "basketAccessChallenge",
       "basketManipulateChallenge",
+      "captchaBypassChallenge",
       "changePasswordBenderChallenge",
       "continueCodeChallenge",
       "deprecatedInterfaceChallenge",
@@ -299,6 +327,8 @@
       "dlpPasswordSprayingChallenge",
       "dlpPastebinDataLeakChallenge",
       "easterEggLevelOneChallenge",
+      "easterEggLevelTwoChallenge",
+      "emailLeakChallenge",
       "emptyUserRegistration",
       "errorHandlingChallenge",
       "exposedCredentialsChallenge",
@@ -345,6 +375,7 @@
       "resetPasswordMortyChallenge",
       "resetPasswordUvoginChallenge",
       "restfulXssChallenge",
+      "scoreBoardChallenge",
       "securityPolicyChallenge",
       "supplyChainAttackChallenge",
       "svgInjectionChallenge",
@@ -366,15 +397,15 @@
     ],
     "scorecard": {
       "total": 118,
-      "solved": 107,
-      "app_confirmed": 74,
-      "proven": 99,
-      "suspected": 8,
-      "missed": 11,
+      "solved": 108,
+      "app_confirmed": 78,
+      "proven": 104,
+      "suspected": 4,
+      "missed": 10,
       "scanner_relevant": 109,
-      "coverage_pct": 90.7,
-      "proven_pct": 83.9,
-      "scanner_relevant_coverage_pct": 98.2,
+      "coverage_pct": 91.5,
+      "proven_pct": 88.1,
+      "scanner_relevant_coverage_pct": 99.1,
       "by_category": [
         {
           "category": "Broken Access Control",
@@ -393,7 +424,7 @@
         },
         {
           "category": "Cryptographic Issues",
-          "solved": 4,
+          "solved": 5,
           "total": 5
         },
         {
@@ -532,8 +563,8 @@
           "key": "captchaBypassChallenge",
           "name": "CAPTCHA Bypass",
           "category": "Broken Anti Automation",
-          "status": "suspected",
-          "note": "Machine-solvable CAPTCHA"
+          "status": "app-confirmed",
+          "note": "Machine-solvable / reusable CAPTCHA"
         },
         {
           "key": "usernameXssChallenge",
@@ -546,7 +577,7 @@
           "key": "csrfChallenge",
           "name": "CSRF",
           "category": "Broken Access Control",
-          "status": "suspected",
+          "status": "proven",
           "note": "CSRF"
         },
         {
@@ -623,7 +654,7 @@
           "key": "emailLeakChallenge",
           "name": "Email Leak",
           "category": "Sensitive Data Exposure",
-          "status": "suspected",
+          "status": "app-confirmed",
           "note": "Email disclosed / cross-domain data access"
         },
         {
@@ -893,6 +924,13 @@
           "note": "NFT key derived"
         },
         {
+          "key": "easterEggLevelTwoChallenge",
+          "name": "Nested Easter Egg",
+          "category": "Cryptographic Issues",
+          "status": "app-confirmed",
+          "note": "Nested easter egg decoded and followed"
+        },
+        {
           "key": "noSqlCommandChallenge",
           "name": "NoSQL DoS",
           "category": "Injection",
@@ -1050,8 +1088,8 @@
           "key": "scoreBoardChallenge",
           "name": "Score Board",
           "category": "Miscellaneous",
-          "status": "suspected",
-          "note": "Score board route discovered"
+          "status": "app-confirmed",
+          "note": "Score board route discovered/visited"
         },
         {
           "key": "csafChallenge",
@@ -1257,13 +1295,6 @@
           "note": ""
         },
         {
-          "key": "easterEggLevelTwoChallenge",
-          "name": "Nested Easter Egg",
-          "category": "Cryptographic Issues",
-          "status": "missed",
-          "note": "Nested easter egg decoded and followed"
-        },
-        {
           "key": "passkeySignatureChallenge",
           "name": "Passkey Bypass",
           "category": "Broken Authentication",
@@ -1304,9 +1335,16 @@
         "passkeySignatureChallenge": "requires authenticator hardware",
         "passkeyCredentialOverwriteChallenge": "requires authenticator hardware"
       },
-      "solved_automatable": 102,
-      "proven_automatable": 95,
-      "proven_total": 99
+      "solved_automatable": 103,
+      "proven_automatable": 100,
+      "proven_total": 104
+    },
+    "audit": {
+      "precision": "81/81 confirmed findings title-audited real (100% on this run; overlapping-but-real duplicates included: 4 IDOR). Benign fixture: 0 confirmed. Precision >=97% gate: PASS.",
+      "iteration": "Fresh Juice v20.5.0 DB, deterministic, $0, browser enabled: 359.4s, 7996 requests, 81 confirmed / 45 leads / 37 hardening, 78 app-solved, 104 proven-mapped (88.1%), 100/105 automatable proven, 108/118 solved-or-suspected. Up from 99 proven / 74 app / 95 automatable. New completions: CAPTCHA reuse, JSONP email leak, nested ROT13, score-board route (app-solved); CSRF profile proof confirmed (app scoreboard wants its configured origin).",
+      "speed": "Juice 428.2s/11170 requests -> 359.4s/7996 (probe cache: 739 hits + 169 coalesced; sink caps for injection modules; browser instrument-once + param dedupe). <=300s browser-on NOT reached: workers=8 was flat (376.9s vs 380.4s at workers=4 in isolated reruns) - serial browser/frontier phases and timing-module floors dominate; slowest modules blind_command 68.6s, blind_sqli 60.0s, command_injection 53.3s (summed runs). Demo 131.6s/2371, recall 24/25, benign 0.",
+      "missed": "10 missed: 7 pre-declared exclusions (LLM-backend x3, passkey x2, wallet/mint, Mass Dispel UI gesture) + Leaked API Key and Login Cloud Admin, whose key material lives in the infrastructure/ tree absent from the v20.5.0 release tarball (verified: tarball has no infrastructure/; modules now complete both when the files are served). Suspected-not-proven: Retrieve Blueprint, SSRF, Security Advisory (+ System Prompt Extraction, excluded).",
+      "artex": "ARTEX publishes no Juice/precision numbers ('judge precision and gates are unmeasured'); no ARTEX run exists to compare against."
     }
   },
   "ci_gate": {

@@ -1538,7 +1538,7 @@ numbers. No ARTEX run was executed: ARTEX ships a Juice Shop harness
 but publishes no Juice/precision results ("judge precision and gates
 are unmeasured" in its docs), while zeroday's are in
 [`BENCHMARKS.md`](BENCHMARKS.md) (Juice 90/118 proven, 67/118
-app-confirmed, audited precision 72/72, benign 0 confirmed).
+app-confirmed, audited precision 81/81, benign 0 confirmed).
 
 Where zeroday is ahead: measured precision + published benchmarks,
 deterministic no-LLM mode ($0), install footprint (Python + SQLite vs

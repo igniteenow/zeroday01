@@ -14,14 +14,14 @@ read of `github.com/BaaRai/ARTEX` @ `main` (v0.7.2+): README,
 (older v0.3.15/v0.3.30, flagged where historical). zeroday: this repo after the scorecard-gap iteration (skills engine,
 argv intercept rules, capability ledger, trace search, frontier
 termination), `BENCHMARKS.md` (Phase 12 real runs, not rerun for this
-iteration), and the test suite (988 passed, 2 skipped). **No ARTEX run was executed** — ARTEX
+iteration), and the test suite (993 passed, 2 skipped). **No ARTEX run was executed** — ARTEX
 publishes no Juice Shop or precision numbers to compare against, which
 is itself one of the scored aspects. Re-score when ARTEX publishes
 numbers or this repo closes a named gap.
 
 **Headline numbers (zeroday, measured):** Juice Shop v20.5.0 fresh
-instance, deterministic, $0, browser on: 99/118 proven-mapped (83.9%), 74/118
-app-confirmed, 95/105 automatable proven; audited precision 77/77
+instance, deterministic, $0, browser on: 104/118 proven-mapped (88.1%), 78/118
+app-confirmed, 100/105 automatable proven; audited precision 81/81
 confirmed real (100% on that run); benign fixture 0 confirmed; demo
 recall 24/25 planted. ARTEX: Juice harness ships (19-challenge suite)
 but no published results; its docs state judge precision/gates are
@@ -32,7 +32,7 @@ dedupe (was 876s/14108), recall 24/25, benign 0 confirmed.
 
 | # | Aspect | Verdict | Evidence |
 |---|---|---|---|
-| 1 | Measured precision (false positives) | **Win** | zeroday: benign fixture 0 confirmed (CI gate), Juice 72/72 audited, precision gate confirmed/lead/hardening. ARTEX: precision "unmeasured" per its docs. |
+| 1 | Measured precision (false positives) | **Win** | zeroday: benign fixture 0 confirmed (CI gate), Juice 81/81 audited, precision gate confirmed/lead/hardening. ARTEX: precision "unmeasured" per its docs. |
 | 2 | Published benchmark results | **Win** | zeroday: `BENCHMARKS.md`/`benchmarks.json` with date/commit/env, misses listed. ARTEX: harness only, no published Juice/precision results. |
 | 3 | Deterministic no-LLM mode | **Win** | zeroday: full hunt with no key, $0/0 tokens, reproducible. ARTEX: planner/workers are LLM sessions; no deterministic mode in the architecture docs. |
 | 4 | Install / operational footprint | **Win** | zeroday: Python ≥3.10 + 4 deps, one install script, SQLite state. ARTEX: Go panel + Next.js + PostgreSQL + runner + per-task containers + egress proxy + CA management; install docs dominated by Docker failure modes. |
@@ -52,7 +52,7 @@ dedupe (was 876s/14108), recall 24/25, benign 0 confirmed.
 | 18 | MITM recording proxy maturity | **Tie** | ARTEX: go-mitmproxy, HMAC attribution, hash-addressed blobs, version lock, offline verify, retention, extension ingest. zeroday: live intercept rules (match host/path/method/header → forward/drop/modify/delay, JSON mtime-watched + API, plain+MITM, scope-before-rules), sha256 hash-addressed immutable evidence blobs w/ dedupe + offline verify + optimistic-lock annotate, retention sweep, WebSocket frame capture plain+MITM, CA install docs (18 MITM tests). No HMAC per-task attribution or extension ingest; HTTP/1.1 only — tie. |
 | 19 | Capability ledger / chain computation | **Tie** | ARTEX: verified `grants` ledger, `unlocked_chains` shortest paths, unverified grants start no chain. zeroday: persisted capability ledger (per-module/per-skill: what was tried, where, outcome, findings/confirmed, across hunts; `zeroday capabilities`/chat `ledger`), verified grants recorded only on confirmed skill outcomes, `unlocked_chains` BFS over skill requires/grants (unverified grants start no chain), plus exploit chaining + composed chains. |
 | 20 | Cross-worker memory / trace search | **Tie** | ARTEX: workers search sibling traces, resumable worker sessions, platform-synthesized incomplete-fact on worker death. zeroday: persisted trace events per worker/module/skill/frontier decision, unified search across trace ledger + dual-graph exploration + knowledge findings (`zeroday trace search <query>`, chat), plan phase consults prior traces for the host, identical module+surface+actor dispatches are not repeated, frontier dispatch is untested-cells-only. No resumable worker sessions or synthesized incomplete-fact on worker death — hence tie, not win. |
-| 21 | Attack-module breadth | **Tie** | zeroday: 106 registered modules across injection/authz/logic/crypto/browser classes, evidence-bound. ARTEX: workers run Kali tooling + skills (nuclei, playwright, ghidra, RE) — broader tooling, less deterministic module proof. Different shapes, neither clearly ahead. |
+| 21 | Attack-module breadth | **Tie** | zeroday: 111 registered modules across injection/authz/logic/crypto/browser classes, evidence-bound. ARTEX: workers run Kali tooling + skills (nuclei, playwright, ghidra, RE) — broader tooling, less deterministic module proof. Different shapes, neither clearly ahead. |
 | 22 | Browser tool | **Tie** | Both Playwright-based, scope-gated; zeroday adds DOM/JS surface into graph + honest http-fallback degradation; ARTEX has playwright-cli skill + shared browser (same-UID caveat in its README). |
 | 23 | MCP server | **Tie** | zeroday: stdio MCP, 12 tools, approval+scope-gated dangerous tools, closed schemas. ARTEX: skills can unlock MCP tools; norma SDK MCP support. Comparable surface. |
 | 24 | Web console / dashboard | **Tie** | zeroday: loopback token-auth console (SSE feed, evidence/coverage/traffic/retest) + self-contained dashboard. ARTEX: full Next.js panel over Postgres — richer, heavier. |
@@ -95,7 +95,7 @@ attribution/extension ingest), which is why they are ties, not wins.
   26/30 (win→tie does not change win-or-tie); wins would drop to 9).
 - zeroday's Juice score includes Juice-specific finisher modules
   (pre-existing); it is not a pure generic-scanner number, and
-  app-confirmed (74/118) trails proven-mapped (99/118).
+  app-confirmed (78/118) trails proven-mapped (104/118).
 - Aspect selection is ours. A buyer weighting planner autonomy or
   sandbox isolation above measured precision would rank ARTEX ahead;
   a buyer weighting reproducible numbers, $0 deterministic runs, and
