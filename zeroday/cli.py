@@ -995,6 +995,14 @@ def _run_mcp(argv: list[str]) -> int:
     return mcp_main(argv)
 
 
+def _run_console(argv: list[str]) -> int:
+    """`zeroday console [--port N] [--host 127.0.0.1]` — local web
+    console (loopback bind enforced, token auth, approval+scope
+    gated actions)."""
+    from .console import main as console_main
+    return console_main(argv)
+
+
 def _run_identities(argv: list[str]) -> int:
     """`zeroday identities [--json]` — configured test identities.
 
@@ -1287,6 +1295,8 @@ def _main_impl(argv: list[str] | None = None) -> int:
         return _run_ingest(argv[1:])
     if argv and argv[0] == "mcp":
         return _run_mcp(argv[1:])
+    if argv and argv[0] == "console":
+        return _run_console(argv[1:])
     if argv and argv[0] == "replay":
         return _run_replay(argv[1:])
     if argv and argv[0] == "retest":

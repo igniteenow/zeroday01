@@ -167,7 +167,8 @@ def run_checks(ping: bool = False) -> dict:
         from .ingest import FORMATS as _ingest_formats
         from .mcp_server import TOOL_NAMES as _mcp_tools
         mcp_info = {"transport": "stdio (JSON-RPC)", "tools": _mcp_tools,
-                    "ingest_formats": list(_ingest_formats)}
+                    "ingest_formats": list(_ingest_formats),
+                    "console": "loopback-only web UI (zeroday console)"}
     except Exception:
         mcp_info = {}
     report = {
@@ -281,6 +282,8 @@ def format_text(report: dict) -> str:
                      f"{'/'.join(mcp_info.get('ingest_formats') or [])} "
                      "into the dual graph, leads only "
                      "(zeroday ingest <file>)")
+        lines.append("  console    loopback web UI, token auth "
+                     "(zeroday console; non-loopback bind refused)")
     lines.append("  governor   workers 4 default · ~6.7 req/s per host "
                  "(--rate 0.15) + burst/jitter + 429/503 backoff · "
                  "budgets --max-requests/--max-time/--max-tokens")

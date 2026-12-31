@@ -71,6 +71,7 @@ class McpContext:
     out_dir: str = "./reports/mcp"
     retest_state: str | None = None
     hunt_runner: Callable | None = None   # test seam; default = engine
+    event_sink: Callable | None = None    # live-feed lines (web console)
 
 
 # ------------------------------------------------------------ arg validation
@@ -148,6 +149,23 @@ def _scrub(obj):
     if isinstance(obj, str):
         return redact_url(obj) if "://" in obj else redact_text(obj)
     return obj
+
+
+def _sink_event(ctx: McpContext):
+    """on_event adapter forwarding engine feed lines to ctx.event_sink
+    (the web console's live feed); None when no sink is attached."""
+    if ctx.event_sink is None:
+        return None
+
+    def _forward(event):
+        text = event.get("text", "") if isinstance(event, dict) \
+            else str(event)
+        if text:
+            try:
+                ctx.event_sink(redact_text(text)[:500])
+            except Exception:
+                pass
+    return _forward
 
 
 # ----------------------------------------------------------------- read tools
@@ -278,6 +296,11 @@ def _default_hunt(ctx: McpContext, target: str, opts: dict) -> dict:
             line = str(event)
         if line and len(feed) < 500:
             feed.append(redact_text(line)[:500])
+        if line and ctx.event_sink is not None:
+            try:
+                ctx.event_sink(redact_text(line)[:500])
+            except Exception:
+                pass
 
     agent = PentestAgent(
         target, out_dir=ctx.out_dir, llm=None, use_toolchain=False,
@@ -354,7 +377,7 @@ def _tool_replay(ctx: McpContext, args: dict) -> dict:
     try:
         result, used = replay_from_report(
             _str(args, "finding_id"), path, target_base=target,
-            approved=True)
+            approved=True, on_event=_sink_event(ctx))
     except (FileNotFoundError, LookupError, ValueError, OSError) as e:
         raise ToolError(str(e)) from e
     out = result.as_dict()
@@ -377,7 +400,8 @@ def _tool_retest(ctx: McpContext, args: dict) -> dict:
         report = run_retest(path, target_base=target, approved=True,
                             out_dir=f"{ctx.out_dir}/retest",
                             state_path=ctx.retest_state,
-                            graph_db=ctx.graph_db)
+                            graph_db=ctx.graph_db,
+                            on_event=_sink_event(ctx))
     except (FileNotFoundError, LookupError, ValueError, OSError) as e:
         raise ToolError(str(e)) from e
     out = report.as_dict()

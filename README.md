@@ -631,6 +631,35 @@ to test; a loopback scope refuses non-loopback `allow_hosts`. No
 approval, no packets — the refusal is an error result, not a prompt
 the model can talk its way around.
 
+### Step 18 — The web console (dashboard in your browser, local only)
+
+Prefer clicking to typing? Start the console and open the URL it
+prints (the token in it is your key — it is generated fresh each
+launch and never leaves your machine):
+
+```bash
+zeroday console                  # http://127.0.0.1:8765/?token=…
+zeroday console --port 9000 --report reports/zeroday-<timestamp>.json
+# Ctrl+C stops it
+```
+
+You get a dark operations page — no internet needed, no external
+assets: **dashboard** (confirmed / leads / hardening, coverage,
+traffic, retest), a **live feed** of every hunt step as it happens,
+**findings with their evidence bundles** (payload / baseline /
+negative control, quote, hash), **coverage + dual graph**, **traffic**,
+and the **retest lifecycle**. From the same page you can start a hunt,
+retest confirmed findings, or replay one finding by its `ZD-…` id.
+
+The safety rules are the same as everywhere else, enforced in code:
+the console **binds loopback only** (`--host 0.0.0.0` is refused —
+it serves evidence and can start hunts, so it is never exposed to
+your network), every read needs the **token**, and every action
+additionally needs the token header plus the **"I am authorized"
+approval checkbox and an explicit scope target**. One job runs at a
+time; scope never widens. Don't share the token URL — anyone holding
+it on your machine can drive the console until you stop it.
+
 ### Approval prompts — why it sometimes asks yes/no
 
 Before running a shell command, creating a tool, or hunting a
