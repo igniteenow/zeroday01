@@ -251,6 +251,18 @@ def to_markdown(findings: list[Finding], info: dict, target: str) -> str:
         lines.extend(_coverage_lines(info["coverage"]))
         if info["coverage"].get("bug_classes"):
             lines.extend(_bugclass_lines(info["coverage"]["bug_classes"]))
+    if info.get("graph"):
+        g = info["graph"]
+        lines.append(
+            "\n## Dual graph\n\n"
+            f"Hunt `{g.get('hunt_id')}` recorded in `{g.get('path')}` "
+            f"({'resume' if g.get('resume') else 'full'} hunt): "
+            f"coverage **{g.get('coverage_pct', 0)}%** "
+            f"({g.get('cells_tested', 0)}/{g.get('cells_total', 0)} "
+            f"endpoint×module cells, {g.get('endpoints', 0)} endpoints × "
+            f"{g.get('modules', 0)} modules). "
+            "Query it with `zeroday coverage <target>` / "
+            "`zeroday graph <target>`; `--resume` skips covered pairs.\n")
     lines.extend(_learning_lines(info))
     if info.get("tls"):
         lines.append("\n## TLS certificate\n\n- Subject: " + str(info["tls"].get("subject", "")))

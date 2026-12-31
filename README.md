@@ -361,6 +361,43 @@ whose data it is. Config files may hold env-var *names*
 (`{"identities": {"userA": {"cookie_env": "MY_COOKIE"}}}` in
 `~/.zeroday/config.json`), never credential values.
 
+### Step 12 — Coverage, the dual graph, and resuming a hunt
+
+zeroday remembers what it has actually tested. Every hunt writes a
+**dual graph** to `~/.zeroday/graph.db` (one SQLite file, no server):
+
+- **Asset graph** — host → service → endpoint → parameter nodes from
+  recon/enumeration, deduped automatically.
+- **Exploration graph** — the hunt goal, one intent per planned module,
+  facts (fingerprint, enumeration), findings anchored to their
+  endpoint, and a coverage record for every endpoint+module pair tested.
+
+Coverage is computed from that graph — tested endpoint×module cells
+over the full grid — and shown live in the feed (`🗺 coverage 42% …`)
+and in every report. Check it any time, no hunt needed:
+
+```bash
+zeroday coverage http://127.0.0.1:5001   # coverage % + least-covered endpoints
+zeroday graph http://127.0.0.1:5001      # nodes, edges, hunts, findings
+zeroday coverage --json                  # machine-readable (all targets)
+# In the chat box:  ❯ coverage     ❯ graph
+```
+
+**Resume** a hunt instead of starting over — already-covered
+endpoint+module pairs are skipped and untested surface goes first:
+
+```bash
+zeroday http://127.0.0.1:5001 --resume
+# In the chat box:  ❯ resume hunt
+```
+
+Even without `--resume`, dispatch is coverage-driven: modules with the
+most untested surface run first (plan order breaks ties, so runs stay
+deterministic). Options: `--graph-db PATH` (or `ZERODAY_GRAPH_DB`) moves
+the graph file; `--no-graph` / `ZERODAY_GRAPH=off` disables graph
+writes. Credentials and evidence bodies never enter the graph —
+findings are stored as title/severity/stable-ID anchored to an endpoint.
+
 ### Approval prompts — why it sometimes asks yes/no
 
 Before running a shell command, creating a tool, or hunting a

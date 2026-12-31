@@ -114,6 +114,9 @@ class PentestAgent:
         use_fleet: bool = False,
         source_dir: str | None = None,
         on_event=None,
+        graph_db: str | None = None,
+        enable_graph: bool = True,
+        resume: bool = False,
     ) -> None:
         self.target = target
         self.rate_limit = rate_limit
@@ -192,6 +195,27 @@ class PentestAgent:
         # (knows how/when to look things up). Research is built lazily in
         # research_phase() so --no-research costs nothing.
         self.learning = LearningEngine(self.knowledge) if enable_learning else None
+        # Lite dual graph (phase 4): asset + exploration graph in SQLite
+        # (~/.zeroday/graph.db, ZERODAY_GRAPH_DB / graph_db override,
+        # ZERODAY_GRAPH=off disables). Best-effort: a graph failure
+        # never fails a hunt. ``resume`` skips already-covered
+        # endpoint+module pairs recorded by earlier hunts.
+        self.resume = bool(resume)
+        self.graph = None
+        self.hunt_id: str | None = None
+        if enable_graph:
+            try:
+                from .graph import DualGraph, graph_enabled
+                if graph_enabled():
+                    self.graph = DualGraph(graph_db)
+                    goal = (f"hunt {target}"
+                            + (f" focus={focus}" if focus else "")
+                            + (" (resume)" if self.resume else ""))
+                    self.hunt_id = self.graph.start_hunt(target, goal=goal)
+                    self.graph.record_surface(target)
+            except Exception:
+                self.graph = None
+                self.hunt_id = None
         self.research: ResearchEngine | None = None
         self._stack_sig = GENERIC_SIG
         self.info: dict = {
@@ -204,6 +228,44 @@ class PentestAgent:
             "surface": [],
             "toolchain": {},
         }
+
+    # ------------------------------------------------------------- graph
+
+    def _graph_write(self, fn) -> None:
+        """Best-effort dual-graph write; never breaks a hunt."""
+        graph = getattr(self, "graph", None)
+        if graph is None:
+            return
+        try:
+            fn(graph)
+        except Exception:
+            pass
+
+    def _record_graph_surface(self) -> None:
+        endpoints = list(self.info.get("endpoints") or [])
+        surface = list(self.info.get("surface") or [])
+        self._graph_write(lambda g: g.record_surface(
+            self.target, endpoints=endpoints, surface=surface))
+
+    def _graph_coverage(self) -> dict | None:
+        graph = getattr(self, "graph", None)
+        if graph is None:
+            return None
+        try:
+            return graph.coverage(self.target)
+        except Exception:
+            return None
+
+    def _emit_coverage(self, label: str = "") -> None:
+        cov = self._graph_coverage()
+        if cov is None:
+            return
+        self._emit({"type": "coverage",
+                    "text": f"🗺 coverage {cov['pct']}% "
+                            f"({cov['cells_tested']}/{cov['cells_total']} "
+                            f"endpoint×module cells)"
+                            + (f" · {label}" if label else ""),
+                    "pct": cov["pct"]})
 
     # ------------------------------------------------------------------ run
 
@@ -284,6 +346,16 @@ class PentestAgent:
         self.info["waf"] = detect_waf(self.client)
         self._step_ev("WAF/CDN detection", "completed",
                       ", ".join(self.info["waf"]) or "none detected")
+        # Dual graph: host/service assets + fingerprint facts, anchored.
+        self._record_graph_surface()
+        _tech, _waf = list(info.get("tech") or []), list(self.info["waf"])
+        self._graph_write(lambda g: g.record_fact(
+            f"fingerprint: {', '.join(str(t) for t in _tech[:8]) or 'unknown'}"
+            f" · WAF: {', '.join(_waf) or 'none detected'}",
+            anchor=f"host:{urlsplit(self.target).hostname or ''}",
+            hunt_id=self.hunt_id,
+            detail={"tech": _tech, "waf": _waf},
+            dedupe_key=f"fact:fingerprint:{self.hunt_id}"))
 
         if self.use_toolchain:
             self._phase("toolchain", "External toolchain (nmap/nuclei/ffuf/whatweb)")
@@ -421,6 +493,19 @@ class PentestAgent:
                 print(f"    [auth] logged in with operator credentials as {user}")
             else:
                 print("    [auth] operator credentials rejected by every login shape")
+        # Dual graph: every enumerated endpoint/param becomes an asset;
+        # enumeration itself is a fact anchored to the host.
+        self.info["endpoints"] = endpoints
+        self.info["surface"] = surface
+        self._record_graph_surface()
+        _n_ep, _n_surf = len(endpoints), len(surface)
+        self._graph_write(lambda g: g.record_fact(
+            f"enumerated {_n_ep} endpoint(s), {_n_surf} input surface(s)",
+            anchor=f"host:{urlsplit(self.target).hostname or ''}",
+            hunt_id=self.hunt_id,
+            detail={"endpoints": _n_ep, "surface": _n_surf},
+            dedupe_key=f"fact:enumeration:{self.hunt_id}"))
+        self._emit_coverage("after enumeration")
         return enum_findings, endpoints, surface
 
     def plan_phase(self):
@@ -486,6 +571,19 @@ class PentestAgent:
                      ", ".join(s.module for s in plan[:10]) +
                      ("…" if len(plan) > 10 else ""))
         self._store_trace(reasoning, hypotheses, plan, decision)
+        # Exploration graph: one intent per planned module, anchored to
+        # the host, so coverage can later prove intent vs execution.
+        _plan = [(s.module, round(s.priority, 2), s.rationale) for s in plan]
+        def _intents(g):
+            for module, priority, rationale in _plan:
+                g.record_intent(
+                    f"attack module {module}",
+                    anchor=f"host:{urlsplit(self.target).hostname or ''}",
+                    hunt_id=self.hunt_id, status="open",
+                    detail={"module": module, "priority": priority,
+                            "rationale": rationale},
+                    dedupe_key=f"intent:{self.hunt_id}:{module}")
+        self._graph_write(_intents)
         return plan
 
     def attack_phase(self, plan) -> None:
@@ -538,6 +636,19 @@ class PentestAgent:
         for name, count in result.get("module_runs", {}).items():
             rec = self._module_ledger.setdefault(name, {"runs": 0, "findings": 0})
             rec["runs"] += count
+        # Dual graph: fleet coverage cells + anchored findings.
+        self._record_graph_surface()
+        _fleet_modules = list(result.get("module_runs", {}))
+        _fleet_paths = list(self.info.get("endpoints") or [])
+        def _fleet_graph(g):
+            for _name in _fleet_modules:
+                for _p in _fleet_paths:
+                    g.record_coverage(self.target, _p, _name,
+                                      hunt_id=self.hunt_id, commit=False)
+            g.commit()
+        self._graph_write(_fleet_graph)
+        self._found(result["findings"])
+        self._emit_coverage("after fleet wave")
         print(f"    [fleet] {result['tasks_run']} task(s), "
               f"{len(result['findings'])} finding(s), "
               f"{len(result['worker_errors'])} worker error(s)")
@@ -626,8 +737,10 @@ class PentestAgent:
         self._phase("report", "Report: dedupe, PoCs, evidence files")
         result = self._finalize()
         from .livefeed import tally_text
+        cov = self._graph_coverage()
         self._emit({"type": "tally",
                     "text": tally_text(self.findings) +
+                            (f" · coverage {cov['pct']}%" if cov else "") +
                             f" · reports in {self.out_dir}/"})
         return result
 
@@ -674,6 +787,44 @@ class PentestAgent:
         if self.enable_race is False:
             names = [n for n in names if n != "race_condition"]
 
+        # Coverage-driven dispatch (dual graph): modules with the most
+        # untested surface run first (stable tie-break = plan order),
+        # endpoints inside each module's ctx are ordered least-covered
+        # first, and --resume narrows each module to its untested
+        # endpoint+module pairs — fully covered modules are skipped.
+        # No prior coverage in the graph = plan order unchanged.
+        from .graph import (endpoint_paths, filter_ctx_surface,
+                            normalize_path, order_modules_untested_first,
+                            order_surface_untested_first,
+                            untested_paths_for)
+        paths = endpoint_paths(getattr(ctx, "endpoints", None),
+                               getattr(ctx, "surface", None))
+        covered: set = set()
+        graph = getattr(self, "graph", None)
+        if graph is not None:
+            try:
+                covered = graph.covered_pairs(self.target)
+            except Exception:
+                covered = set()
+        names = order_modules_untested_first(names, paths, covered)
+        ctx_by_module: dict[str, AttackContext | None] = {}
+        skipped_resume: set[str] = set()
+        for name in names:
+            if ctx is None:
+                ctx_by_module[name] = ctx
+                continue
+            eps, surf = order_surface_untested_first(
+                ctx.endpoints, ctx.surface, covered)
+            if getattr(self, "resume", False) and paths:
+                keep = set(untested_paths_for(name, paths, covered))
+                if not keep:
+                    skipped_resume.add(name)
+                    continue
+                eps, surf = filter_ctx_surface(eps, surf, keep)
+            from dataclasses import replace as _dc_replace
+            ctx_by_module[name] = _dc_replace(ctx, endpoints=eps,
+                                              surface=surf)
+
         class TargetDown(Exception):
             pass
 
@@ -681,10 +832,13 @@ class PentestAgent:
         collected: list[Finding] = []  # survives a TargetDown abort
         total = len(names)
         started: dict[str, float] = {}
+        transcript_at: dict[str, int] = {}
         import time as _t
 
         def on_module_start(name: str) -> None:
             started[name] = _t.monotonic()
+            transcript_at[name] = len(
+                getattr(self.client, "transcript", []) or [])
             idx = names.index(name) + 1 if name in names else None
             self._emit({"type": "module", "name": name, "state": "running",
                         "index": idx, "total": total,
@@ -716,6 +870,40 @@ class PentestAgent:
                 print(f"    [{label}] {name}: {n} finding(s) ({sev} high/critical)")
             else:
                 print(f"    [{label}] {name}: no findings")
+            # Dual graph coverage: a cell exists only where this module
+            # actually sent requests during its run (wire transcript
+            # delta ∩ dispatched surface) — never "module ran, so every
+            # endpoint counts as tested". Cells dedupe by
+            # (endpoint, module); an errored module is a stalled cell,
+            # never silently "tested".
+            _mctx = ctx_by_module.get(name) or ctx
+            _universe = endpoint_paths(getattr(_mctx, "endpoints", None),
+                                       getattr(_mctx, "surface", None)) \
+                or paths
+            _records = (getattr(self.client, "transcript", []) or [])[
+                transcript_at.get(name, 0):]
+            _requested = {normalize_path(getattr(r, "url", ""))
+                          for r in _records}
+            _mpaths = [p for p in _universe if p in _requested]
+            _status = "stalled" if err and not findings else "tested"
+            def _coverage(g, _name=name, _mpaths=_mpaths, _status=_status,
+                          _findings=list(findings)):
+                for _p in _mpaths:
+                    g.record_coverage(
+                        self.target, _p, _name, hunt_id=self.hunt_id,
+                        status=_status, commit=False,
+                        findings=sum(
+                            1 for f in _findings
+                            if normalize_path(f.endpoint) == _p))
+                g.commit()
+                g.record_intent(
+                    f"attack module {_name}",
+                    anchor=f"host:{urlsplit(self.target).hostname or ''}",
+                    hunt_id=self.hunt_id,
+                    status="stalled" if _status == "stalled" else "done",
+                    detail={"module": _name, "findings": len(_findings)},
+                    dedupe_key=f"intent:{self.hunt_id}:{_name}")
+            self._graph_write(_coverage)
             # Liveness guard: if the target died (we may have killed it — some
             # probes crash fragile apps), stop instead of timing out for ages.
             state["calls"] += 1
@@ -727,12 +915,29 @@ class PentestAgent:
                           f"{name}; findings so far stand")
                     raise TargetDown()
 
+        result: list[Finding] = []
         try:
-            result = engine.run(ctx, names=names, on_module=on_module,
-                                on_module_start=on_module_start)
+            for name in names:
+                mctx = ctx_by_module.get(name)
+                if name in skipped_resume:
+                    # Resume: every endpoint+module pair already covered.
+                    rec = self._module_ledger.setdefault(
+                        name, {"runs": 0, "findings": 0})
+                    rec["skipped_resume"] = rec.get("skipped_resume", 0) + 1
+                    idx = names.index(name) + 1
+                    self._emit({"type": "module", "name": name,
+                                "state": "skipped", "index": idx,
+                                "total": total,
+                                "detail": "resume: endpoint+module pairs "
+                                          "already covered in graph"})
+                    print(f"    [{label}] {name}: skipped (resume — "
+                          "already covered)")
+                    continue
+                result.extend(engine.run(
+                    mctx, names=[name], on_module=on_module,
+                    on_module_start=on_module_start))
         except TargetDown:
-            # engine.run's internal list is lost on raise — return the findings
-            # streamed through on_module instead.
+            # Findings streamed through on_module stand.
             result = list(collected)
 
         # Coverage frontier / retry-once: a module that errored gets exactly one
@@ -744,7 +949,7 @@ class PentestAgent:
             self._decide(f"module {name} errored — retrying once before "
                          "marking it UNKNOWN")
             on_module_start(name)
-            again = engine.run_module(name, ctx)
+            again = engine.run_module(name, ctx_by_module.get(name) or ctx)
             result.extend(again)
             on_module(name, again)
 
@@ -755,6 +960,7 @@ class PentestAgent:
             rec["retried"] = name in retried
             if name in engine.errors:
                 rec["error"] = engine.errors[name]
+        self._emit_coverage(f"after {label} wave")
         return result
 
     def run_modules(
@@ -948,6 +1154,28 @@ class PentestAgent:
             except Exception:
                 pass
         self.info["coverage"] = self.coverage_ledger()
+        # Dual graph summary for the report: hunt id, graph path, and
+        # computed endpoint×module coverage (never credentials/evidence).
+        if self.graph is not None:
+            try:
+                for f in self.findings:
+                    self.graph.record_finding(
+                        f, target=self.target, hunt_id=self.hunt_id)
+                self._record_graph_surface()
+                cov = self.graph.coverage(self.target)
+                self.info["graph"] = {
+                    "path": str(self.graph.path),
+                    "hunt_id": self.hunt_id,
+                    "resume": self.resume,
+                    "coverage_pct": cov["pct"],
+                    "cells_tested": cov["cells_tested"],
+                    "cells_total": cov["cells_total"],
+                    "endpoints": cov["endpoints"],
+                    "modules": cov["modules"],
+                }
+                self.graph.finish_hunt(self.hunt_id)
+            except Exception:
+                pass
         # Deception warnings: any response that smelled like a honeypot fake
         # win lands here so the report can say the target fought back.
         if self.client.deception_hits:
@@ -1233,6 +1461,10 @@ class PentestAgent:
             except Exception:
                 pass
             calibrate(f)
+            # Exploration graph: finding anchored to its endpoint node
+            # (deduped by stable ID; re-recording updates classification).
+            self._graph_write(lambda g, _f=f: g.record_finding(
+                _f, target=self.target, hunt_id=self.hunt_id))
             self._emit({"type": "finding",
                         "severity": getattr(f, "severity", "info"),
                         "title": getattr(f, "title", "?"),

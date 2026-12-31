@@ -81,6 +81,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-exploit", action="store_true",
                    help="Skip the exploitation phase (escalating confirmed findings "
                         "to demonstrated impact: SQLi->dump, SSTI->RCE, etc.).")
+    p.add_argument("--resume", action="store_true",
+                   help="Resume from the dual graph: skip endpoint+module "
+                        "pairs already covered by earlier hunts, work "
+                        "untested surface first.")
+    p.add_argument("--graph-db", metavar="PATH",
+                   help="Dual-graph SQLite path (default ~/.zeroday/graph.db "
+                        "or ZERODAY_GRAPH_DB).")
+    p.add_argument("--no-graph", action="store_true",
+                   help="Disable dual-graph writes for this hunt.")
 
     llm = p.add_mutually_exclusive_group()
     llm.add_argument("--llm", action="store_true", dest="llm_enable", help="Force the LLM reasoning layer on (requires PENTEST_LLM_API_KEY).")
@@ -562,6 +571,36 @@ def _run_authz_matrix(argv: list[str]) -> int:
     return 1 if result.confirmed else 0
 
 
+def _run_graph_cmd(argv: list[str], kind: str) -> int:
+    """`zeroday coverage [target] [--graph-db PATH] [--json]` /
+    `zeroday graph [target] [--graph-db PATH] [--json]` — read the
+    lite dual graph (asset + exploration) without hunting."""
+    import argparse as _ap
+    from .graph import DualGraph, render_coverage, render_graph
+    ap = _ap.ArgumentParser(prog=f"zeroday {kind}")
+    ap.add_argument("target", nargs="?",
+                    help="target URL/host to filter by (default: all)")
+    ap.add_argument("--graph-db", metavar="PATH",
+                    help="dual-graph SQLite path (default "
+                         "~/.zeroday/graph.db or ZERODAY_GRAPH_DB)")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+    target = _validate_target(args.target) if args.target else None
+    graph = DualGraph(args.graph_db)
+    try:
+        if kind == "coverage":
+            cov = graph.coverage(target)
+            print(json.dumps(cov, indent=2) if args.json
+                  else _clean(render_coverage(cov)))
+        else:
+            summary = graph.summary(target)
+            print(json.dumps(summary, indent=2, default=str) if args.json
+                  else _clean(render_graph(summary)))
+    finally:
+        graph.close()
+    return 0
+
+
 def _run_schedule(argv: list[str]) -> int:
     """`zeroday schedule add|list|cancel` — 24/7 recurring hunts."""
     import argparse as _ap
@@ -668,6 +707,8 @@ def _main_impl(argv: list[str] | None = None) -> int:
         return _run_identities(argv[1:])
     if argv and argv[0] in ("authz-matrix", "identity-diff"):
         return _run_authz_matrix(argv[1:])
+    if argv and argv[0] in ("coverage", "graph"):
+        return _run_graph_cmd(argv[1:], argv[0])
     if argv and argv[0] == "schedule":
         return _run_schedule(argv[1:])
     if argv and argv[0] == "daemon":
@@ -795,6 +836,9 @@ def _main_impl(argv: list[str] | None = None) -> int:
         enable_exploit=not args.no_exploit,
         focus=args.focus,
         auth_creds=args.auth or os.environ.get("ZERODAY_AUTH_CREDS"),
+        graph_db=args.graph_db,
+        enable_graph=not args.no_graph,
+        resume=args.resume,
     )
 
     if args.focus:

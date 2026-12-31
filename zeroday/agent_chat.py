@@ -80,6 +80,10 @@ Talk to me in plain words — I drive the whole engine from here:
   identity diff · authz matrix        replay endpoints as each identity;
                                       BOLA/IDOR confirmed only on
                                       cross-identity exposure
+  coverage · graph                    dual-graph coverage % / asset +
+                                      exploration summary
+  resume hunt                         hunt again, skipping endpoint+
+                                      module pairs already covered
   report                              write JSON/MD/HTML reports
   schedule <url> every 2h · jobs      24/7 recurring watch
   doctor · skills · modules · status  environment / library / state
@@ -306,6 +310,17 @@ def parse_intent(text: str, session: AgentChatSession | None = None) -> Intent:
     if low in ("identities", "/identities", "list identities",
                "show identities", "who are the identities"):
         return Intent("identities")
+    if low in ("coverage", "/coverage", "show coverage",
+               "what is the coverage", "coverage report"):
+        return Intent("coverage", {"target": extract_url(body)})
+    if low in ("graph", "/graph", "show graph", "dual graph",
+               "show the graph"):
+        return Intent("graph", {"target": extract_url(body)})
+    if re.search(r"\bresume\b.*\bhunt\b|\bhunt\b.*\bresume\b", blow) or \
+            low in ("resume", "/resume"):
+        return Intent("hunt", {"target": extract_host_url(body)
+                               or (session.target if session else None),
+                               "resume": True})
     if re.search(r"\b(identity[ -]?diff|authz[ -]?matrix)\b", blow):
         url = extract_url(body)
         path = extract_path(body)
@@ -746,6 +761,18 @@ class AgentChat:
                     "identities": [i.as_dict() for i in rows]}
         if name == "identity_diff":
             return self._tool_identity_diff(args, on_event)
+        if name in ("coverage", "graph"):
+            from .graph import DualGraph, render_coverage, render_graph
+            target = args.get("target") or self.session.target
+            graph = DualGraph(args.get("graph_db"))
+            try:
+                if name == "coverage":
+                    cov = graph.coverage(target)
+                    return {"text": render_coverage(cov), "coverage": cov}
+                summary = graph.summary(target)
+                return {"text": render_graph(summary), "graph": summary}
+            finally:
+                graph.close()
         if name == "hunt":
             return self._tool_hunt(args, on_event)
         if name == "set_target":
@@ -888,6 +915,13 @@ class AgentChat:
         if not target:
             return {"error": "hunt requires a target URL"}
         self.session.target = target
+        if args.get("resume"):
+            # Resume: skip endpoint+module pairs the dual graph already
+            # covers (existing agent flips the flag; a fresh one is
+            # built with it).
+            self._agent_kwargs["resume"] = True
+            if self._agent is not None:
+                self._agent.resume = True
         agent, _executor = self._ensure_agent(on_event)
         self._check_cancel()
         self._emit(on_event, {"type": "thinking",
@@ -971,8 +1005,10 @@ class AgentChat:
         from .agent_shell import build_tool_schemas, _schema
         extra = [
             _schema("hunt", "Run the full autonomous engagement against a "
-                    "target URL (recon→attack→exploit→report).",
-                    {"target": {"type": "string"}}, ["target"]),
+                    "target URL (recon→attack→exploit→report). "
+                    "resume=true skips graph-covered endpoint+module pairs.",
+                    {"target": {"type": "string"},
+                     "resume": {"type": "boolean"}}, ["target"]),
             _schema("set_target", "Pin the session target URL.",
                     {"target": {"type": "string"}}, ["target"]),
             _schema("set_source", "Pin the confined source-code root.",
@@ -993,6 +1029,12 @@ class AgentChat:
                     "cross-identity exposure of private data.",
                     {"target": {"type": "string"},
                      "endpoint": {"type": "string"}}),
+            _schema("coverage", "Dual-graph coverage: tested "
+                    "endpoint×module cells and % for a target.",
+                    {"target": {"type": "string"}}),
+            _schema("graph", "Dual-graph summary: asset nodes/edges, "
+                    "exploration records, hunts, anchored findings.",
+                    {"target": {"type": "string"}}),
         ]
         return build_tool_schemas() + extra
 
@@ -1101,7 +1143,8 @@ class AgentChat:
                     "hunt", f"hunt {target} (non-loopback target)",
                     {"target": target},
                     {"kind": "tool", "name": "hunt",
-                     "args": {"target": target}})
+                     "args": {"target": target,
+                              "resume": bool(args.get("resume"))}})
         if name == "identity_diff":
             target = args.get("target") or self.session.target
             if target and not is_loopback_target(target):
@@ -1235,11 +1278,15 @@ class AgentChat:
                 return AgentChatResult(
                     "Which target? Say **hunt http://host** — authorized "
                     "targets only.", intent="hunt", ok=False)
-            gate = self._maybe_gate_tool("hunt", {"target": target})
+            gate = self._maybe_gate_tool(
+                "hunt", {"target": target,
+                         "resume": bool(args.get("resume"))})
             if gate is not None:
                 return gate
             self._step(on_event, f"Hunt {target}", "running")
-            r = self._execute_tool("hunt", {"target": target}, on_event)
+            r = self._execute_tool(
+                "hunt", {"target": target,
+                         "resume": bool(args.get("resume"))}, on_event)
             if r.get("error"):
                 return AgentChatResult(f"⚠ {r['error']}", intent="hunt",
                                        ok=False, data=r)
@@ -1474,6 +1521,12 @@ class AgentChat:
                 self._render_tool_result("identity_diff", r),
                 intent="identity_diff",
                 ok=not r.get("error"), data=r)
+        if name in ("coverage", "graph"):
+            r = self._execute_tool(
+                name, {"target": args.get("target") or self.session.target},
+                on_event)
+            return AgentChatResult(r.get("text", ""), intent=name,
+                                   ok=not r.get("error"), data=r)
         if name == "doctor":
             r = self._execute_tool("doctor", {}, on_event)
             return AgentChatResult(f"```\n{r.get('report', '')}\n```",
@@ -1557,7 +1610,8 @@ class AgentChat:
                                data={"result": result.result})
 
     def _render_tool_result(self, name: str, r: dict) -> str:
-        if name in ("identity_diff", "identities") and r.get("text"):
+        if name in ("identity_diff", "identities", "coverage",
+                    "graph") and r.get("text"):
             return r["text"]
         if r.get("error"):
             return f"⚠ {r['error']}"

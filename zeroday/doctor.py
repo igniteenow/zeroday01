@@ -130,7 +130,25 @@ def run_checks(ping: bool = False) -> dict:
         identities = [i.as_dict() for i in load_identities()]
     except Exception:
         identities = []
+    try:
+        from .graph import default_graph_path, graph_enabled
+        graph_path = default_graph_path()
+        graph_info = {"path": str(graph_path),
+                      "enabled": graph_enabled(),
+                      "exists": graph_path.exists()}
+        if graph_path.exists():
+            from .graph import DualGraph
+            _g = DualGraph(graph_path)
+            try:
+                _s = _g.summary()
+                graph_info["nodes"] = _s["nodes"]
+                graph_info["coverage_pct"] = _s["coverage"]["pct"]
+            finally:
+                _g.close()
+    except Exception:
+        graph_info = {}
     report = {
+        "graph": graph_info,
         "identities": identities,
         "engines": [{"name": n, "posture": d} for n, d in engine_status()],
         "scheduler": sched,
@@ -199,6 +217,14 @@ def format_text(report: dict) -> str:
             for i in identities)
         lines.append(f"  identities {desc}  (zeroday identities / "
                      "authz-matrix; values never shown)")
+    graph_info = report.get("graph") or {}
+    if graph_info:
+        state = ("disabled (ZERODAY_GRAPH=off)"
+                 if not graph_info.get("enabled")
+                 else f"{graph_info.get('coverage_pct', 0)}% coverage"
+                 if graph_info.get("exists") else "not created yet")
+        lines.append(f"  graph      {graph_info.get('path', '')} · {state}"
+                     "  (zeroday coverage / graph)")
     sched = report.get("scheduler") or {}
     lines.append(f"  scheduler {sched.get('jobs', 0)} job(s), daemon "
                  f"{'running' if (sched.get('daemon') or {}).get('running') else 'stopped'}"
