@@ -1283,6 +1283,14 @@ class PentestAgent:
         self._found(enum_findings)
         self._step_ev("Endpoint enumeration", "completed",
                       f"{len(endpoints)} endpoint(s), {len(surface)} input surface(s)")
+        _inputs = sum(1 for r in surface if r.get("params"))
+        self._narrate(
+            f"🗺 Found {len(endpoints)} endpoint(s) and {_inputs} input "
+            f"surface(s) I can send data to"
+            + ("." if _inputs else
+               " — no inputs yet, so bundle/OpenAPI mining and auth "
+               "matter more than spraying payloads."),
+            label="enumerate")
         self.info["endpoints"] = endpoints
         self.info["surface"] = surface
 
@@ -1510,6 +1518,11 @@ class PentestAgent:
         self._decide(f"attack plan: {len(plan)} module(s) in order — " +
                      ", ".join(s.module for s in plan[:10]) +
                      ("…" if len(plan) > 10 else ""))
+        self._narrate(
+            f"🧭 Plan: {len(plan)} focused check(s), starting with "
+            f"{', '.join(s.module for s in plan[:4])} — ordered by what "
+            "recon proved, each worker budgeted and retired after its "
+            "objective.", label="decide")
         self._store_trace(reasoning, hypotheses, plan, decision)
         # Exploration graph: one intent per planned module, anchored to
         # the host, so coverage can later prove intent vs execution.
@@ -3114,6 +3127,40 @@ class PentestAgent:
 
     def _decide(self, text):
         self._emit({"type": "decision", "text": text})
+
+    def _narrate(self, template: str, label: str = "") -> None:
+        """Plain-English colleague narration for chat.
+
+        Deterministic template by default; when a brain is configured
+        the LLM rephrases the same proven facts in one sentence
+        (fail-closed to the template, counts/facts only — never
+        credentials or evidence)."""
+        text = template
+        llm = getattr(self, "llm", None)
+        if llm is not None and getattr(llm, "enabled", False):
+            try:
+                from .livefeed import llm_narrator
+                narrator = llm_narrator(llm)
+                said = narrator({"phase": label or "hunt",
+                                 "label": template,
+                                 "confirmed": sum(
+                                     1 for f in self.findings
+                                     if getattr(f, "confidence", "")
+                                     == "confirmed"),
+                                 "leads": sum(
+                                     1 for f in self.findings
+                                     if getattr(f, "classification", "")
+                                     == "lead"),
+                                 "hardening": sum(
+                                     1 for f in self.findings
+                                     if getattr(f, "classification", "")
+                                     == "hardening")}) \
+                    if narrator else None
+                if said:
+                    text = said
+            except Exception:
+                text = template
+        self._emit({"type": "narration", "text": text})
 
     def _found(self, findings):
         from .validation import calibrate

@@ -246,6 +246,8 @@ class Deck(ScrollFollow, App):
         self._live_since = None  # monotonic start of current work
         self._live_phase = ""
         self._live_findings: list[dict] = []
+        from .livefeed import CalmFeed as _CalmFeed
+        self._calm = _CalmFeed()
         self._spin_i = 0
 
     # ------------------------------------------------------------ layout
@@ -556,12 +558,27 @@ class Deck(ScrollFollow, App):
         self._maybe_follow(t)
 
     def _feed(self, event: dict) -> None:
-        """One live step line in Chat (Robo/Hermes feed) + tally tracking."""
-        from .livefeed import format_markup, format_plain, no_color
+        """Raw event in -> calm chat lines out (phase 4).
+
+        Leads/hardening aggregate, module/tool calls collapse to the
+        spinner + summaries, skill/decision internals stay in Activity
+        (the caller adds every raw event there). Confirmed findings and
+        plain-English narration are what chat shows.
+        """
         if event.get("type") == "phase":
             self._live_phase = event.get("label", "")
         if event.get("type") == "finding":
             self._live_findings.append(event)
+        for chat_event in self._calm.process(event):
+            self._feed_chat(chat_event)
+        # Spinner line reflects the collapsed in-flight call.
+        current = self._calm.current_activity()
+        if current:
+            self._live_phase = current
+
+    def _feed_chat(self, event: dict) -> None:
+        """Mount one already-calmed chat line."""
+        from .livefeed import format_markup, format_plain, no_color
         t = self._transcript()
         if t is None:
             return
@@ -578,6 +595,10 @@ class Deck(ScrollFollow, App):
         else:
             t.mount(row)
         self._maybe_follow(t)
+
+    def _flush_calm(self) -> None:
+        for chat_event in self._calm.flush():
+            self._feed_chat(chat_event)
 
     def _add_turn(self, role: str, text: str = "") -> Static | None:
         """Mount a labeled You/Assistant turn; returns the body widget.
@@ -705,6 +726,8 @@ class Deck(ScrollFollow, App):
         streamed: list[str] = []
 
         def _begin_live():
+            from .livefeed import CalmFeed as _CF
+            self._calm = _CF()
             self._live_findings = []
             self._live_phase = "thinking"
             self._live_since = time.monotonic()
@@ -725,10 +748,9 @@ class Deck(ScrollFollow, App):
                 self.call_from_thread(self._update_turn, body,
                                       "".join(streamed))
                 return
-            # EVERY step shows live in Chat, as it happens.
+            # Calm narration in Chat; EVERY raw step in Activity.
             self.call_from_thread(self._feed, event)
-            if kind in ("step", "tool", "module", "phase", "thinking",
-                        "decision", "finding", "approval", "tally"):
+            if kind not in ("stream",):
                 from .livefeed import format_plain
                 name = format_plain(event)[:72]
                 node = self._a_step(turn, name)
@@ -747,6 +769,7 @@ class Deck(ScrollFollow, App):
                 result = ctl.handle(text, on_event=on_event)
             if ctl.session.target:
                 self.target = ctl.session.target
+            self.call_from_thread(self._flush_calm)
             done = self._a_step(turn, "Reply complete")
             self._a_set(done, "waiting" if result.needs_approval else
                         "completed" if result.ok else "failed",

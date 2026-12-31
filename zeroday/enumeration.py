@@ -459,6 +459,7 @@ def enumerate_endpoints(
     root_resp = client.get(client.base_url + "/")
     root_body = root_resp.text if root_resp is not None else ""
 
+    sensitive_redirects: list[tuple] = []
     # 1. Probe common paths.
     for path in COMMON_PATHS:
         url = urljoin(client.base_url + "/", path)
@@ -493,20 +494,33 @@ def enumerate_endpoints(
                     tags=["sensitive-file"],
                 )
             )
-        elif path in SENSITIVE_PATHS and status in (301, 302, 307):
-            findings.append(
-                Finding(confidence="suspected", 
-                    title=f"Redirect to sensitive path `/{path}`",
-                    severity="info",
-                    category="information-disclosure",
-                    endpoint=url,
-                    description=f"Sensitive path `/{path}` redirects (HTTP {status}); may reveal protected surface.",
-                    remediation="Confirm the redirect target is not reachable unauthenticated.",
-                    evidence=Evidence(method="GET", url=url, status=status,
-                                      response_headers=dict(resp.headers)),
-                    tags=["sensitive-file"],
-                )
-            )
+        elif path in SENSITIVE_PATHS and status in (301, 302, 307, 308):
+            # Phase 4: a redirect is the app protecting the path, not
+            # exposing it. Collect and emit ONE grouped hardening note
+            # after the loop — never one finding per path (Ahmi's flood:
+            # dozens of identical LEAD/HARDENING lines, 0 confirmed).
+            sensitive_redirects.append((path, status, url, dict(resp.headers)))
+
+    if sensitive_redirects:
+        paths = ", ".join(f"/{p} ({st})" for p, st, _u, _h in sensitive_redirects)
+        _p0, _st0, _u0, _h0 = sensitive_redirects[0]
+        findings.append(Finding(
+            confidence="hardening",
+            title=(f"Redirect to sensitive path "
+                   f"({len(sensitive_redirects)} grouped — none exposed)"),
+            severity="info",
+            category="information-disclosure",
+            endpoint=_u0,
+            description=(
+                f"{len(sensitive_redirects)} sensitive path(s) redirect "
+                f"instead of serving content: {paths}. A redirect is the "
+                "app protecting the surface; nothing was exposed. "
+                "Deprioritised — one grouped note, not one lead per path."),
+            remediation="Confirm the redirect targets are not reachable unauthenticated.",
+            evidence=Evidence(method="GET", url=_u0, status=_st0,
+                              response_headers=_h0),
+            tags=["sensitive-file", "sensitive-redirect-grouped"],
+        ))
 
     # 2. Crawl links from the root, bounded by depth.
     seen: set[str] = set()

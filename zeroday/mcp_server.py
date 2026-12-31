@@ -283,24 +283,31 @@ def _tool_doctor(ctx: McpContext, args: dict) -> dict:
 
 def _default_hunt(ctx: McpContext, target: str, opts: dict) -> dict:
     from .agent import PentestAgent
-    from .livefeed import format_plain
+    from .livefeed import CalmFeed, format_plain
     from .scope import Scope
     from .validation import counts as gate_counts
     feed: list[str] = []
 
+    calm = CalmFeed()
+
     def on_event(event, label=None):
+        # Calm chat only: grouped leads/hardening, collapsed modules.
+        lines = []
         try:
-            line = format_plain(event) if isinstance(event, dict) \
-                else f"{event}: {label or ''}"
+            if isinstance(event, dict):
+                lines = [format_plain(e) for e in calm.process(event)]
+            else:
+                lines = [f"{event}: {label or ''}"]
         except Exception:
-            line = str(event)
-        if line and len(feed) < 500:
-            feed.append(redact_text(line)[:500])
-        if line and ctx.event_sink is not None:
-            try:
-                ctx.event_sink(redact_text(line)[:500])
-            except Exception:
-                pass
+            lines = [str(event)]
+        for line in lines:
+            if line and len(feed) < 500:
+                feed.append(redact_text(line)[:500])
+            if line and ctx.event_sink is not None:
+                try:
+                    ctx.event_sink(redact_text(line)[:500])
+                except Exception:
+                    pass
 
     agent = PentestAgent(
         target, out_dir=ctx.out_dir, llm=None, use_toolchain=False,
