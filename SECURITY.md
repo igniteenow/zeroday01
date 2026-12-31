@@ -43,6 +43,29 @@ declared — the scheduler never widens scope, and neither should you.
   kill), an allow-listed environment (**operator API keys and identity
   credentials are never inherited**), a cwd/HOME/TMPDIR jail inside the
   engagement output directory, output caps, and best-effort POSIX rlimits.
+- **Sandbox egress allowlist** (`zeroday/sandbox.py`, scorecard #17): when a
+  scope is supplied (`run_sandboxed(scope=...)`,
+  `set_default_egress_scope(...)`, or operator env
+  `ZERODAY_EGRESS_TARGET`), shell/tool commands egress only through a local
+  allowlist proxy. Best mechanism is probed, not assumed: on Linux where
+  `unshare` user+network namespaces work, the child runs in a fresh network
+  namespace whose only route out is a loopback forwarder to the proxy over a
+  Unix socket (kernel-enforced — raw sockets and custom resolvers get
+  network-unreachable); elsewhere the proxy binds loopback TCP and is
+  injected via `http_proxy`/`https_proxy`/`all_proxy`, with inherited proxy
+  variables stripped and `NO_PROXY` emptied so no inherited exemption routes
+  around it. The proxy speaks `CONNECT` and absolute-form HTTP, checks every
+  destination with `Scope.allows` + `Scope.egress_resolved_allowed`,
+  resolves the hostname **once**, validates the answers (loopback scopes
+  stay loopback; metadata/private answers refused unless the target itself
+  is private), and dials the pinned resolved IP — never the hostname again
+  (DNS-rebinding/TOCTOU defense). Non-allowlisted destinations get `403`,
+  are logged, and are recorded in the result's `egress.denied`; the result
+  always names the mechanism that actually ran (`netns+proxy` / `proxy` /
+  `none`). Requesting enforcement that cannot be set up blocks the command
+  instead of silently downgrading. The allowlist is host-based, not
+  port-based (matching `Scope.allows`); a loopback scope allows any
+  loopback port, including other local services.
 - **Secrets by reference.** Identity credentials and (optionally) the LLM
   API key are referenced by environment-variable *name* (`api_key_env`,
   `ZERODAY_ID_*`); values live only in the operator's environment and on the
@@ -63,12 +86,19 @@ declared — the scheduler never widens scope, and neither should you.
 
 ## Known limits (read before running unattended)
 
-- **The sandbox is process hygiene, not OS isolation.** Commands run as the
-  operator's UID: absolute paths outside the cwd jail are still readable,
-  and there is no network namespace — egress control is the scope gate on
-  the command string, not the kernel. For real isolation, run zeroday in a
-  container/VM with only the engagement directory mounted and no operator
-  credentials inside.
+- **The sandbox is process hygiene plus egress control, not OS isolation.**
+  Commands run as the operator's UID with no mount namespace: absolute
+  paths outside the cwd jail are still readable, and filesystem Unix
+  sockets the operator can access (e.g. a Docker socket) remain reachable
+  even in netns mode. Egress enforcement depends on the mechanism that
+  actually ran (named in every result): `netns+proxy` is kernel-enforced
+  for IP egress, but **`proxy`-only mode is cooperative** — a command that
+  ignores proxy env and opens a raw socket, or uses its own resolver, can
+  still egress directly there, with the command-string scope gate and
+  approval prompt as the backstop. Commands run with no scope configured
+  (`egress.mechanism: "none"`) have no egress enforcement at all. For real
+  isolation, run zeroday in a container/VM with only the engagement
+  directory mounted and no operator credentials inside.
 - **Plaintext key storage is available, not encrypted.** If you paste an API
   key into the setup wizard it is stored in `~/.zeroday/config.json`
   (0600 file in a 0700 directory on POSIX). That is access control, not

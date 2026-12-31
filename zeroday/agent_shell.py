@@ -807,7 +807,7 @@ class ToolExecutor:
             argv, jail_root=ws, cwd=ws,
             timeout=args.get("timeout") or 120,
             approve=self._approve,
-            description=f"create_tool {name}")
+            description=f"create_tool {name}", scope=self._scope)
         result["tool"] = script_path
         return result
 
@@ -1119,7 +1119,7 @@ class ToolExecutor:
         return run_sandboxed(
             command, jail_root=jail, cwd=args.get("cwd"),
             timeout=timeout, approve=self._approve,
-            description="run_command")
+            description="run_command", scope=self._scope)
 
     def _tool_get_findings(self, args: dict) -> dict:
         sev = args.get("severity")
