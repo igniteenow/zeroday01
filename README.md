@@ -545,6 +545,46 @@ In the chat box the same thing is: `traffic`, `repeater`, and
 `replay exchange 3`. Captured endpoints also merge into enumeration on the
 next hunt of that target automatically.
 
+### Step 16 — Browse it in a real browser (DOM + JS surface)
+
+Some surface only exists after JavaScript runs: `fetch()` calls, SPA routes,
+forms built by a framework. zeroday can open an authorized page in headless
+Chromium, extract links/forms/scripts/JS endpoints, screenshot it, and feed
+everything into the graph + traffic store so the next hunt attacks what the
+browser saw:
+
+```bash
+zeroday browser status           # is Playwright/Chromium installed?
+zeroday browser http://127.0.0.1:5001
+zeroday browser https://your-authorized-target.example --yes
+zeroday browser http://127.0.0.1:5001 --identity userA   # logged-in session
+zeroday browser http://127.0.0.1:5001 --dom-xss          # + DOM XSS probe
+```
+
+In chat: `browse http://127.0.0.1:5001`, `browser status`.
+
+The rules hold on the wire: the URL must be in scope, every subresource the
+page tries to load is checked (out-of-scope hosts are blocked and named,
+never loaded — a tracker or CDN cannot widen scope), non-loopback browsing
+asks for approval, TLS verification stays **on**, and `--identity` sessions
+come from the same `ZERODAY_ID_*` env vars as identity diff (values go to
+the browser only, never printed or stored). Screenshots land in
+`~/.zeroday/browser/`.
+
+**No browser installed?** Playwright is an optional extra. `zeroday doctor`
+and `zeroday browser status` tell you exactly what's missing:
+
+```bash
+.venv/bin/pip install 'zeroday[browser]'
+.venv/bin/playwright install chromium
+```
+
+Until then, `zeroday browser` degrades honestly: a verified-TLS HTTP fetch
+with the same DOM extraction, labeled `http-fallback`, **JS NOT executed**,
+no screenshot, client-side surface reported UNKNOWN — never as safe. Hunts
+keep running either way; only browser-execution proof (DOM XSS) waits for a
+real Chromium.
+
 ### Approval prompts — why it sometimes asks yes/no
 
 Before running a shell command, creating a tool, or hunting a

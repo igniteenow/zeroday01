@@ -88,6 +88,8 @@ Talk to me in plain words — I drive the whole engine from here:
   traffic                             recorded proxy/HAR/browser traffic
   repeater · replay exchange 3        list traffic / edit+resend one
                                       captured exchange, diffed
+  browse <url>                        headless-Chromium DOM/JS surface
+                                      + screenshot (scope-gated)
   resume hunt                         hunt again, skipping endpoint+
                                       module pairs already covered
   report                              write JSON/MD/HTML reports
@@ -392,6 +394,13 @@ def parse_intent(text: str, session: AgentChatSession | None = None) -> Intent:
         return Intent("set_limits", {"limits": extract_limits(body)})
     if low in ("budget", "limits", "show budget", "show limits"):
         return Intent("set_limits", {"limits": {}})
+
+    # browse (phase 8): "browse <url>" / "browser <url>" / status.
+    if low in ("browser status", "browse status", "/browser"):
+        return Intent("browser_status")
+    if re.match(r"(browse|browser|open in browser)\b", blow):
+        return Intent("browse", {"url": extract_host_url(body)
+                                 or (session.target if session else None)})
 
     # traffic / repeater (phase 7). "replay exchange N" must win over the
     # replay-finding pattern below; bare "repeater" lists traffic.
@@ -851,6 +860,31 @@ class AgentChat:
             return {"job": job} if job else {
                 "error": f"could not schedule retest of {report!r} "
                          "(report missing or bad interval)"}
+        if name == "browser_status":
+            from .browser_tool import browser_status
+            st = browser_status()
+            return {"text": f"browser: "
+                            f"{'available' if st['available'] else 'UNAVAILABLE'}"
+                            f" — {st['reason']}"
+                            + ("" if st["available"] else
+                               f" Install: {st['install_hint']}. Until "
+                               "then HTTP extraction fallback, JS surface "
+                               "UNKNOWN (never safe)."),
+                    "browser": st}
+        if name == "browse":
+            from .browser_tool import browse_url
+            url = args.get("url") or self.session.target
+            if not url:
+                return {"error": "browse needs a URL — say "
+                                 "'browse http://host'"}
+            result = browse_url(
+                str(url), target=self.session.target,
+                identity_name=args.get("identity"),
+                approved=bool(args.get("approved")),
+                dom_xss=bool(args.get("dom_xss")))
+            if result.get("error") and not result.get("ok"):
+                result["error"] = result["error"]
+            return result
         if name == "traffic":
             from .traffic import TrafficStore, render_traffic
             store = TrafficStore(args.get("traffic_db"))
@@ -1300,6 +1334,15 @@ class AgentChat:
             _schema("coverage", "Dual-graph coverage: tested "
                     "endpoint×module cells and % for a target.",
                     {"target": {"type": "string"}}),
+            _schema("browse", "Scope-gated headless-Chromium browse: "
+                    "DOM/forms/links/JS-surface extraction + screenshot; "
+                    "degrades to HTTP extraction (JS UNKNOWN) when no "
+                    "browser is installed.",
+                    {"url": {"type": "string"},
+                     "identity": {"type": "string"},
+                     "dom_xss": {"type": "boolean"}}, ["url"]),
+            _schema("browser_status", "Playwright/Chromium availability "
+                    "and install hint.", {}),
             _schema("traffic", "Recorded proxy/HAR/browser exchanges "
                     "(secrets redacted, scope-tagged).",
                     {"limit": {"type": "integer"}}),
@@ -1435,6 +1478,14 @@ class AgentChat:
                     {"kind": "tool", "name": "retest",
                      "args": {**args, "target": target,
                               "approved": True}})
+        if name == "browse":
+            url = str(args.get("url") or self.session.target or "")
+            if url and not is_loopback_target(url):
+                return self._gate(
+                    "browse", f"browse {url} in headless Chromium "
+                    "(non-loopback target)", {"url": url},
+                    {"kind": "tool", "name": "browse",
+                     "args": {**args, "url": url, "approved": True}})
         if name == "repeater":
             # Peek at the exchange URL for the approval gate.
             url = str(args.get("url") or "")
@@ -1896,6 +1947,23 @@ class AgentChat:
                 self._render_tool_result("identity_diff", r),
                 intent="identity_diff",
                 ok=not r.get("error"), data=r)
+        if name == "browser_status":
+            r = self._execute_tool("browser_status", args, on_event)
+            return AgentChatResult(r.get("text", ""),
+                                   intent="browser_status", data=r)
+        if name == "browse":
+            if not args.get("url"):
+                return AgentChatResult(
+                    "Which URL? Say **browse http://host** — authorized "
+                    "targets only.", intent="browse", ok=False)
+            gate = self._maybe_gate_tool("browse", args)
+            if gate is not None:
+                return gate
+            r = self._execute_tool(
+                "browse", {**args, "approved": True}, on_event)
+            return AgentChatResult(
+                self._render_tool_result("browse", r), intent="browse",
+                ok=bool(r.get("ok")), data=r)
         if name == "traffic":
             r = self._execute_tool("traffic", args, on_event)
             return AgentChatResult(r.get("text", ""), intent="traffic",
@@ -1999,7 +2067,8 @@ class AgentChat:
 
     def _render_tool_result(self, name: str, r: dict) -> str:
         if name in ("identity_diff", "identities", "coverage",
-                    "graph", "retest", "traffic", "repeater") \
+                    "graph", "retest", "traffic", "repeater",
+                    "browse", "browser_status") \
                 and r.get("text"):
             return r["text"]
         if r.get("error"):

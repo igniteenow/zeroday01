@@ -127,9 +127,14 @@ COMMON_XSS_PARAMS = ["q", "search", "query", "name", "id", "msg", "ref", "next",
 class Browser:
     """A lazily-launched, fail-closed headless browser."""
 
-    def __init__(self, base_url: str, timeout_ms: int = 20000):
+    def __init__(self, base_url: str, timeout_ms: int = 20000,
+                 ignore_https_errors: bool = True):
         self.base_url = base_url.rstrip("/")
         self.timeout_ms = timeout_ms
+        # Hunt probes default to tolerating a target's self-signed lab
+        # cert (that cert is itself surface); the operator-facing browser
+        # tool passes False so the agent's client verifies TLS.
+        self.ignore_https_errors = ignore_https_errors
         self._pw = None
         self._browser = None
         self._page = None
@@ -213,7 +218,8 @@ class Browser:
             self._available = False
             return False
         try:
-            ctx = self._browser.new_context(ignore_https_errors=True)
+            ctx = self._browser.new_context(
+                ignore_https_errors=self.ignore_https_errors)
             self._page = ctx.new_page()
             self._page.set_default_timeout(self.timeout_ms)
             self._page.on("console", self._on_console)

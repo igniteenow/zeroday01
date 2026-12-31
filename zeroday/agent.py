@@ -584,6 +584,32 @@ class PentestAgent:
                               "the traffic store (proxy/HAR/browser)")
         except Exception:
             pass
+        # Graph fusion (phase 8): surface recorded earlier by the browser
+        # tool (JS endpoints), HAR import, or proxy capture lives in the
+        # dual graph; merge it so enumeration attacks what was observed.
+        try:
+            if getattr(self, "graph", None) is not None:
+                known = {(str(r.get("method") or "GET").upper(),
+                          str(r.get("path") or "")) for r in surface}
+                merged = 0
+                for row in self.graph.surface_for(self.target):
+                    if row["path"] not in endpoints:
+                        endpoints.append(row["path"])
+                    key = (row["method"], row["path"])
+                    if key not in known:
+                        surface.append({"method": row["method"],
+                                        "path": row["path"],
+                                        "params": list(row["params"])})
+                        known.add(key)
+                        merged += 1
+                if merged:
+                    self.info["endpoints"] = endpoints
+                    self.info["surface"] = surface
+                    self._step_ev("Graph surface", "completed",
+                                  f"{merged} endpoint(s) merged from the "
+                                  "dual graph (browser/HAR/proxy surface)")
+        except Exception:
+            pass
 
         # White-box campaign: read the target's own source (when supplied via
         # --source), feed mined routes into the surface, and verify hidden

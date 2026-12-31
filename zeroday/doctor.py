@@ -158,7 +158,13 @@ def run_checks(ping: bool = False) -> dict:
         traffic_info["proxy"] = mitm_status()
     except Exception:
         traffic_info = {}
+    try:
+        from .browser_tool import browser_status
+        browser_info = browser_status()
+    except Exception:
+        browser_info = {}
     report = {
+        "browser": browser_info,
         "traffic": traffic_info,
         "graph": graph_info,
         "identities": identities,
@@ -249,6 +255,14 @@ def format_text(report: dict) -> str:
                      "(zeroday traffic / proxy / har / repeater)")
         lines.append(f"  proxy      loopback recording, scope-gated · "
                      f"MITM {mitm}")
+    browser_info = report.get("browser") or {}
+    if browser_info:
+        state = ("available — " + browser_info.get("reason", "")
+                 if browser_info.get("available")
+                 else "UNAVAILABLE — " + browser_info.get("reason", "")
+                 + "; install: " + browser_info.get("install_hint", ""))
+        lines.append(f"  browser    {state} "
+                     "(zeroday browser <url> / browser status)")
     lines.append("  governor   workers 4 default · ~6.7 req/s per host "
                  "(--rate 0.15) + burst/jitter + 429/503 backoff · "
                  "budgets --max-requests/--max-time/--max-tokens")

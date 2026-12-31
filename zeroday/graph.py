@@ -455,6 +455,48 @@ class DualGraph:
         if commit:
             self._conn.commit()
 
+    def surface_for(self, target: str) -> list[dict]:
+        """Enumerated surface read back from the asset graph:
+        ``[{method, path, params}]`` for ``target``'s host. This is how
+        browser JS-surface / HAR / proxy endpoints recorded earlier feed
+        a later hunt's enumeration (observation, not traffic)."""
+        host = host_of(target)
+        if not host:
+            return []
+        params: dict[tuple, list[str]] = {}
+        for r in self._conn.execute(
+                "SELECT attrs FROM asset_nodes WHERE kind='param' "
+                "AND host=?", (host,)):
+            try:
+                attrs = json.loads(r["attrs"] or "{}")
+            except ValueError:
+                continue
+            path, name = attrs.get("path"), attrs.get("param")
+            if path and name:
+                params.setdefault(path, [])
+                if name not in params[path]:
+                    params[path].append(name)
+        rows: dict[tuple, dict] = {}
+        for r in self._conn.execute(
+                "SELECT key, attrs FROM asset_nodes WHERE kind='endpoint' "
+                "AND host=? ORDER BY key", (host,)):
+            try:
+                attrs = json.loads(r["attrs"] or "{}")
+            except ValueError:
+                attrs = {}
+            if attrs.get("source") not in (None, "surface"):
+                continue
+            path = attrs.get("path") or normalize_path(
+                r["key"].split(" ", 2)[-1])
+            method = str(attrs.get("method") or "GET").upper()
+            row = rows.setdefault((method, path),
+                                  {"method": method, "path": path,
+                                   "params": []})
+            for name in params.get(path, []):
+                if name not in row["params"]:
+                    row["params"].append(name)
+        return sorted(rows.values(), key=lambda r: (r["path"], r["method"]))
+
     def covered_pairs(self, target: str | None = None) -> set:
         """{(endpoint_path, module)} already tested (resume skip set)."""
         if target:

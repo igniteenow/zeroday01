@@ -872,6 +872,87 @@ def _run_repeater(argv: list[str]) -> int:
         store.close()
 
 
+def _run_browser(argv: list[str]) -> int:
+    """`zeroday browser <url> [--target URL] [--identity NAME]
+    [--screenshot PATH|--no-screenshot] [--dom-xss] [--yes] [--json]`
+
+    Scope-gated headless-Chromium browse: DOM/forms/links/JS-surface
+    extraction into graph+traffic, screenshot artifact. Degrades honestly
+    to verified-TLS HTTP extraction when Playwright/Chromium is missing
+    (doctor reports it); approval required for non-loopback."""
+    import argparse as _ap
+    from .browser_tool import browse_url, browser_status
+    if argv and argv[0] == "status":
+        st = browser_status()
+        print(f"browser: {'available' if st['available'] else 'UNAVAILABLE'}"
+              f" — {st['reason']}")
+        if st["bundled_chromium"]:
+            print(f"  bundled chromium: {st['bundled_chromium']}")
+        if st["system_browser"]:
+            print(f"  system browser: {st['system_browser']}")
+        if not st["available"]:
+            print(f"  install: {st['install_hint']}")
+            print("  until then: HTTP extraction fallback, JS surface "
+                  "UNKNOWN (never safe), hunts continue")
+        return 0
+    ap = _ap.ArgumentParser(prog="zeroday browser")
+    ap.add_argument("url", help="authorized URL to browse")
+    ap.add_argument("--target", metavar="URL",
+                    help="scope origin (default: the URL itself)")
+    ap.add_argument("--allow-host", action="append", default=[],
+                    metavar="HOST", help="explicit extra in-scope host")
+    ap.add_argument("--identity", metavar="NAME",
+                    help="authenticated session as this identity "
+                         "(anon/userA/userB/admin; creds from env refs)")
+    ap.add_argument("--screenshot", metavar="PATH",
+                    help="screenshot artifact path (default "
+                         "~/.zeroday/browser/<time>-<host>.png)")
+    ap.add_argument("--no-screenshot", action="store_true")
+    ap.add_argument("--dom-xss", action="store_true",
+                    help="also run the DOM XSS execution-canary probe "
+                         "over the extracted surface (needs a browser)")
+    ap.add_argument("--upstream-ca", metavar="PEM",
+                    help="CA bundle for TLS verification in HTTP "
+                         "fallback (verification never disabled)")
+    ap.add_argument("--yes", action="store_true",
+                    help="approve browsing a non-loopback target "
+                         "(only for targets you are authorized to test)")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--timeout", type=float, default=20.0)
+    ap.add_argument("--graph-db", metavar="PATH")
+    _traffic_store_arg(ap)
+    args = ap.parse_args(argv)
+    url = _validate_target(args.url)
+    from .traffic import TrafficStore, is_loopback_url
+    approved = bool(args.yes)
+    if not approved and not is_loopback_url(url) and sys.stdin.isatty():
+        answer = input(
+            f"Browse non-loopback {url} in headless Chromium? "
+            "Only if authorized. [y/N] ").strip().lower()
+        approved = answer in ("y", "yes")
+        if not approved:
+            print("[!] browser not approved — nothing loaded")
+            return 2
+    store = TrafficStore(args.traffic_db)
+    try:
+        result = browse_url(
+            url, target=_validate_target(args.target) if args.target
+            else None, allow_hosts=args.allow_host,
+            identity_name=args.identity, approved=approved,
+            screenshot=args.screenshot, no_screenshot=args.no_screenshot,
+            dom_xss=args.dom_xss, timeout=args.timeout,
+            upstream_ca=args.upstream_ca, store=store,
+            graph_db=args.graph_db)
+    finally:
+        store.close()
+    if args.json:
+        print(json.dumps({k: v for k, v in result.items() if k != "text"},
+                         indent=2, default=str))
+    else:
+        print(_clean(result["text"]))
+    return 0 if result["ok"] else 2
+
+
 def _run_identities(argv: list[str]) -> int:
     """`zeroday identities [--json]` — configured test identities.
 
@@ -1158,6 +1239,8 @@ def _main_impl(argv: list[str] | None = None) -> int:
         return _run_har(argv[1:])
     if argv and argv[0] == "repeater":
         return _run_repeater(argv[1:])
+    if argv and argv[0] == "browser":
+        return _run_browser(argv[1:])
     if argv and argv[0] == "replay":
         return _run_replay(argv[1:])
     if argv and argv[0] == "retest":
