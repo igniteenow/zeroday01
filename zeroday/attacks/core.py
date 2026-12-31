@@ -8,7 +8,8 @@ are already tested) so the new engine surface is additive, not a rewrite.
 from __future__ import annotations
 
 from ..attack import AttackContext, AttackModule, register
-from ..findings import Finding
+from ..findings import Evidence, Finding
+import re as _re
 from .. import probes
 from ..security_headers import probe_security_headers
 
@@ -86,6 +87,18 @@ class IDOR(AttackModule):
         return probes.probe_idor(ctx.client, ctx.endpoints)
 
 
+# Privileged-content markers: an unauthenticated 200 is only *confirmed*
+# when the body itself carries admin data/functions — a bare 200 (SPA shell,
+# login page, marketing page) stays a lead via the classic probe.
+_ADMIN_CONTENT = _re.compile(
+    r"admin(?:istration)? (?:panel|dashboard|console|section)|"
+    r"customer records|all (?:customer|user) (?:records|data)|"
+    r"user management|manage users|system settings|"
+    r"top secret|internal (?:dashboard|panel)", _re.I)
+_ADMIN_PATHS = ("/admin", "/administration", "/admin/dashboard", "/dashboard",
+                "/manage", "/management", "/control-panel", "/cpanel")
+
+
 @register
 class AdminAccess(AttackModule):
     name = "admin_access"
@@ -95,6 +108,50 @@ class AdminAccess(AttackModule):
     default_severity = "high"
 
     def run(self, ctx: AttackContext) -> list[Finding]:
+        base = ctx.client.base_url.rstrip("/")
+        root = ctx.client.get(base + "/")
+        root_body = (root.text or "").strip() if root is not None else ""
+        # SPA/soft-404 control: a nonsense path's body is the shell template.
+        control = ctx.client.get(base + "/zd-nonexistent-control-404")
+        control_body = (control.text or "").strip() if control is not None else ""
+
+        candidates: list[str] = []
+        for ep in list(ctx.endpoints or []) + [s.get("path", "") for s in ctx.surface]:
+            path = "/" + str(ep).strip("/").split("?")[0]
+            if _re.search(r"admin|dashboard|manage|control-panel", path, _re.I) \
+                    and path not in candidates:
+                candidates.append(path)
+        for path in _ADMIN_PATHS:
+            if path not in candidates:
+                candidates.append(path)
+
+        for path in candidates[:10]:
+            url = base + path
+            r = ctx.client.get(url)  # deliberately unauthenticated
+            if r is None or r.status_code != 200:
+                continue
+            body = r.text or ""
+            if body.strip() in (root_body, control_body) and root_body:
+                continue  # SPA shell / soft-404, not an admin panel
+            if _re.search(r'type=["\']password|login form|sign in to continue',
+                          body, _re.I):
+                continue  # gated by a login form
+            m = _ADMIN_CONTENT.search(body)
+            if m:
+                return [Finding(confidence="confirmed",
+                    title="Unauthenticated admin panel exposes privileged data (confirmed)",
+                    severity="medium", category="broken-access-control",
+                    endpoint=url,
+                    description=(
+                        f"`{path}` returned privileged admin content "
+                        f"({m.group(0)!r}) to an unauthenticated request, "
+                        "distinct from the app shell and from a soft-404 "
+                        "control response."),
+                    remediation="Require authentication and an admin role check on every administrative route.",
+                    evidence=Evidence(method="GET", url=url, status=200,
+                                      response_headers=dict(r.headers),
+                                      response_body=body[:600]),
+                    tags=["admin", "broken-access-control", "unauthenticated"])]
         return probes.probe_admin_access(ctx.client, ctx.endpoints)
 
 

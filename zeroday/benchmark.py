@@ -91,13 +91,13 @@ CHALLENGE_SIGNATURES: dict[str, dict] = {
         "note": "Server-side JS eval RCE (Successful RCE DoS)",
     },
     # --- XSS -------------------------------------------------------------
-    "localXssChallenge": {"patterns": [r"dom xss"], "note": "DOM XSS"},
-    "reflectedXssChallenge": {"patterns": [r"reflected xss"], "note": "Reflected XSS"},
+    "localXssChallenge": {"patterns": [r"dom[- /]?(?:reflected )?xss", r"search payload executed"], "note": "DOM XSS"},
+    "reflectedXssChallenge": {"patterns": [r"reflected[- ]xss"], "note": "Reflected XSS"},
     "restfulXssChallenge": {"patterns": [r"api-only xss"], "note": "API-only (stored) XSS"},
-    "persistedXssUserChallenge": {"patterns": [r"client-side xss protection"], "note": "Stored XSS (user)"},
-    "persistedXssFeedbackChallenge": {"patterns": [r"server-side xss protection"], "note": "Stored XSS (feedback)"},
+    "persistedXssUserChallenge": {"patterns": [r"client-side[- ]xss protection"], "note": "Stored XSS (user)"},
+    "persistedXssFeedbackChallenge": {"patterns": [r"server-side[- ]xss protection"], "note": "Stored XSS (feedback)"},
     "videoXssChallenge": {"patterns": [r"video xss", r"weaponized subtitle"], "note": "Video XSS via subtitle"},
-    "httpHeaderXssChallenge": {"patterns": [r"http-header xss"], "note": "XSS via HTTP header"},
+    "httpHeaderXssChallenge": {"patterns": [r"http-header xss", r"stored client-ip rendered"], "note": "XSS via HTTP header"},
     "usernameXssChallenge": {
         "patterns": [r"csp bypass", r"csp bypass via profile image"],
         "note": "CSP bypass XSS; CSP bypass username XSS",

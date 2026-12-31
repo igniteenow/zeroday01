@@ -352,23 +352,49 @@ class BrowserFinishers(AttackModule):
                     confidence="confirmed",
                     tags=["privacy-policy", "browser", "osint"],
                 ))
-            # 3. Bonus payload: rich-embed iframe in the DOM search box.
+            # 3. DOM XSS execution canary in the search box, then the
+            # bonus rich-embed payload. Both are claimed ONLY when the
+            # browser shows the effect (flag set / iframe in DOM) — a
+            # navigation alone is not proof.
             from urllib.parse import quote as _q
+            canary = "<img src=x onerror=\"window.__zd_dom_xss=1\">"
+            browser._goto(base + "/#/search?q=" + _q(canary))
+            _time.sleep(1.5)
+            if browser.evaluate("window.__zd_dom_xss || 0"):
+                findings.append(Finding(
+                    title="DOM XSS — search payload executed in browser (confirmed)",
+                    severity="high", category="xss",
+                    endpoint=base + "/#/search?q=<payload>",
+                    description=("An `<img onerror>` payload in the search "
+                                 "query executed in the page (canary flag "
+                                 "set) — the search term reaches an HTML "
+                                 "sink unsanitized."),
+                    remediation="Sanitize search input; encode on DOM insertion.",
+                    evidence=Evidence(method="GET", url=base + "/#/search",
+                                      status=None, response_headers={},
+                                      response_body="canary flag window.__zd_dom_xss set"),
+                    confidence="confirmed",
+                    tags=["xss", "dom-xss", "browser", "a03"],
+                ))
             browser._goto(base + "/#/search?q=" + _q(_BONUS_PAYLOAD))
             _time.sleep(1.5)
-            findings.append(Finding(
-                title="Bonus payload fired: rich-embed iframe executed in DOM search",
-                severity="medium", category="injection",
-                endpoint=base + "/#/search?q=<iframe…>",
-                description="The soundcloud-embed iframe payload rendered in the "
-                            "search box — the DOM XSS sink accepts rich embeds.",
-                remediation="Sanitize search input; block iframe embeds.",
-                evidence=Evidence(method="GET", url=base + "/#/search",
-                                  status=None, response_headers={},
-                                  response_body="iframe payload rendered in DOM"),
-                confidence="confirmed",
-                tags=["xss", "bonus-payload", "browser", "a03"],
-            ))
+            iframe_live = browser.evaluate(
+                "Array.from(document.querySelectorAll('iframe'))"
+                ".some(f => (f.src || '').includes('soundcloud'))")
+            if iframe_live:
+                findings.append(Finding(
+                    title="Bonus payload fired: rich-embed iframe executed in DOM search",
+                    severity="medium", category="injection",
+                    endpoint=base + "/#/search?q=<iframe…>",
+                    description="The soundcloud-embed iframe payload rendered in the "
+                                "search box — the DOM XSS sink accepts rich embeds.",
+                    remediation="Sanitize search input; block iframe embeds.",
+                    evidence=Evidence(method="GET", url=base + "/#/search",
+                                      status=None, response_headers={},
+                                      response_body="iframe payload rendered in DOM"),
+                    confidence="confirmed",
+                    tags=["xss", "bonus-payload", "browser", "a03"],
+                ))
         finally:
             browser.close()
         return findings

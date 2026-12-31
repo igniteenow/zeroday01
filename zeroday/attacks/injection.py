@@ -363,35 +363,93 @@ HOST_CANARY = "pentesthost.invalid"
 @register
 class HostHeader(AttackModule):
     name = "host_header"
-    description = "Host-header injection: app reflects a spoofed Host / X-Forwarded-Host."
+    description = ("Host-header reflection with impact proof: XSS payload in "
+                   "the header reflected raw, cache persistence, or reset-link "
+                   "poisoning. Bare hostname reflection stays a lead.")
     category = "misconfiguration"
     owasp = ["A05"]
     default_severity = "medium"
 
+    _HEADERS = ("Host", "X-Forwarded-Host", "X-Host", "X-Original-Host")
+
     def run(self, ctx: AttackContext) -> list[Finding]:
-        findings: list[Finding] = []
         base = _base(ctx.client)
-        for header in ("Host", "X-Forwarded-Host"):
+        baseline = ctx.client.get(base + "/")
+        baseline_body = baseline.text if baseline is not None else ""
+        if HOST_CANARY in baseline_body:
+            return []  # canary is native content; reflection unprovable
+
+        reflected_header = None
+        reflected_resp = None
+        for header in self._HEADERS:
             resp = ctx.client.get(base + "/", headers={header: HOST_CANARY})
             if resp is None:
                 continue
-            if HOST_CANARY in resp.text:
-                findings.append(Finding(confidence="suspected", 
-                    title="Host-header injection / poisoning (confirmed)",
-                    severity="medium",
-                    category="misconfiguration",
-                    endpoint=base + "/",
-                    description=(
-                        f"The application reflected the spoofed `{header}: {HOST_CANARY}` "
-                        "value into the response (e.g. password-reset links or absolute URLs)."
-                    ),
-                    remediation="Build absolute URLs from a configured canonical host, not the request Host header.",
-                    evidence=Evidence(method="GET", url=base + "/", status=resp.status_code,
-                                      response_headers=dict(resp.headers), response_body=resp.text),
-                    tags=["host-header", "cache-poisoning"],
-                ))
+            hay = (resp.text or "") + " " + " ".join(
+                str(v) for v in resp.headers.values())
+            if HOST_CANARY in hay:
+                reflected_header, reflected_resp = header, resp
                 break
-        return findings
+        if reflected_header is None:
+            return []
+
+        # Impact proof 1: an HTML payload in the header reflected RAW into an
+        # HTML page is executable XSS delivered by the Host header itself.
+        import secrets as _secrets
+        canary = f"zdhost{_secrets.token_hex(4)}"
+        payload = f"<img src=x onerror={canary}>"
+        resp = ctx.client.get(base + "/", headers={reflected_header: payload})
+        if (resp is not None and payload in (resp.text or "")
+                and "html" in (resp.headers.get("Content-Type") or "").lower()):
+            return [Finding(confidence="confirmed",
+                title="Host-header XSS — HTML payload in Host header reflected unescaped (confirmed)",
+                severity="high", category="xss", endpoint=base + "/",
+                description=(
+                    f"The `{reflected_header}` header value is reflected "
+                    "unescaped into the HTML response: an `<img onerror>` "
+                    "payload sent as the host value renders as live markup. "
+                    "Any absolute-URL/reset-link use of the same value is "
+                    "likewise attacker-controlled."),
+                remediation="Build absolute URLs from a configured canonical host; HTML-encode any header-derived value on render.",
+                evidence=Evidence(method="GET", url=base + "/",
+                                  status=resp.status_code,
+                                  request_headers={reflected_header: payload},
+                                  response_headers=dict(resp.headers),
+                                  response_body=resp.text),
+                tags=["xss", "host-header", "http-header-xss"])]
+
+        # Impact proof 2: cache poisoning — the spoofed value persists for a
+        # subsequent clean request.
+        clean = ctx.client.get(base + "/")
+        if clean is not None and HOST_CANARY in (clean.text or ""):
+            return [Finding(confidence="confirmed",
+                title="Host-header cache poisoning — spoofed host persists for clean requests (confirmed)",
+                severity="high", category="misconfiguration", endpoint=base + "/",
+                description=(
+                    f"A spoofed `{reflected_header}: {HOST_CANARY}` response was "
+                    "cached and served to a following request with no spoofed "
+                    "header — victims receive attacker-host content."),
+                remediation="Key caches on the validated host; build absolute URLs from a configured canonical host.",
+                evidence=Evidence(method="GET", url=base + "/",
+                                  status=clean.status_code,
+                                  response_headers=dict(clean.headers),
+                                  response_body=clean.text),
+                tags=["host-header", "cache-poisoning"])]
+
+        # Reflection without demonstrated impact: honest lead.
+        return [Finding(confidence="suspected",
+            title="Host-header injection / poisoning (suspected)",
+            severity="low", category="misconfiguration", endpoint=base + "/",
+            description=(
+                f"The application reflected the spoofed `{reflected_header}: "
+                f"{HOST_CANARY}` value, but neither raw-HTML reflection nor "
+                "cache persistence could be demonstrated."),
+            remediation="Build absolute URLs from a configured canonical host, not the request Host header.",
+            evidence=Evidence(method="GET", url=base + "/",
+                              status=reflected_resp.status_code,
+                              response_headers=dict(reflected_resp.headers),
+                              response_body=reflected_resp.text),
+            tags=["host-header", "cache-poisoning"])]
 
 
 # ---------------------------------------------------------------------------

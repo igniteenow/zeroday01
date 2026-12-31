@@ -178,9 +178,54 @@ class Smuggling(AttackModule):
 # Race conditions
 # ---------------------------------------------------------------------------
 
+# Priority tiers: single-use semantics (coupon/redeem/claim) race first —
+# they are also the resources an earlier crawl can exhaust, so they must not
+# queue behind generic order/checkout paths. Matching is word-boundary
+# aware: "use" must not match "/api/v1/users".
+_RACE_TIERS = [
+    re.compile(r"coupon|redeem|voucher|gift[-_]?card|claim|promo", re.I),
+    re.compile(r"transfer|withdraw|purchase|buy|vote|like|apply", re.I),
+    re.compile(r"checkout|order|submit|use(?![a-z])", re.I),
+]
 RACE_HINTS = ("coupon", "redeem", "apply", "transfer", "purchase", "buy", "vote",
-              "like", "checkout", "withdraw", "claim", "use", "order", "submit")
-SUCCESS_MARKERS = re.compile(r"success|purchased|redeemed|applied|claimed|transferred|completed", re.I)
+              "like", "checkout", "withdraw", "claim", "order", "submit")
+SUCCESS_MARKERS = re.compile(
+    r"success|purchased|redeemed|applied|claimed|transferred|completed|"
+    r'"(?:ok|success|redeemed)"\s*:\s*true', re.I)
+EXHAUSTED_MARKERS = re.compile(
+    r"already (?:used|redeemed|claimed)|exhausted|no longer available|"
+    r"limit reached|already exists", re.I)
+
+
+def _race_candidates(ctx) -> list[tuple[str, str, str, dict]]:
+    """(method, path, param, form_fields) deduped + tier-ordered.
+
+    POST form sinks keep their real field names; discovered GET paths are
+    burst as GET. Duplicates (surface + endpoints naming the same path)
+    collapse so the candidate budget is spent on distinct resources."""
+    raw: list[tuple[int, str, str, str, dict]] = []
+    for sink in ctx.surface:
+        path = "/" + str(sink.get("path", "")).strip("/").split("?")[0]
+        tier = next((i for i, rx in enumerate(_RACE_TIERS) if rx.search(path)), None)
+        if tier is None:
+            continue
+        params = list(sink.get("params") or [])
+        method = str(sink.get("method") or "GET").upper()
+        fields = {prm: "1" for prm in params}
+        raw.append((tier, method, path, params[0] if params else "id", fields))
+    for ep in ctx.endpoints or []:
+        path = "/" + str(ep).strip("/").split("?")[0]
+        tier = next((i for i, rx in enumerate(_RACE_TIERS) if rx.search(path)), None)
+        if tier is not None:
+            raw.append((tier, "GET", path, "id", {}))
+    seen: set[tuple[str, str]] = set()
+    out = []
+    for tier, method, path, param, fields in sorted(raw, key=lambda t: t[0]):
+        if (method, path) in seen:
+            continue
+        seen.add((method, path))
+        out.append((method, path, param, fields))
+    return out
 
 
 @register
@@ -198,63 +243,69 @@ class RaceCondition(AttackModule):
     def run(self, ctx: AttackContext) -> list[Finding]:
         findings: list[Finding] = []
         base = _base(ctx.client)
-        candidates: list[tuple[str, str, str]] = []  # (method, path, param)
-        for sink in ctx.surface:
-            path = sink["path"]
-            if any(h in path.lower() for h in RACE_HINTS):
-                params = sink["params"] or ["id"]
-                candidates.append(("GET", path, params[0]))
-        for ep in ctx.endpoints:
-            if any(h in ep.lower() for h in RACE_HINTS):
-                candidates.append(("GET", ep, "id"))
-        # Known state-changing verbs: also try POST on the same paths.
-        post_candidates = [("POST", p, prm) for (m, p, prm) in candidates
-                           if m == "GET"]
-        candidates += post_candidates
+        candidates = _race_candidates(ctx)
         if not candidates:
             return findings
-
         saved_rate = ctx.client.rate_limit
         ctx.client.rate_limit = 0.0
         try:
-            for method, path, param in candidates[:6]:
-                successes = self._burst(ctx, base, method, path, param)
+            for method, path, param, fields in candidates[:8]:
+                successes = self._burst(ctx, base, method, path, param, fields)
                 if successes <= 1:
                     continue
+                # Sequential control: after the burst, one more request
+                # should be exhausted/rejected if the resource is truly
+                # single-use. >=3 concurrent wins is proof on its own;
+                # exactly 2 needs the exhaustion control (or a measured
+                # doubled effect) to confirm.
+                control = self._single(ctx, base, method, path, param, fields)
+                exhausted = control is not None and (
+                    control.status_code >= 400
+                    or bool(EXHAUSTED_MARKERS.search(control.text or ""))
+                    or not SUCCESS_MARKERS.search(control.text or ""))
                 measured = self._measure_effect(ctx, base, path)
-                confirmed = successes >= 3 or measured
+                confirmed = successes >= 3 or measured or exhausted
                 findings.append(Finding(
                     title=("Race condition / TOCTOU — concurrent burst, "
                            + ("doubled effect measured" if measured
-                              else "concurrent success")),
-                    severity="high",
-                    category="insecure-design",
+                              else "single-use resource redeemed multiple times")),
+                    severity="high", category="insecure-design",
                     endpoint=f"{base}{path}",
                     description=(
                         f"{successes} barrier-synchronized concurrent {method} "
                         f"requests to `{path}` all returned a success state"
-                        + (" — and the state measurement before/after shows the "
-                           "effect applied multiple times (double-spend)."
-                           if measured else
-                           " — a check-then-use window allows multiple "
-                           "redemptions/transfers.")),
+                        + (" and a following sequential request was exhausted"
+                           if exhausted else "")
+                        + " — a check-then-use window allows multiple "
+                          "redemptions/transfers of a single-use resource."),
                     remediation=("Make state transitions atomic (row locks, "
                                  "idempotency keys, unique constraints); re-check "
                                  "state after locking."),
                     evidence=Evidence(method=method, url=f"{base}{path}", status=200,
                                       response_headers={},
                                       response_body=(f"{successes} concurrent "
-                                                     "successes; effect measured: "
-                                                     f"{measured}")),
+                                                     "successes; sequential "
+                                                     f"control exhausted: {exhausted}; "
+                                                     f"effect measured: {measured}")),
                     confidence="confirmed" if confirmed else "suspected",
-                    tags=["race-condition", "toctou"],
+                    tags=["race-condition", "toctou", "single-use"],
                 ))
+                break  # one proven race per hunt is enough
         finally:
             ctx.client.rate_limit = saved_rate
         return findings
 
+    def _single(self, ctx, base, method, path, param, fields=None):
+        sess = getattr(ctx, "session", None)
+        headers = dict(sess.auth_headers) if sess and sess.authenticated else {}
+        if method == "POST":
+            return ctx.client.post(f"{base}{path}",
+                                   json=fields or {param: "1"}, headers=headers)
+        return ctx.client.get(f"{base}{path}?{urlencode({param: '1'})}",
+                              headers=headers)
+
     def _burst(self, ctx: AttackContext, base: str, method: str,
-               path: str, param: str) -> int:
+               path: str, param: str, fields: dict | None = None) -> int:
         """Fire N requests released from a thread barrier — the tightest
         synchronization a plain HTTP client gets (true single-packet attacks
         need HTTP/2; this is the honest approximation)."""
@@ -268,10 +319,13 @@ class RaceCondition(AttackModule):
                 barrier.wait(timeout=10)
             except Exception:
                 return False
+            sess = getattr(ctx, "session", None)
+            headers = dict(sess.auth_headers) if sess and sess.authenticated else {}
             if method == "POST":
-                r = ctx.client.post(f"{base}{path}", json={param: "1"})
+                r = ctx.client.post(f"{base}{path}",
+                                    json=fields or {param: "1"}, headers=headers)
             else:
-                r = ctx.client.get(url)
+                r = ctx.client.get(url, headers=headers)
             if r is None:
                 return False
             return r.status_code in (200, 201) and bool(SUCCESS_MARKERS.search(r.text))
