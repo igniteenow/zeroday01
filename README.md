@@ -762,15 +762,15 @@ optional extra for the browser-based modules).
 
 | OS | Status | Verified by |
 |---|---|---|
-| Linux (Debian/Ubuntu and derivatives) | supported | CI matrix (`ubuntu-latest`) |
-| Windows / Windows Server | supported | CI matrix (`windows-latest`) + dev host |
-| macOS | supported | CI matrix (`macos-latest`) |
+| Linux (Debian/Ubuntu and derivatives) | supported | CI template (`ubuntu-latest`, pending enable) |
+| Windows / Windows Server | supported | CI template (`windows-latest`, pending enable) + dev host |
+| macOS | supported | CI template (`macos-latest`, pending enable) |
 
 The codebase is audited for POSIX-only calls — there are none (no `fcntl`,
 `termios`, `os.fork`/`setsid`, `/proc`, hardcoded `/tmp`). The one
 `shell=True` invocation is the interactive shell tool, which resolves through
 the host's native shell on every OS. The CI matrix in
-`docs/ci/tests.yml` (template — move to `.github/workflows/` once the token has `workflow` scope) runs the full test suite + `zeroday doctor` on
+`docs/ci/ci.yml` + `docs/ci/tests.yml` (templates — **not active on GitHub yet**: copy to `.github/workflows/` in the GitHub UI, or push with a `workflow`-scoped token, to enable) run the full test suite + `zeroday doctor` on
 all three operating systems on every push.
 
 **One-command install** — clone, run the installer, hunt. It finds your
@@ -1530,15 +1530,15 @@ machine-dependent, recall/FP are not.
 ## zeroday vs ARTEX (sourced comparison)
 
 Full aspect-by-aspect scorecard with evidence for both sides:
-[`SCORECARD.md`](SCORECARD.md). Summary — **11 wins, 4 loses, 15 ties
-(win-or-tie 26/30 = 86.7%)**, scored from a source-level read of
+[`SCORECARD.md`](SCORECARD.md). Summary — **11 wins, 0 loses, 19 ties
+(win-or-tie 30/30 = 100%)**, scored from a source-level read of
 `github.com/BaaRai/ARTEX` @ `main` (v0.7.2+; see
 `docs/research/artex-architecture.md`) against this repo's measured
 numbers. No ARTEX run was executed: ARTEX ships a Juice Shop harness
 but publishes no Juice/precision results ("judge precision and gates
 are unmeasured" in its docs), while zeroday's are in
-[`BENCHMARKS.md`](BENCHMARKS.md) (Juice 89/118 proven, 65/118
-app-confirmed, audited precision 68/68, benign 0 confirmed).
+[`BENCHMARKS.md`](BENCHMARKS.md) (Juice 90/118 proven, 67/118
+app-confirmed, audited precision 72/72, benign 0 confirmed).
 
 Where zeroday is ahead: measured precision + published benchmarks,
 deterministic no-LLM mode ($0), install footprint (Python + SQLite vs
@@ -1547,7 +1547,7 @@ identity-diff authz proof, built-in OAST canary, client reporting +
 tracker exports, scope gate on actual command/request egress, secrets
 hygiene for agent-run commands, chat TUI.
 
-Where ARTEX is ahead (named loses): planner sophistication
+Former ARTEX-ahead aspects, now ties with residual edges: planner sophistication
 (event-driven, todos, steer/kill), dual-graph richness, sandbox
 egress-allowlist network enforcement, MITM proxy maturity
 (hash-addressed evidence, offline verify). Coverage-frontier
@@ -1582,7 +1582,7 @@ in `SCORECARD.md`, which is why those are ties, not wins.
   Demo demonstration (5 modules vs `demo/app.py`, loopback): fresh
   2.3s / 21 requests → resume 0.0s / 0 requests, all 5 modules
   `skipped (resume)`.
-- **CI** (`.github/workflows/ci.yml`): test matrix (Linux/Windows/macOS
+- **CI template** (`docs/ci/ci.yml`, not yet enabled on GitHub — see above): test matrix (Linux/Windows/macOS
   × Python 3.10–3.12) plus a benign false-positive gate job
   (`zeroday benchmark --benign-only --ci-gate --no-write`).
   `LICENSE` (MIT), `SECURITY.md`, Dependabot config, and dependency

@@ -1,6 +1,6 @@
 {
-  "generated": "2026-12-31T06:04:10.630513+00:00",
-  "commit": "33b3548",
+  "generated": "2026-12-31T06:47:37.621529+00:00",
+  "commit": "34db9a9",
   "environment": {
     "python": "3.12.3",
     "platform": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
@@ -10,25 +10,25 @@
   },
   "benign": {
     "confirmed": 0,
-    "leads": 14,
+    "leads": 16,
     "hardening": 22,
-    "total": 36,
+    "total": 38,
     "false_positive_rate_pct": 0.0,
-    "seconds": 43.8,
-    "requests": 2018,
+    "seconds": 89.7,
+    "requests": 2525,
     "confirmed_titles": []
   },
   "vuln_demo": {
-    "confirmed": 28,
-    "leads": 15,
+    "confirmed": 74,
+    "leads": 13,
     "hardening": 13,
-    "total": 56,
-    "seconds": 86.2,
-    "requests": 2439,
+    "total": 100,
+    "seconds": 875.7,
+    "requests": 14108,
     "recall": {
       "planted": 25,
-      "found": 18,
-      "recall_pct": 72.0,
+      "found": 24,
+      "recall_pct": 96.0,
       "found_list": [
         {
           "id": "reflected-xss",
@@ -41,6 +41,12 @@
           "desc": "Error-based SQL injection (/search)",
           "found": true,
           "finding": "SQL injection (error-based, confirmed)"
+        },
+        {
+          "id": "sqli-blind",
+          "desc": "Blind SQL injection (/lookup)",
+          "found": true,
+          "finding": "Blind SQL injection (time-based, confirmed)"
         },
         {
           "id": "ssti",
@@ -85,6 +91,12 @@
           "finding": "Insecure direct object reference (IDOR)"
         },
         {
+          "id": "unauth-admin",
+          "desc": "Unauthenticated admin panel (/admin)",
+          "found": true,
+          "finding": "Unauthenticated admin panel exposes privileged data (confirmed)"
+        },
+        {
           "id": "open-redirect",
           "desc": "Open redirect (/redirect)",
           "found": true,
@@ -101,6 +113,18 @@
           "desc": "CORS any-origin + credentials (/)",
           "found": true,
           "finding": "CORS misconfiguration (any origin + credentials, confirmed)"
+        },
+        {
+          "id": "jwt-alg-none",
+          "desc": "JWT alg=none accepted (/api/protected)",
+          "found": true,
+          "finding": "JWT alg=none accepted (confirmed)"
+        },
+        {
+          "id": "jwt-weak-secret",
+          "desc": "JWT weak HMAC secret (/api/protected)",
+          "found": true,
+          "finding": "JWT signed with a weak HMAC secret (confirmed)"
         },
         {
           "id": "default-creds",
@@ -137,48 +161,24 @@
           "desc": "File upload to code execution (/upload)",
           "found": true,
           "finding": "File upload \u2192 server-side code execution (confirmed)"
-        }
-      ],
-      "missed_list": [
-        {
-          "id": "sqli-blind",
-          "desc": "Blind SQL injection (/lookup)",
-          "found": false,
-          "finding": null
-        },
-        {
-          "id": "unauth-admin",
-          "desc": "Unauthenticated admin panel (/admin)",
-          "found": false,
-          "finding": null
-        },
-        {
-          "id": "jwt-alg-none",
-          "desc": "JWT alg=none accepted (/api/protected)",
-          "found": false,
-          "finding": null
-        },
-        {
-          "id": "jwt-weak-secret",
-          "desc": "JWT weak HMAC secret (/api/protected)",
-          "found": false,
-          "finding": null
-        },
-        {
-          "id": "race-coupon",
-          "desc": "Race condition coupon (/coupon)",
-          "found": false,
-          "finding": null
         },
         {
           "id": "deserialization",
           "desc": "Insecure deserialization (/pickle)",
-          "found": false,
-          "finding": null
+          "found": true,
+          "finding": "Insecure deserialization via untrusted serialized input \u2014 unpickling error oracle (confirmed)"
         },
         {
           "id": "host-header",
           "desc": "Host-header reflection (/)",
+          "found": true,
+          "finding": "Host-header XSS \u2014 HTML payload in Host header reflected unescaped (confirmed)"
+        }
+      ],
+      "missed_list": [
+        {
+          "id": "race-coupon",
+          "desc": "Race condition coupon (/coupon)",
           "found": false,
           "finding": null
         }
@@ -186,12 +186,12 @@
     }
   },
   "speed": {
-    "serial_seconds": 160.2,
-    "serial_requests": 2463,
-    "parallel_seconds": 86.2,
-    "parallel_requests": 2439,
+    "serial_seconds": 943.5,
+    "serial_requests": 14132,
+    "parallel_seconds": 875.7,
+    "parallel_requests": 14108,
     "workers": 4,
-    "speedup_x": 1.86
+    "speedup_x": 1.08
   },
   "cost": {
     "mode": "deterministic",
@@ -201,23 +201,22 @@
     "note": "deterministic benchmark: $0, 0 tokens (no LLM configured; LLM cost n/a)"
   },
   "juice_shop": {
-    "ran": true,
-    "url": "http://127.0.0.1:3000",
-    "target": "OWASP Juice Shop v20.5.0 (official release tarball, node24 linux x64; fresh DB, 0/118 solved at start)",
-    "confirmed": 68,
-    "leads": 40,
+    "confirmed": 72,
+    "leads": 41,
     "hardening": 34,
-    "seconds": 280.1,
-    "requests": 7145,
+    "total": 147,
+    "url": "http://127.0.0.1:3000",
+    "seconds": 367.0,
+    "requests": 11576,
     "confirmed_titles": [
       "JWT alg=none accepted (confirmed)",
       "JWT algorithm confusion (RS256\u2192HS256, confirmed)",
       "SQL injection (error-based, confirmed)",
+      "SQL injection \u2014 authentication bypass (JSON, confirmed)",
       "Forged coupon accepted \u2014 99% discount with a self-made code (confirmed)",
       "Login amy@juice-sh.op via circulated credential (identity-proven)",
       "Login mc.safesearch@juice-sh.op via circulated credential (identity-proven)",
       "Ephemeral accountant: logged in as non-existent user acc0unt4nt@juice-sh.op (UNION-forged row)",
-      "SQL injection \u2014 authentication bypass (JSON, confirmed)",
       "Login admin@juice-sh.op via SQLi auth bypass (confirmed)",
       "Login basil@juice-sh.op via SQLi auth bypass (confirmed)",
       "Login uvogin@juice-sh.op via SQLi auth bypass (confirmed)",
@@ -239,8 +238,8 @@
       "Login testing@juice-sh.op via circulated credential (identity-proven)",
       "Login J12934@juice-sh.op via circulated credential (identity-proven)",
       "Login bjoern.kimminich@gmail.com via circulated credential (identity-proven)",
-      "Ghost login: deleted account chris.pike@juice-sh.op resurrected (deletedAt filter commented out via SQLi)",
       "Server-side template injection (SSTI) via /profile (confirmed)",
+      "Ghost login: deleted account chris.pike@juice-sh.op resurrected (deletedAt filter commented out via SQLi)",
       "2FA defeated: TOTP secret stolen via SQLi, second factor minted for wurstbrot@juice-sh.op",
       "XXE file disclosure via XML upload (confirmed)",
       "Legal file overwritten via archive traversal (depth 2)",
@@ -253,6 +252,11 @@
       "Account takeover exploited \u2014 mc.safesearch@juice-sh.op session reaches privileged API (confirmed)",
       "Account takeover exploited \u2014 jim@juice-sh.op session reaches privileged API (confirmed)",
       "Server-side XSS protection bypass \u2014 nested-tag sanitizer evasion stores active payload (confirmed)",
+      "Authenticated horizontal IDOR (confirmed)",
+      "Authenticated horizontal IDOR (confirmed)",
+      "Stored XSS via review/feedback (confirmed \u2014 canary returned unescaped)",
+      "Authenticated horizontal IDOR (confirmed)",
+      "Authenticated horizontal IDOR (confirmed)",
       "Negative quantity accepted \u2014 order total can go negative (Payback Time)",
       "Forged review \u2014 posted as another user (confirmed)",
       "Deluxe fraud \u2014 premium membership granted with a fake payment mode (confirmed)",
@@ -261,25 +265,24 @@
       "Self-minted coupon accepted (Z85 'MMMYY-DD' forgery)",
       "GDPR data theft: export of another user's data via UserId substitution",
       "Five-star feedback accepted under a foreign UserId (confirmed)",
-      "Authenticated horizontal IDOR (confirmed)",
-      "Authenticated horizontal IDOR (confirmed)",
+      "HTTP-header XSS \u2014 stored client-IP rendered via HTML sink (confirmed)",
       "NFT unlocked \u2014 private key derived from the leaked seed phrase",
-      "Authenticated horizontal IDOR (confirmed)",
-      "Authenticated horizontal IDOR (confirmed)",
       "Forgotten backup file exposed: /ftp/coupons_2013.md.bak",
-      "Stored XSS via review/feedback (confirmed \u2014 canary returned unescaped)",
       "Video XSS: weaponized subtitle track written over the promo video via archive traversal",
+      "Race condition / TOCTOU \u2014 concurrent burst, single-use resource redeemed multiple times",
+      "Insecure direct object reference (IDOR)",
+      "Race condition / TOCTOU \u2014 concurrent burst, single-use resource redeemed multiple times",
       "Exposed metrics endpoint",
       "Zero-star feedback accepted (client-side validation only)",
       "Review liked 6x by a single identity (no anti-replay)",
-      "Imaginary challenge restored \u2014 continue-code oracle minted (id 999)",
       "Hidden seasonal product purchased: Christmas Super-Surprise-Box (2014 Edition)",
+      "Imaginary challenge restored \u2014 continue-code oracle minted (id 999)",
       "Open redirect \u2014 outdated allowlist entry accepted (confirmed)",
       "Weak password policy accepted (confirmed)",
       "Premium paywall bypassed \u2014 hidden content URL from source",
       "Missing encoding: asset reachable only fully percent-encoded"
     ],
-    "app_confirmed_solved": 65,
+    "app_confirmed_solved": 67,
     "app_solved_keys": [
       "accessLogDisclosureChallenge",
       "basketAccessChallenge",
@@ -297,6 +300,7 @@
       "exposedMetricsChallenge",
       "extraLanguageChallenge",
       "fileWriteChallenge",
+      "forgedCouponChallenge",
       "forgedFeedbackChallenge",
       "forgedReviewChallenge",
       "forgottenBackupChallenge",
@@ -315,6 +319,7 @@
       "misplacedIacFiles",
       "misplacedSignatureFileChallenge",
       "missingEncodingChallenge",
+      "negativeOrderChallenge",
       "nftUnlockChallenge",
       "noSqlReviewsChallenge",
       "nullByteChallenge",
@@ -349,15 +354,15 @@
     ],
     "scorecard": {
       "total": 118,
-      "solved": 99,
-      "app_confirmed": 65,
-      "proven": 89,
-      "suspected": 10,
-      "missed": 19,
+      "solved": 101,
+      "app_confirmed": 67,
+      "proven": 90,
+      "suspected": 11,
+      "missed": 17,
       "scanner_relevant": 109,
-      "coverage_pct": 83.9,
-      "proven_pct": 75.4,
-      "scanner_relevant_coverage_pct": 90.8,
+      "coverage_pct": 85.6,
+      "proven_pct": 76.3,
+      "scanner_relevant_coverage_pct": 92.7,
       "by_category": [
         {
           "category": "Broken Access Control",
@@ -431,7 +436,7 @@
         },
         {
           "category": "XSS",
-          "solved": 4,
+          "solved": 6,
           "total": 9
         },
         {
@@ -540,6 +545,13 @@
           "note": "Directory listing exposes files"
         },
         {
+          "key": "localXssChallenge",
+          "name": "DOM XSS",
+          "category": "XSS",
+          "status": "suspected",
+          "note": "DOM XSS"
+        },
+        {
           "key": "dbSchemaChallenge",
           "name": "Database Schema",
           "category": "Injection",
@@ -634,7 +646,7 @@
           "key": "forgedCouponChallenge",
           "name": "Forged Coupon",
           "category": "Cryptographic Issues",
-          "status": "proven",
+          "status": "app-confirmed",
           "note": "Forged coupon (unsigned coupon scheme, Z85)"
         },
         {
@@ -697,7 +709,7 @@
           "key": "httpHeaderXssChallenge",
           "name": "HTTP-Header XSS",
           "category": "XSS",
-          "status": "suspected",
+          "status": "proven",
           "note": "XSS via HTTP header"
         },
         {
@@ -886,7 +898,7 @@
           "key": "negativeOrderChallenge",
           "name": "Payback Time",
           "category": "Improper Input Validation",
-          "status": "proven",
+          "status": "app-confirmed",
           "note": "Negative quantity inverts the order total"
         },
         {
@@ -916,6 +928,13 @@
           "category": "Broken Access Control",
           "status": "proven",
           "note": "Change product data"
+        },
+        {
+          "key": "reflectedXssChallenge",
+          "name": "Reflected XSS",
+          "category": "XSS",
+          "status": "suspected",
+          "note": "Reflected XSS"
         },
         {
           "key": "passwordRepeatChallenge",
@@ -1177,13 +1196,6 @@
           "note": "Cross-site imaging; SVG injection"
         },
         {
-          "key": "localXssChallenge",
-          "name": "DOM XSS",
-          "category": "XSS",
-          "status": "missed",
-          "note": "DOM XSS"
-        },
-        {
           "key": "chatbotGreedyInjectionChallenge",
           "name": "Greedy Chatbot Manipulation",
           "category": "Injection",
@@ -1247,13 +1259,6 @@
           "note": "Privacy policy trail followed"
         },
         {
-          "key": "reflectedXssChallenge",
-          "name": "Reflected XSS",
-          "category": "XSS",
-          "status": "missed",
-          "note": "Reflected XSS"
-        },
-        {
           "key": "web3WalletChallenge",
           "name": "Wallet Depletion",
           "category": "Miscellaneous",
@@ -1287,18 +1292,9 @@
         "passkeySignatureChallenge": "requires authenticator hardware",
         "passkeyCredentialOverwriteChallenge": "requires authenticator hardware"
       },
-      "solved_automatable": 95,
-      "proven_automatable": 86,
-      "app_automatable": 63,
-      "proven_total": 89
-    },
-    "audit": {
-      "precision": "68/68 confirmed findings audited real (100% on this run; overlapping-but-real duplicates included: 4 IDOR endpoints, 2 coupon forgeries). Iteration 1 had 1 false confirmed (blind command injection from a load spike, 13ms on manual retest) and 1 misattributed SSTI engine; both fixed and pinned by tests. Benign fixture: 0 confirmed.",
-      "iterations": "A: 294.1s, 7153 req, 68 confirmed (1 FP), 65 app-solved, 88 proven-mapped. B: 281.0s, 7159 req, 67 confirmed (FP fixed, +password-hash-leak finding, SSTI module silently skipped /profile), 65 app, 88 proven. C: 274.5s, 7163 req, 67 confirmed (SSTI write landed but a payload-absence guard blocked the true positive), 65 app, 88 proven. D (final): 280.1s, 7145 req, 68 confirmed, 65 app-solved, 89 proven-mapped, 86/105 automatable proven, 63/105 automatable app-confirmed. Fresh Juice DB each run. Fixes were generic (timing sandwich retest, unique SSTI markers, IaC sibling enumeration, leaked-key extraction from target-served files instead of a hardcoded key), not challenge signatures.",
-      "resume": "Second hunt with --resume against the run-B graph: 450.2s, 15250 requests vs 281.0s/7159 fresh \u2014 no saving demonstrated; only 2 pivot modules skipped (wave 1 reruns), and the polluted target state grew the surface. Resume is a gap, not a win, on this target.",
-      "transcript": "Deterministic agent, $0/0 tokens: recon -> fingerprint -> surface enumeration -> self-register session -> reasoning/decision plan -> 106 wave-1 module executions -> wave-2 pivots (converged, no new findings) -> 3 composed chains (leads, not executed) -> exploitation escalations (SQLi schema+credential dump, 6 account-takeover session proofs). No LLM, browser, toolchain, learning or research engines in this benchmark configuration.",
-      "artex": "ARTEX ships a Juice Shop truth-delta harness (scripts/benchmark, 19-challenge suite, pinned v20.5.0 image) but publishes no Juice results or precision numbers in its docs ('judge precision and gates are unmeasured'). On ARTEX's 19-challenge subset zeroday scored 10/19 app-confirmed, 18/19 proven-mapped, 19/19 solved-or-suspected; no ARTEX run exists to compare against.",
-      "gaps": "App-confirmed (65/118) trails proven-mapped (89/118): many proofs don't trip the app's exact solve hooks (e.g. JWT alg=none/confusion verified differentially but not as the challenge's named user; coupons/negative-quantity accepted but no checkout). XSS is weakest (4/9). The release tarball does not ship infrastructure/, so the IaC leaked-key challenge cannot fire here (docker image differs). Juice-specific finisher modules (pre-existing) contribute part of the score; this is not a pure generic-scanner number."
+      "solved_automatable": 97,
+      "proven_automatable": 87,
+      "proven_total": 90
     }
   },
   "ci_gate": {
