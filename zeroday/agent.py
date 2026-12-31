@@ -1082,7 +1082,7 @@ class PentestAgent:
                 # dispatched while the hunt is still warm.
                 self.planner_phase()
                 if len(self.findings) == before:
-                    print(f"    [pivot] wave {wave}: no new findings — converged")
+                    self._log(f"    [pivot] wave {wave}: no new findings — converged")
                     break
 
             # Planner termination veto: pivot convergence does NOT end
@@ -1144,7 +1144,7 @@ class PentestAgent:
                 'kind': e.kind, 'detail': e.detail,
                 'note': 'hunt stopped early: budget exhausted; '
                         'untested surface is UNKNOWN, never safe'}
-            print(f"    [budget] {e} — wrapping up with findings so far")
+            self._log(f"    [budget] {e} — wrapping up with findings so far")
             self._emit({'type': 'budget',
                         'text': f"⛔ {e} — wrapping up, report next"})
         self.info["duration_s"] = round(_time.time() - _started, 1)
@@ -1226,19 +1226,19 @@ class PentestAgent:
             subs = subdomain_enum(host)
             self.info["subdomains"] = subs.get("subdomains", [])
             self.info["subdomain_sources"] = subs.get("sources", {})
-            print(f"    [osint] subdomains: {subs.get('count', 0)} "
+            self._log(f"    [osint] subdomains: {subs.get('count', 0)} "
                   f"(sources: {', '.join(subs.get('sources', {})) or 'none'})")
             try:
                 urls = collect_urls(host)
                 self.info["historical_urls"] = urls.get("urls", [])
-                print(f"    [osint] historical URLs: {urls.get('count', 0)}")
+                self._log(f"    [osint] historical URLs: {urls.get('count', 0)}")
             except Exception:
                 pass
             ports = port_scan(host)
             self.info["open_ports"] = ports.get("open_ports", [])
-            print(f"    [osint] open ports: {ports.get('open_ports', [])}")
+            self._log(f"    [osint] open ports: {ports.get('open_ports', [])}")
         except Exception as e:
-            print(f"    [osint] skipped ({type(e).__name__})")
+            self._log(f"    [osint] skipped ({type(e).__name__})")
 
     def research_phase(self) -> None:
         """Research before attacking: known weaknesses of the fingerprinted stack.
@@ -1256,7 +1256,7 @@ class PentestAgent:
         self.research.research_fingerprint(self.info.get("tech") or [])
         for note in self.research.notes[before:]:
             hits = f" — {len(note.hits)} hit(s)" if note.hits else ""
-            print(f"    [research:{note.trigger}] {note.query} ({note.status}){hits}")
+            self._log(f"    [research:{note.trigger}] {note.query} ({note.status}){hits}")
             self._decide(f"researched {note.query} ({note.status}){hits}")
 
     def post_research_phase(self) -> None:
@@ -1273,7 +1273,7 @@ class PentestAgent:
         self.research.research_when_empty(self.findings, self.info)
         for note in self.research.notes[before:]:
             hits = f" — {len(note.hits)} hit(s)" if note.hits else ""
-            print(f"    [research:{note.trigger}] {note.query} ({note.status}){hits}")
+            self._log(f"    [research:{note.trigger}] {note.query} ({note.status}){hits}")
 
     def enumerate_phase(self) -> tuple[list[Finding], list[str], list[dict]]:
         """Endpoint enumeration + input-surface extraction + best-effort auth."""
@@ -1370,7 +1370,7 @@ class PentestAgent:
             self._found(wb)
             endpoints = self.info["endpoints"]  # source_campaign feeds it
             confirmed = [f for f in wb if f.confidence == "confirmed"]
-            print(f"    [whitebox] {len(wb)} lead(s), {len(confirmed)} live-verified")
+            self._log(f"    [whitebox] {len(wb)} lead(s), {len(confirmed)} live-verified")
 
         # Authenticate best-effort (self-register + login) so auth-gated modules
         # (JWT forging, authenticated IDOR, admin access) have a session to use.
@@ -1383,12 +1383,12 @@ class PentestAgent:
             # Stateful auth-retry: any 401/403 from an auth-gated module now
             # auto-retries with the session's Bearer JWT.
             self.client.set_auth_headers(self.session.auth_headers)
-            print(f"    [auth] authenticated as {self.session.email}"
+            self._log(f"    [auth] authenticated as {self.session.email}"
                   f"{' (JWT held)' if self.session.jwt else ''}")
         else:
             self._decide("no authenticated session — auth modules run "
                          "unauthenticated (UNKNOWN, never assumed safe)")
-            print("    [auth] no authenticated session (auth modules run unauthenticated)")
+            self._log("    [auth] no authenticated session (auth modules run unauthenticated)")
         # Operator-supplied credentials (--auth / ZERODAY_AUTH_CREDS): log in as
         # the real user when self-registration didn't get us in.
         if not self.session.authenticated and self.auth_creds:
@@ -1397,9 +1397,9 @@ class PentestAgent:
             if pw and login_as_user(self.client, self.session, user, pw, endpoints):
                 self.session.apply_to_client()
                 self.client.set_auth_headers(self.session.auth_headers)
-                print(f"    [auth] logged in with operator credentials as {user}")
+                self._log(f"    [auth] logged in with operator credentials as {user}")
             else:
-                print("    [auth] operator credentials rejected by every login shape")
+                self._log("    [auth] operator credentials rejected by every login shape")
         # Re-auth on 401 (token expiry mid-hunt) + plain-English auth
         # guidance in chat: no session must say what to hand over.
         if self.session is not None:
@@ -1483,7 +1483,7 @@ class PentestAgent:
                 self.info["warm_start"] = [
                     {"title": w.get("title"), "technique": w.get("technique")}
                     for w in wins]
-                print(f"    [learn] warm start: {len(wins)} prior confirmed win(s) recalled")
+                self._log(f"    [learn] warm start: {len(wins)} prior confirmed win(s) recalled")
 
         self._decide(f"{len(hypotheses)} hypothesis(es): " +
                      ", ".join(h.attack_class for h in hypotheses[:8]))
@@ -1494,7 +1494,7 @@ class PentestAgent:
         if learned:
             tuned = [f"{m}x{w}" for m, w in sorted(learned.items()) if w != 1.0]
             if tuned:
-                print(f"    [learn] history-informed priorities: {', '.join(tuned[:6])}")
+                self._log(f"    [learn] history-informed priorities: {', '.join(tuned[:6])}")
         # Deep-target mode: restrict the plan to the focused bug class (or
         # single module). Coverage honesty is preserved — the ledger records
         # every other module as not_run with reason "out of focus".
@@ -1505,7 +1505,7 @@ class PentestAgent:
             else:
                 allowed = {self.focus}
             plan = [s for s in plan if s.module in allowed]
-            print(f"    [focus] deep-targeting '{self.focus}': "
+            self._log(f"    [focus] deep-targeting '{self.focus}': "
                   f"{len(plan)} module(s) in scope")
         # Skills engine (decision phase): select skills by observed
         # surface triggers, boost their modules in the plan, and record
@@ -1754,7 +1754,7 @@ class PentestAgent:
         result = self._run_modules(names, self._make_ctx(), label="fleet")
         self.findings.extend(result)
         self._emit_coverage("after fleet wave")
-        print(f"    [fleet] coordinator wave: {len(names)} objective(s), "
+        self._log(f"    [fleet] coordinator wave: {len(names)} objective(s), "
               f"{len(result)} finding(s)")
 
     def pivot_phase(self) -> None:
@@ -1788,22 +1788,22 @@ class PentestAgent:
             self.research.research_impact_versions(impacts)
             for note in self.research.notes[n_before:]:
                 hits = f" — {len(note.hits)} hit(s)" if note.hits else ""
-                print(f"    [research:{note.trigger}] {note.query} ({note.status}){hits}")
+                self._log(f"    [research:{note.trigger}] {note.query} ({note.status}){hits}")
 
         # Composition: chains of small proven findings into big attack paths.
         composed = compose_chains(self.findings)
         self.findings.extend(composed)
         self._found(composed)
         for c in composed:
-            print(f"    [chain] composed {c.title.split('—')[0].strip()} "
+            self._log(f"    [chain] composed {c.title.split('—')[0].strip()} "
                   f"({len([t for t in c.tags if t.startswith('chain:')])} links, "
                   f"{c.confidence})")
 
         n = len(self.findings) - before
         if n:
-            print(f"    [chain] {n} impact proof(s)/composition(s) confirmed")
+            self._log(f"    [chain] {n} impact proof(s)/composition(s) confirmed")
         else:
-            print("    [chain] no impact proven beyond detection")
+            self._log("    [chain] no impact proven beyond detection")
         return impacts + composed
 
     def exploit_phase(self) -> list[Finding]:
@@ -1833,9 +1833,9 @@ class PentestAgent:
         self.findings.extend(escalations)
         self._found(escalations)
         for e in escalations:
-            print(f"    [exploit] {e.title}")
+            self._log(f"    [exploit] {e.title}")
         if not escalations:
-            print("    [exploit] no escalation landed (original findings stand)")
+            self._log("    [exploit] no escalation landed (original findings stand)")
         return escalations
 
     def finalize(self) -> dict:
@@ -2122,10 +2122,10 @@ class PentestAgent:
                     f.tags.append(f"module:{name}")
             sev = sum(1 for f in findings if f.severity in ("critical", "high"))
             if n:
-                print(f"    [{label}] {name}: {_feed_detail(findings)} "
+                self._log(f"    [{label}] {name}: {_feed_detail(findings)} "
                       f"({sev} high/critical)")
             else:
-                print(f"    [{label}] {name}: no findings — "
+                self._log(f"    [{label}] {name}: no findings — "
                       f"not proof of safety")
             # Dual graph coverage: a cell exists only where this module
             # actually sent requests during its run (wire transcript
@@ -2233,7 +2233,7 @@ class PentestAgent:
                 alive = self.client.get(self.target) is not None
                 state["misses"] = 0 if alive else state["misses"] + 1
                 if state["misses"] >= 2:
-                    print(f"    [{label}] TARGET DOWN — aborting wave after "
+                    self._log(f"    [{label}] TARGET DOWN — aborting wave after "
                           f"{name}; findings so far stand")
                     raise TargetDown()
 
@@ -2247,7 +2247,7 @@ class PentestAgent:
                         "total": total,
                         "detail": "resume: endpoint+module pairs "
                                   "already covered in graph"})
-            print(f"    [{label}] {name}: skipped (resume — "
+            self._log(f"    [{label}] {name}: skipped (resume — "
                   "already covered)")
 
         def _skip_duplicate(name: str, reason: str) -> None:
@@ -2504,7 +2504,7 @@ class PentestAgent:
                 "kind": exc.kind, "detail": exc.detail,
                 "note": "attack wave stopped early: budget exhausted; "
                         "untested surface is UNKNOWN, never safe"}
-            print(f"    [budget] {exc} — wave stopped, "
+            self._log(f"    [budget] {exc} — wave stopped, "
                   f"{len(result)} finding(s) stand")
             self._emit_budget("wave stopped")
         self._emit_coverage(f"after {label} wave")
@@ -2554,7 +2554,7 @@ class PentestAgent:
         pivots = reasoner.pivot(self.info, self.target, self.findings)
         if not pivots:
             self._decide("pivot: no follow-ups proposed — converged")
-            print("    [pivot] no follow-ups proposed — converged")
+            self._log("    [pivot] no follow-ups proposed — converged")
             return
         self._decide(f"pivoting on {len(pivots)} lead(s): " +
                      ", ".join(sorted({h.attack_class for h in pivots})[:8]))
@@ -3027,7 +3027,7 @@ class PentestAgent:
         path = self.skills.save(skill)
         self.info["created_skill"] = {"name": skill.name, "path": path,
                                       "from_finding": f.title}
-        print(f"    [learn] auto-created skill: {skill.name} -> {path}")
+        self._log(f"    [learn] auto-created skill: {skill.name} -> {path}")
         return path
 
     def _verify_findings(self, max_checks: int = 25) -> dict:
@@ -3123,6 +3123,16 @@ class PentestAgent:
         return list(best.values())
 
     # ------------------------------------------------------------ progress
+
+    def _log(self, *args) -> None:
+        """Console detail line — only when no live feed is attached.
+
+        With a UI/headless feed (on_event), chat narration + Activity
+        carry this; printing it too was half the flood (every module
+        line twice). Benchmark/library runs without a feed keep the
+        plain console log."""
+        if getattr(self, "on_event", None) is None:
+            self._log(*args)
 
     def _emit(self, event: dict) -> None:
         """Fine-grained live event -> UI (dict protocol; legacy (key,label)
@@ -3272,5 +3282,5 @@ class PentestAgent:
         self._planner_observe(findings)
 
     def _phase(self, key: str, label: str) -> None:
-        print(f"\n[=] {label}")
+        self._log(f"\n[=] {label}")
         self._emit({"type": "phase", "key": key, "label": label})

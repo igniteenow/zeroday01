@@ -45,6 +45,8 @@ LLM_VARS = [
     "PENTEST_LLM_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_API_KEY",
     "PENTEST_LLM_FALLBACK_API_KEY", "PENTEST_LLM_FALLBACK_BASE_URL",
     "PENTEST_LLM_FALLBACK_MODEL", "PENTEST_GUARD", "OPENAI_API_KEY",
+    "PENTEST_LLM_SECONDARY_API_KEY", "PENTEST_LLM_SECONDARY_BASE_URL",
+    "PENTEST_LLM_SECONDARY_MODEL",
 ]
 
 
@@ -94,7 +96,19 @@ def _brain_check(timeout: float = 8.0) -> dict:
                              "sk-…", str(reason))[:140]
             entry["status"] = f"unreachable: {reason}"
         engines.append(entry)
-    return {"enabled": bool(router.enabled), "engines": engines}
+    # Alloy: is a second model configured for coordinator alternation?
+    alloy = {"configured": False}
+    try:
+        from .llm import secondary_llm
+        sec = secondary_llm(timeout=timeout)
+        if sec is not None:
+            alloy = {"configured": True,
+                     "model": getattr(sec, "model", "?"),
+                     "provider": getattr(sec, "provider", "?")}
+    except Exception:
+        pass
+    return {"enabled": bool(router.enabled), "engines": engines,
+            "alloy": alloy}
 
 
 def run_checks(ping: bool = False) -> dict:

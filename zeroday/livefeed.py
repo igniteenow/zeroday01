@@ -268,8 +268,7 @@ _GROUP_LABELS = [
 
 _INTERNAL_TYPES = {
     "skill", "planner", "trace", "coverage", "frontier", "budget",
-    "governor", "graph", "replay", "retest", "identity", "authz",
-    "oast", "stream",
+    "governor", "graph", "replay", "retest", "oast", "stream",
 }
 # Decisions a colleague would say out loud; the rest are Activity detail.
 _DECISION_SAY = re.compile(
@@ -542,6 +541,11 @@ class CalmFeed:
         if kind == "skill":
             self._skills += 1
             return out
+        if kind in ("identity", "authz"):
+            # Identity-diff lines are evidence, bounded by
+            # requests x identities; deduped, never grouped away.
+            self._say(out, str(event.get("text") or ""))
+            return out
         if kind == "canary":
             self._say(out, str(event.get("text") or "🪤 canary callback"))
             return out
@@ -551,7 +555,7 @@ class CalmFeed:
         if kind == "tally":
             self._flush_groups(out)
             self._flush_work_summary(out)
-            self._say(out, f"📊 {_clip(event.get('text') or '')}",
+            self._say(out, _clip(event.get("text") or ""),
                       kind="tally", dedupe=False)
             return out
         if kind in ("narration", "grouped", "summary"):

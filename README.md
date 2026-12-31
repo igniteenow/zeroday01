@@ -120,6 +120,19 @@ export PENTEST_LLM_BASE_URL="https://your-endpoint.example/v1"
 export PENTEST_LLM_MODEL="your-model-name"
 ```
 
+**Optional alloy — two models alternating.** Configure a second model
+and the coordinator alternates worker objectives between primary and
+secondary (a failed objective retries on the *other* model, with the
+proven facts transferred). One model, or none, works exactly as before:
+
+```bash
+export PENTEST_LLM_SECONDARY_API_KEY="your-second-key"
+export PENTEST_LLM_SECONDARY_BASE_URL="https://your-endpoint.example/v1"
+export PENTEST_LLM_SECONDARY_MODEL="your-second-model"
+# or secondary_provider / secondary_model / secondary_base_url /
+# secondary_api_key_env in ~/.zeroday/config.json
+```
+
 On Windows PowerShell, use `$env:DEEPSEEK_API_KEY="your-key-here"` style
 instead of `export`. Never paste your key into the chat box — zeroday
 reads it from setup/environment only. Run `zeroday doctor` again to
@@ -170,14 +183,17 @@ Then in the chat box:
 ❯ hey, now let's start hunting on http://127.0.0.1:5001
 ```
 
-Watch the chat: **every step shows live, as it happens** — 💭 thinking,
-phase banners (🔍 RECON → 🗺 ENUMERATE → 🧭 DECISION → ⚔ ATTACK →
-💥 EXPLOIT/VERIFY → 📄 REPORT), each module running with progress
-(`⚙ Running sqli [12/46]…` then `✓ sqli done (1.2s) — 2 finding(s)`),
-and findings the moment they are found, severity-colored
-(🔴 CRITICAL / 🟠 HIGH / 🟡 MEDIUM), with a spinner + elapsed timer +
-running tally in the status bar. The Activity panel mirrors the same
-feed. Scroll back anytime with the **mouse wheel, PgUp/PgDn, or
+Watch the chat: it reads like a **colleague narrating the hunt** —
+plain-English lines for what I'm doing, what I found, and why next
+("🗺 Found 67 endpoints and 12 input surfaces…", "🔑 Login found but
+no self-register — hand me test credentials…"). Confirmed findings
+appear the moment they're proven, severity-colored (🔴 CRITICAL /
+🟠 HIGH / 🟡 MEDIUM). Noise never floods chat: leads/hardening are
+**grouped** ("⚪ 38 sensitive-path redirects grouped — none exposed"),
+module/tool calls collapse to one spinner line + a per-phase summary,
+and skill/planner/decision internals go to the **Activity panel**,
+which keeps every raw step with durations. A spinner + elapsed timer
++ running tally stays in the status bar. Scroll back anytime with the **mouse wheel, PgUp/PgDn, or
 Up/Down** (composer empty); **Home/End** jump to top/bottom. While you
 are scrolled up reading, new steps don't yank the view down — the
 footer counts them (`▼ N new steps below`) until you return to the
@@ -193,6 +209,15 @@ When it finishes, keep talking in the same chat:
 Reports (JSON + Markdown + HTML) are written under `./reports/agent-chat/`
 in the folder you launched from. Press **Ctrl+C** in Terminal 1 to stop
 the demo app when done.
+
+**SPA/API demo** — a second fixture whose HTML shell has *zero* forms
+or links; the whole input surface (login, search, user records) lives
+in its JS bundle, like a modern single-page app:
+
+```bash
+.venv/bin/python demo/spa_app.py 5002   # Terminal 1
+# Terminal 2 chat:  hunt http://127.0.0.1:5002
+```
 
 ### Step 7 — Point it at code and other work
 
@@ -473,7 +498,17 @@ zeroday daemon start        # retests on the clock, reports in ./reports/schedul
 
 ### Step 14 — Speed, noise, and budgets (workers + governor + caps)
 
-Hunts run **4 attack-module workers in parallel** by default. That does
+Hunts run through a **coordinator + short-lived objective workers**
+(XBOW shape): each worker gets ONE narrow objective (a bug class on a
+surface slice), a fresh context containing only that objective and the
+proven facts so far, and hard step/time/request budgets — then it
+retires. A failed objective is retried by a *fresh* worker taking a
+different path with the proven facts attached. Discovery proposes;
+a separate **validator stage** (gate + negative control, replay when
+verification is on) decides what is confirmed. With two models
+configured (Step 4 alloy), objectives alternate between them.
+
+**4 workers run in parallel** by default (`--workers N`). That does
 *not* mean 4× the noise: every worker shares one **noise governor** — a
 per-host rate limit (default `--rate 0.15`, i.e. ~6.7 requests/sec, with
 a small burst allowance and jitter so probes don't march in lockstep).

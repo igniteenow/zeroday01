@@ -51,8 +51,9 @@ def _extract_token(obj) -> str | None:
     otherwise auth_headers stays empty and re-auth cannot work."""
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if k in _TOKEN_KEYS and isinstance(v, str) and len(v) >= 8 \
-                    and " " not in v:
+            if k in _TOKEN_KEYS and isinstance(v, str) and " " not in v \
+                    and (v.count(".") == 2 and all(v.split("."))
+                         or len(v) >= 16):
                 return v
             if isinstance(v, (dict, list)):
                 r = _extract_token(v)
