@@ -143,7 +143,7 @@ def schema_types(introspection) -> dict[str, list[str]]:
 
 
 def make_artifact(kind: str, name: str, content=None, *,
-                  endpoints=None, schema=None) -> dict:
+                  endpoints=None, schema=None, finding_ids=None) -> dict:
     """One snapshot artifact: hash/size/keys/roots/endpoints/schema."""
     raw = b""
     if content is not None:
@@ -158,6 +158,10 @@ def make_artifact(kind: str, name: str, content=None, *,
     if kind == "config" and raw:
         art["keys"] = extract_config_keys(raw)
         art["api_roots"] = extract_api_roots(raw)
+    if finding_ids is not None:
+        # Finding stable IDs, so the next session diffs findings too
+        # (new/gone), not just surface. IDs only — no evidence bodies.
+        art["finding_ids"] = sorted(set(str(x) for x in finding_ids if x))
     if endpoints is not None:
         art["endpoints"] = sorted(set(endpoints))
     elif raw and kind in ("js", "config", "html"):
@@ -227,6 +231,13 @@ def _all_roots(artifacts) -> dict[str, str]:
     return out
 
 
+def _all_finding_ids(artifacts) -> set[str]:
+    out: set[str] = set()
+    for a in artifacts or []:
+        out |= set(a.get("finding_ids") or [])
+    return out
+
+
 def _all_schema(artifacts) -> dict[str, list[str]]:
     out: dict[str, list[str]] = {}
     for a in artifacts or []:
@@ -247,9 +258,18 @@ def diff_snapshot(target: str, fresh_artifacts: list[dict],
                 "removed_endpoints": [], "config_changes": [],
                 "new_api_roots": _all_roots(fresh),
                 "schema_changes": {}, "changed_artifacts": [],
+                "new_findings": sorted(_all_finding_ids(fresh)),
+                "removed_findings": [], "findings_compared": False,
                 "prior_ts": None}
     old = prior["artifacts"]
     old_eps, new_eps = _all_endpoints(old), _all_endpoints(fresh)
+    # "Removed" is only claimed when fresh surface was actually
+    # captured; a run that captured no endpoints did not prove the
+    # old ones vanished.
+    fresh_has_eps = any(a.get("endpoints") is not None for a in fresh)
+    fresh_has_findings = any(a.get("finding_ids") is not None
+                             for a in fresh)
+    old_fids, new_fids = _all_finding_ids(old), _all_finding_ids(fresh)
     old_roots, new_roots = _all_roots(old), _all_roots(fresh)
     old_schema, new_schema = _all_schema(old), _all_schema(fresh)
     schema_changes = {}
@@ -292,7 +312,13 @@ def diff_snapshot(target: str, fresh_artifacts: list[dict],
         "has_prior": True, "target": target,
         "prior_ts": prior.get("updated_at"),
         "new_endpoints": sorted(new_eps - old_eps),
-        "removed_endpoints": sorted(old_eps - new_eps),
+        "removed_endpoints": (sorted(old_eps - new_eps)
+                              if fresh_has_eps else []),
+        "new_findings": (sorted(new_fids - old_fids)
+                         if fresh_has_findings else []),
+        "removed_findings": (sorted(old_fids - new_fids)
+                             if fresh_has_findings else []),
+        "findings_compared": fresh_has_findings,
         "config_changes": config_changes,
         "new_api_roots": {k: v for k, v in new_roots.items()
                           if old_roots.get(k) != v},
@@ -335,6 +361,10 @@ def render_diff_narration(diff: dict) -> str:
         bits.append(f"{len(new_eps)} new endpoint(s) "
                     f"({', '.join(new_eps[:6])}) — hunting those "
                     "before re-treading the old inventory.")
+    new_findings = diff.get("new_findings") or []
+    if new_findings and diff.get("findings_compared"):
+        bits.append(f"{len(new_findings)} new finding(s) since last "
+                    f"session ({', '.join(new_findings[:6])}).")
     removed = diff.get("removed_endpoints") or []
     if removed:
         bits.append(f"{len(removed)} endpoint(s) gone "

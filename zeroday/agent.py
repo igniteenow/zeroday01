@@ -98,6 +98,11 @@ def _reproduced(ev, new_status, new_body) -> bool:
     return False
 
 
+def _skill_for_rows(rows: list[dict]) -> str:
+    from .hermes_report import skill_for_rows
+    return skill_for_rows(rows)
+
+
 class PentestAgent:
     def __init__(
         self,
@@ -732,6 +737,35 @@ class PentestAgent:
             self._raise_if_budget_exhausted()
         snap = self.frontier_snapshot()
         snap["rounds"] = rounds
+        try:
+            from .decider import Decision as _Decision
+            if snap["untested"] == 0:
+                self._record_decision(_Decision(
+                    action="stop", label="stop hunting and report",
+                    because=f"surface exhausted: frontier empty "
+                            f"({snap['cells_total']} cell(s) resolved); "
+                            f"what remains needs a human or new surface",
+                    confidence=0.9, expected_value=0.0,
+                    alternatives=[{"label": "keep probing resolved cells",
+                                   "why": "already tested — re-treading",
+                                   "ev": 0.5}],
+                    kind="stop",
+                    guardrails=["untested = UNKNOWN, never safe",
+                                "confirmed = proof only"]))
+            else:
+                self._record_decision(_Decision(
+                    action="report", label="report with UNKNOWNs named",
+                    because=f"{snap['untested']} frontier cell(s) remain "
+                            f"untested after {rounds} round(s); budget/"
+                            f"round cap, not proof of safety",
+                    confidence=0.85, expected_value=3.0,
+                    alternatives=[{"label": "claim the target clean",
+                                   "why": "untested is UNKNOWN, never safe",
+                                   "ev": 0.0}],
+                    kind="stop",
+                    guardrails=["untested = UNKNOWN, never safe"]))
+        except Exception:
+            pass
         if snap["untested"] == 0:
             self._decide("frontier empty — termination justified "
                          f"({snap['cells_total']} cell(s) resolved)")
@@ -1045,6 +1079,8 @@ class PentestAgent:
         """
         import time as _time
         _started = _time.time()
+        self._hermes_finalized_key = None
+        self.info["decisions"] = []
         from .governor import BudgetExceeded
         governor = getattr(self, 'governor', None)
         if governor is not None:
@@ -1223,17 +1259,23 @@ class PentestAgent:
         try:
             from .recon_tools import collect_urls, port_scan, subdomain_enum
             self._phase("osint", f"OSINT sweep (subdomains, URLs, ports) for {host}")
+            self._step_ev("OSINT: subdomain enumeration", "running",
+                          "passive sources + external tools, each capped")
             subs = subdomain_enum(host)
             self.info["subdomains"] = subs.get("subdomains", [])
             self.info["subdomain_sources"] = subs.get("sources", {})
             self._log(f"    [osint] subdomains: {subs.get('count', 0)} "
                   f"(sources: {', '.join(subs.get('sources', {})) or 'none'})")
             try:
+                self._step_ev("OSINT: historical URLs", "running",
+                              "Wayback CDX + external tools, each capped")
                 urls = collect_urls(host)
                 self.info["historical_urls"] = urls.get("urls", [])
                 self._log(f"    [osint] historical URLs: {urls.get('count', 0)}")
             except Exception:
                 pass
+            self._step_ev("OSINT: port scan", "running",
+                          "external scanner capped, native fallback")
             ports = port_scan(host)
             self.info["open_ports"] = ports.get("open_ports", [])
             self._log(f"    [osint] open ports: {ports.get('open_ports', [])}")
@@ -1293,6 +1335,16 @@ class PentestAgent:
             label="enumerate")
         self.info["endpoints"] = endpoints
         self.info["surface"] = surface
+        self._surface_mapped = True
+        _deferred = int(getattr(self, "_validator_deferred", 0))
+        if _deferred:
+            self._validator_deferred = 0
+            self._emit({"type": "agent", "agent": "validator",
+                        "state": "running",
+                        "text": "Agent validator: validating and "
+                                f"chaining… ({_deferred} proposal(s) "
+                                "from recon/surface to confirm or "
+                                "kill, now that the surface is mapped)"})
 
         # White-box fusion: SAST hypotheses queued by --source are merged into
         # the enumerated surface AFTER the crawl (the crawl overwrites these
@@ -1542,6 +1594,31 @@ class PentestAgent:
             f"{', '.join(s.module for s in plan[:4])} — ordered by what "
             "recon proved, each worker budgeted and retired after its "
             "objective.", label="decide")
+        # Autonomous decision, visible: top hypothesis by expected
+        # value, specialist assignment, skipped alternatives.
+        try:
+            from .decider import decide_hypotheses
+            from .specialists import agent_for as _agent_for
+            _obs = {
+                "tech": self.info.get("tech") or [],
+                "waf": self.info.get("waf") or [],
+                "headers": self.info.get("headers") or {},
+                "endpoints": self.info.get("endpoints") or [],
+                "surface": self.info.get("surface") or [],
+                "subdomains": self.info.get("subdomains") or [],
+                "findings": list(self.findings or []),
+            }
+            for _d in decide_hypotheses(_obs, limit=1):
+                self._record_decision(_d)
+            _by_agent: dict[str, int] = {}
+            for _step in plan:
+                _a = _agent_for(_step.module)
+                _by_agent[_a] = _by_agent.get(_a, 0) + 1
+            self._decide("specialists assigned by surface: " + ", ".join(
+                f"{a}×{n}" for a, n in sorted(_by_agent.items()))
+                + " (validator separate from discovery)")
+        except Exception:
+            pass  # deciding must never fail a hunt
         self._store_trace(reasoning, hypotheses, plan, decision)
         # Exploration graph: one intent per planned module, anchored to
         # the host, so coverage can later prove intent vs execution.
@@ -1663,6 +1740,20 @@ class PentestAgent:
                 "procedure_steps": skill.procedure_steps,
                 "stats_before": skill.stats(),
             }
+            try:
+                from .skills import case_studies, recalled_case_lesson
+                entry["case_studies"] = case_studies(skill)
+                _lesson = recalled_case_lesson(skill)
+                if _lesson:
+                    entry["recalled_case_lesson"] = _lesson
+                    self._emit({"type": "narration",
+                                "text": f"📚 skill {skill.name} case "
+                                        f"study recalled — {_lesson}",
+                                "label": "lessons"})
+                    self._decide(f"skill {skill.name} case study "
+                                 f"recalled: {_lesson}")
+            except Exception:
+                pass
             self.info["skills_used"].append(entry)
             self._emit({"type": "skill", "name": skill.name,
                         "duration_s": round(
@@ -1845,6 +1936,14 @@ class PentestAgent:
 
     def finalize(self) -> dict:
         """Dedupe, attach PoCs, write reports, and return the result dict."""
+        _deferred = int(getattr(self, "_validator_deferred", 0))
+        if _deferred:
+            self._validator_deferred = 0
+            self._emit({"type": "agent", "agent": "validator",
+                        "state": "running",
+                        "text": "Agent validator: validating and "
+                                f"chaining… ({_deferred} proposal(s) "
+                                "to confirm or kill)"})
         self._phase("report", "Report: dedupe, PoCs, evidence files")
         result = self._finalize()
         from .livefeed import tally_text
@@ -1872,7 +1971,25 @@ class PentestAgent:
                 wordlist = wl_path
             except OSError:
                 wordlist = None
-        self.info["toolchain"] = collect_toolchain(self.target, host, port=port, wordlist=wordlist)
+        def _tool_event(event):
+            self._emit(event)
+            self._log(f"    [toolchain] {event.get('text', '')}")
+            if event.get("status") in ("timeout", "skipped_budget"):
+                try:
+                    from .decider import decide_abandon_tool
+                    self._record_decision(
+                        decide_abandon_tool(
+                            str(event.get("tool") or "tool"),
+                            float(event.get("elapsed_s") or 0),
+                            float(event.get("timeout_s") or 0),
+                            skipped=event.get("status")
+                            == "skipped_budget"),
+                        narrate=False)  # toolchain line already said it
+                except Exception:
+                    pass
+        self.info["toolchain"] = collect_toolchain(
+            self.target, host, port=port, wordlist=wordlist,
+            on_event=_tool_event)
 
     def _make_ctx(self, surface=None, endpoints=None) -> AttackContext:
         return AttackContext(
@@ -2561,6 +2678,23 @@ class PentestAgent:
         if not pivots:
             self._decide("pivot: no follow-ups proposed — converged")
             self._log("    [pivot] no follow-ups proposed — converged")
+            try:
+                from .decider import Decision as _Decision
+                self._record_decision(_Decision(
+                    action="frontier", label="pivot to the coverage "
+                    "frontier instead of re-probing this surface",
+                    because="this surface is stuck (no pivot follow-ups "
+                            "proposed); untested cells outrank re-treading",
+                    confidence=0.8, expected_value=6.0,
+                    alternatives=[{"label": "another wave on the same "
+                                             "surface",
+                                   "why": "stuck — no new evidence",
+                                   "ev": 1.0}],
+                    specialist="surface", kind="pivot",
+                    guardrails=["scope gate enforced in code",
+                                "confirmed = proof only"]))
+            except Exception:
+                pass
             return
         self._decide(f"pivoting on {len(pivots)} lead(s): " +
                      ", ".join(sorted({h.attack_class for h in pivots})[:8]))
@@ -2806,6 +2940,18 @@ class PentestAgent:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         base = os.path.join(self.out_dir, f"zeroday-{stamp}")
         paths = {}
+        # Hermes final report: delta vs last session + blocker + ask +
+        # self-improvement patch, in the evidence file and the
+        # Markdown report. Chat enriches it with session stats.
+        try:
+            hermes = self._hermes_finalize(base + ".hermes.md")
+            if hermes:
+                with open(base + ".hermes.md", "w",
+                          encoding="utf-8") as f:
+                    f.write(hermes["evidence_text"] + "\n")
+                paths["hermes"] = base + ".hermes.md"
+        except Exception:
+            pass  # report quality must never fail the report
         with open(base + ".json", "w", encoding="utf-8") as f:
             f.write(to_json(self.findings, self.info, self.target))
         paths["json"] = base + ".json"
@@ -2838,6 +2984,119 @@ class PentestAgent:
         except Exception:
             pass  # the dashboard is a bonus view; it must never fail a report
         return {"findings": self.findings, "info": self.info, "paths": paths}
+
+    def _hermes_finalize(self, evidence_path: str) -> dict | None:
+        """Build the Hermes final report for this hunt.
+
+        Snapshot delta (diff before capture, findings included),
+        blocker/ask from real state, and the self-improvement skill
+        patch — guarded so a second finalize (report tool) neither
+        re-patches nor diffs against the snapshot it just recorded.
+        """
+        from .hermes_report import (build_hermes_report,
+                                    stats_line_from_info)
+        key = (len(self.findings),
+               tuple(sorted(getattr(f, "stable_id", "")
+                            for f in self.findings)),
+               int(self.info.get("requests_made") or 0))
+        same = getattr(self, "_hermes_finalized_key", None) == key
+        if same and self.info.get("hermes_report"):
+            delta = self.info.get("snapshot_delta")
+            self_line = (self.info.get("self_improvement") or {}).get(
+                "line", "")
+        else:
+            delta = None
+            try:
+                from .snapshots import (diff_snapshot, make_artifact,
+                                        record_snapshot)
+                artifacts = []
+                endpoints = sorted(set(self.info.get("endpoints")
+                                       or []))
+                artifacts.append(make_artifact(
+                    "inventory", "endpoints", endpoints=endpoints))
+                artifacts.append(make_artifact(
+                    "inventory", "findings",
+                    finding_ids=[getattr(f, "stable_id", "")
+                                 for f in self.findings]))
+                for cfg in self.info.get("configs") or []:
+                    if isinstance(cfg, dict) and cfg.get("name"):
+                        artifacts.append(make_artifact(
+                            "config", str(cfg["name"]),
+                            cfg.get("content") or ""))
+                if self.info.get("graphql_schema"):
+                    artifacts.append(make_artifact(
+                        "graphql", "schema",
+                        schema=self.info["graphql_schema"]))
+                delta = diff_snapshot(self.target, artifacts)
+                record_snapshot(self.target, artifacts)
+            except Exception:
+                delta = None
+            self.info["snapshot_delta"] = delta
+            # Self-improvement: patch the skill this hunt used (or the
+            # closest builtin) with lessons + case-study reference.
+            self_line = ""
+            if getattr(self, "auto_skill", True):
+                try:
+                    from .hermes_report import choose_blocker, normalize_row
+                    from .skills import patch_skill_with_case_study
+                    rows = [normalize_row(f) for f in self.findings]
+                    blocker = choose_blocker(rows, self.info)
+                    confirmed = [r for r in rows
+                                 if r.get("classification") == "confirmed"
+                                 or r.get("confidence") == "confirmed"]
+                    lessons = [
+                        f"confirmed: {r['title']} at {r['endpoint']}"
+                        for r in confirmed[:3]]
+                    if delta and delta.get("new_endpoints"):
+                        lessons.append(
+                            "new surface since last session: "
+                            + ", ".join(delta["new_endpoints"][:6])
+                            + " — hunt the delta first")
+                    lessons.append(
+                        f"blocker: {blocker['question']} Needed: "
+                        f"{blocker['needed']}")
+                    used = [e.get("name") for e in
+                            self.info.get("skills_used") or []
+                            if isinstance(e, dict) and e.get("name")]
+                    skill_name = used[0] if used else _skill_for_rows(rows)
+                    host = urlsplit(self.target).hostname or "target"
+                    patched = patch_skill_with_case_study(
+                        skill_name,
+                        case_title=f"{host} hunt "
+                                   f"{datetime.now(timezone.utc):%Y-%m-%d}",
+                        lessons=lessons, target=self.target,
+                        evidence_path=evidence_path,
+                        library=getattr(self, "skills", None))
+                    self.info["self_improvement"] = patched
+                    self_line = patched["line"]
+                    self._emit({"type": "narration", "text": self_line,
+                                "label": "self-improvement"})
+                except Exception:
+                    self_line = ""
+            self._hermes_finalized_key = key
+        lessons_text = ""
+        recalled = (self.info.get("playbook") or {}).get(
+            "lessons_recalled") or []
+        if recalled:
+            lessons_text = "\n".join(
+                f"- {r.get('lesson', '')}" for r in recalled[:3]
+                if isinstance(r, dict))
+        hermes = build_hermes_report(
+            kind="Hunt", target=self.target, findings=self.findings,
+            info=self.info, delta=delta,
+            lessons_recalled=lessons_text,
+            evidence_path=evidence_path,
+            stats_line=stats_line_from_info(self.info),
+            self_improvement_line=self_line,
+            decisions=self.info.get("decisions") or [])
+        self.info["hermes_report"] = {
+            "text": hermes["text"], "blocker": hermes["blocker"],
+            "counts": hermes["counts"],
+            "evidence_path": evidence_path,
+            "generated_at": hermes["generated_at"],
+        }
+        return hermes
+
 
     def _learn(self) -> None:
         """Persist findings/assets to the knowledge store and auto-create skills.
@@ -3172,6 +3431,33 @@ class PentestAgent:
     def _decide(self, text):
         self._emit({"type": "decision", "text": text})
 
+    def _record_decision(self, decision, *, narrate: bool = True) -> dict:
+        """Autonomous decision: narrate it, log it to info/trace/graph
+        so 'why did you do that / why stop' answers from the log."""
+        try:
+            row = decision.as_dict()
+        except Exception:
+            return {}
+        self.info.setdefault("decisions", []).append(row)
+        self.info["decisions"] = self.info["decisions"][-50:]
+        if narrate:
+            self._emit({"type": "narration", "text": row["narration"],
+                        "label": "deciding"})
+            self._decide(row["narration"])
+        self._trace("decider", "decision", row["narration"])
+        self._graph_write(lambda g, _r=row: g.record_fact(
+            f"decision: {_r['action']} — {_r['label']}",
+            anchor=f"host:{urlsplit(self.target).hostname or ''}",
+            hunt_id=self.hunt_id,
+            detail={"action": _r["action"], "because": _r["because"],
+                    "confidence": _r["confidence"],
+                    "expected_value": _r["expected_value"],
+                    "alternatives": _r["alternatives"],
+                    "kind": _r["kind"]},
+            dedupe_key=f"fact:decision:{self.hunt_id}:{_r['kind']}:"
+                       f"{_r['action']}:{len(self.info['decisions'])}"))
+        return row
+
     def _llm_steer(self, objective, llm, surface):
         """LLM worker steering for one objective, fail-closed.
 
@@ -3279,11 +3565,23 @@ class PentestAgent:
         if findings:
             try:
                 from .coordinator import validate_findings
-                self._emit({"type": "agent", "agent": "validator",
-                            "state": "running",
-                            "text": "Agent validator: validating and "
-                                    f"chaining… ({len(findings)} "
-                                    "proposal(s) to confirm or kill)"})
+                # Sequencing (Ahmi photo 2026-12-31): the validator
+                # line fired on the first recon batch, before surface
+                # mapping, and read out of order. The gate still runs
+                # on every batch immediately; only its NARRATION waits
+                # until recon/surface are mapped, then announces once
+                # with the deferred count. Later batches announce in
+                # order.
+                if getattr(self, "_surface_mapped", False):
+                    self._emit({"type": "agent", "agent": "validator",
+                                "state": "running",
+                                "text": "Agent validator: validating and "
+                                        f"chaining… ({len(findings)} "
+                                        "proposal(s) to confirm or kill)"})
+                else:
+                    self._validator_deferred = int(
+                        getattr(self, "_validator_deferred", 0)) \
+                        + len(findings)
                 validate_findings(list(findings), on_event=self._emit)
             except Exception:
                 pass

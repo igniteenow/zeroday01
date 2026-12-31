@@ -1,0 +1,135 @@
+# Hermes report + autonomous decider transcript
+# Fake-agent vague-order hunts (deterministic, no network),
+# then the real local SPA demo hunt evidence report.
+
+❯ hunt example.com
+Deciding: scope = example.com exact host first because a vague order authorizes the named host, not its whole subdomain estate; I recon the host, and subdomain expansion stays your explicit call (confidence 0.85, EV 8.0); skipping hunt *.example.com subdomains too because deciding never widens authorization.
+Deciding: fingerprint the stack first because tech determines which hypotheses are even plausible (confidence 0.90, EV 10.8); skipping mine JS bundles for endpoints because lower expected value (EV 6.4); also considered enumerate subdomains (passive first), discover hidden parameters.
+Fresh start on example.com — no prior findings, report or snapshot for this host. Recon first, then attack what recon proves exists; untested surface stays UNKNOWN, never safe.
+
+Hunt done. Here's the state, tight and evidence-backed. (https://example.com)
+
+WHAT I DID
+- Ran the full hunt (recon → enumerate → attack → pivot → chain → exploit → report) against https://example.com.
+- Loaded skill(s) by observed surface: sqli-error-based.
+- Deciding: scope = example.com exact host first because a vague order authorizes the named host, not its whole subdomain estate; I recon the host, and subdomain expansion stays your explicit call (confidence 0.85, EV 8.0); skipping hunt *.example.com subdomains too because deciding never widens autho
+- Deciding: fingerprint the stack first because tech determines which hypotheses are even plausible (confidence 0.90, EV 10.8); skipping mine JS bundles for endpoints because lower expected value (EV 6.4); also considered enumerate subdomains (passive first), discover hidden parameters.
+
+CONFIRMED (live, right now)
+1. [HIGH] SQLi in login — `ZD-fake01` · `/login` · confirmed live 2026-12-31
+   evidence: class sqli
+Leads/hardening (aggregated counts only): 0 unverified lead(s) · 0 hardening observation(s). Leads are not vulnerabilities until proven.
+
+NEW SINCE LAST SESSION
+- First session on this target — no delta. Everything above is new surface, and this run is now the baseline the next session diffs against.
+
+THE ONE BLOCKER
+no untested lead is blocking — the open question is whether the confirmed bugs get fixed.
+Exact question: Did the fixes land, and do the confirmed findings still reproduce?
+What's needed: a patched build / retest window (or say **retest** and I replay the proofs now).
+
+Full evidence + delta: `/tmp/hermes-transcript-sw6damuc/out/zeroday-hermes-example.com-20261231-170011.md`
+One ask: (a) say **retest** and I replay the confirmed proofs now, or (b) I package the confirmed findings for disclosure?
+Self-improvement review: Skill 'sqli-error-based' patched (references/example-com-hunt-2026-12-31.md)
+Session: read 1 skill · 42 requests · task 0s
+
+❯ hunt example.com
+Deciding: keep the pinned scope (example.com, exact host) because you already pinned it; deciding never widens or narrows an explicit scope (confidence 0.95, EV 9.0); skipping re-interpret scope from the vague order because explicit scope beats inference.
+Deciding: fingerprint the stack first because tech determines which hypotheses are even plausible (confidence 0.90, EV 10.8); skipping mine JS bundles for endpoints because lower expected value (EV 6.4); also considered enumerate subdomains (passive first), discover hidden parameters.
+Ready. There's existing infra from a prior session on example.com: 1 confirmed finding(s) (SQLi in login). Let me check what was already found so I don't re-tread, and confirm the current in-scope surface. Diffing against the last snapshot from earlier: nothing material changed — same config, same endpoints, same schema. I'll revalidate prior findings and look for what recon missed last time. **Lessons recalled** (last time on this target/tech): - [example.com] blocker on https://example.com: Did the fixes land, and do the confirmed findings still reproduce? Needed: a patched build / retest window (or say **retest** and I replay
+**Lessons recalled** (last time on this target/tech): - [example.com] blocker on https://example.com: Did the fixes land, and do the confirmed findings still reproduce? Needed: a patched build / retest window (or say **retest** and I replay the proofs now) (blocker) - [example.com] confirmed: SQLi in login at /login (confirmed)
+
+Hunt done. Here's the state, tight and evidence-backed. (https://example.com)
+
+WHAT I DID
+- Ran the full hunt (recon → enumerate → attack → pivot → chain → exploit → report) against https://example.com.
+- Loaded skill(s) by observed surface: sqli-error-based.
+- Recalled last time's lesson and used it: [example.com] confirmed: SQLi in login at /login (confirmed)
+- Deciding: keep the pinned scope (example.com, exact host) because you already pinned it; deciding never widens or narrows an explicit scope (confidence 0.95, EV 9.0); skipping re-interpret scope from the vague order because explicit scope beats inference.
+- Deciding: fingerprint the stack first because tech determines which hypotheses are even plausible (confidence 0.90, EV 10.8); skipping mine JS bundles for endpoints because lower expected value (EV 6.4); also considered enumerate subdomains (passive first), discover hidden parameters.
+
+CONFIRMED (live, right now)
+1. [HIGH] SQLi in login — `ZD-fake01` · `/login` · confirmed live 2026-12-31
+   evidence: class sqli
+Leads/hardening (aggregated counts only): 0 unverified lead(s) · 0 hardening observation(s). Leads are not vulnerabilities until proven.
+
+NEW SINCE LAST SESSION
+- Compared against the last session (2026-12-31).
+- Nothing material changed — same config, same endpoints, same schema, same findings. The delta is empty; the blocker below is the real next step.
+
+THE ONE BLOCKER
+no untested lead is blocking — the open question is whether the confirmed bugs get fixed.
+Exact question: Did the fixes land, and do the confirmed findings still reproduce?
+What's needed: a patched build / retest window (or say **retest** and I replay the proofs now).
+
+Full evidence + delta: `/tmp/hermes-transcript-sw6damuc/out/zeroday-hermes-example.com-20261231-170011.md`
+One ask: (a) say **retest** and I replay the confirmed proofs now, or (b) I package the confirmed findings for disclosure?
+Self-improvement review: Skill 'sqli-error-based' patched (references/example-com-hunt-2026-12-31.md)
+Session: read 1 skill · 84 requests · task 0s
+
+❯ why did you do that
+
+Last decision: Deciding: fingerprint the stack first because tech determines which hypotheses are even plausible (confidence 0.90, EV 10.8); skipping mine JS bundles for endpoints because lower expected value (EV 6.4); also considered enumerate subdomains (passive first), discover hidden parameters.
+Guardrails in force: scope gate on every probe; passive-only out of scope.
+Earlier decisions:
+- Deciding: scope = example.com exact host first because a vague order authorizes the named host, not its whole subdomain estate; I recon the host, and subdomain expansion stays your explicit call (confidence 0.85, EV 8.0); skipping hunt *.example.com subdomains too because deciding never widens authorization.
+- Deciding: fingerprint the stack first because tech determines which hypotheses are even plausible (confidence 0.90, EV 10.8); skipping mine JS bundles for endpoints because lower expected value (EV 6.4); also considered enumerate subdomains (passive first), discover hidden parameters.
+- Deciding: keep the pinned scope (example.com, exact host) because you already pinned it; deciding never widens or narrows an explicit scope (confidence 0.95, EV 9.0); skipping re-interpret scope from the vague order because explicit scope beats inference.
+**task:** hunt example.com
+**state:** completed · ran 0s · **phase:** starting · **step:** hunt
+**last action:** tool: hunt [completed]
+**progress:** step 1 · tool 2 · narration 4 · thinking 1
+**plan:** hunt
+**scope:** **example.com** (exact host only — subdomains excluded) · **target:** https://example.com · **findings:** 1
+**source:** — · **approvals:** autonomous (dangerous only) · **brain:** deterministic (no LLM) · **jobs:** 0 · **session:** default · **caps:** defaults
+
+# Real local SPA demo hunt (demo/spa_app.py, hunt http://127.0.0.1:5199) — evidence report:
+
+Hunt done. Here's the state, tight and evidence-backed. (http://127.0.0.1:5199)
+
+WHAT I DID
+- Ran the full hunt (recon → enumerate → attack → pivot → chain → exploit → report) against http://127.0.0.1:5199.
+- Pivoted myself instead of stopping at the blocker: retest the confirmed findings — done.
+- Pivoted myself instead of stopping at the blocker: mine JS bundles for fresh endpoints — done.
+- Fingerprinted the stack: Server: SpaDemo/1.0 Python/3.12.3.
+- Mapped 80 endpoint(s) and 11 input surface(s), then attacked what recon proved exists.
+- Ran 111 of 111 attack modules (coverage ledger in the evidence file; untested cells stay UNKNOWN, never safe).
+- Loaded skill(s) by observed surface: access-control-matrix (trigger: path:/admin|/api/users|/account|/manage|/internal, auth:authenticated), api-endpoint-discovery (trigger: path:/api|\.js($|\?)|/graphql, tech:spa|react|angular|vue), blind-sqli-fingerprint-first (trigger: param:^(q|query|search|id|name|filter)$, path:/search|/products?|/users?), idor-hunting (trigger: path:/(basket|orders?|cards?|address|users?|profile|wallet|invoices?)/, auth:authenticated), secrets-in-client (trigger: path:\.js($|\?)|/static/|/assets/, tech:spa|react|angular|vue|webpack).
+- Retested prior confirmed findings.
+- Mined JS bundles for endpoints.
+- Deciding: test upload via file_upload_rce because upload/import surface observed (confidence 0.89, EV 5.96); skipping test cloud metadata/storage via ssrf because lower expected value (EV 5.83); also considered test idor/bola via idor, test graphql via graphql.
+- Deciding: stop hunting and report because surface exhausted: frontier empty (3431 cell(s) resolved); what remains needs a human or new surface (confidence 0.90, EV 0.0); skipping keep probing resolved cells because already tested — re-treading.
+- Deciding: stop hunting and report because surface exhausted: frontier empty (3431 cell(s) resolved); what remains needs a human or new surface (confidence 0.90, EV 0.0); skipping keep probing resolved cells because already tested — re-treading.
+
+CONFIRMED (live, right now)
+1. [CRITICAL] SQL injection (error-based, confirmed) — `ZD-c603d4370039` · `http://127.0.0.1:5199/api/search?q=%27` · confirmed live 2026-12-31
+   evidence: GET http://127.0.0.1:5199/api/search?q=%27 → 500 · quote "<html><body>sqlite3.OperationalError: unrecognized token: "'" near "'": syntax error</body></html>" (verified verbatim) · evidence sha256 f163394d8c56… · class sql-injection
+2. [CRITICAL] IMPACT: Database version string exfiltrated — the injection reaches live data. — `ZD-85650e0d68dd` · `http://127.0.0.1:5199/api/search?q=%27+UNION+SELECT+sqlite_version%28%29--+-` · confirmed live 2026-12-31
+   evidence: GET http://127.0.0.1:5199/api/search?q=%27+UNION+SELECT+sqlite_version%28%29--+- → 200 · quote "<html><body><h1>Results for ' UNION SELECT sqlite_version()-- -</h1><ul><li>3.45.1</li><li>apple</li><li>banana</li><li>cherry</li></ul></body></html>" (verified verbatim) · evidence sha256 8fb86ac00ce6… · class impact-proof
+3. [HIGH] Reflected XSS (confirmed reflection) — `ZD-37f400189285` · `http://127.0.0.1:5199/api/search?q=pgxss%3Csvg%2Fonload%3Dalert%281%29%3Ecanary` · confirmed live 2026-12-31
+   evidence: GET http://127.0.0.1:5199/api/search?q=pgxss%3Csvg%2Fonload%3Dalert%281%29%3Ecanary → 200 · quote "<html><body><h1>Results for pgxss<svg/onload=alert(1)>canary</h1><ul></ul></body></html>" (verified verbatim) · evidence sha256 b09c715e6c41… · class xss
+4. [HIGH] Authenticated horizontal IDOR (confirmed) — `ZD-f3d58b67300e` · `http://127.0.0.1:5199/api/users/{id}/{id}` · confirmed live 2026-12-31
+   evidence: GET http://127.0.0.1:5199/api/users/{id}/3 → 200 · quote "{"id": 3, "name": "carol", "email": "carol@spa.demo", "note": "carol private note"}" (verified verbatim) · evidence sha256 0c6ffbe96309… · class broken-access-control
+5. [HIGH] Leaked API key in client-side JavaScript — hardcoded API key (confirmed) — `ZD-7cfcf9bcae56` · `http://127.0.0.1:5199/static/app.js` · confirmed live 2026-12-31
+   evidence: GET http://127.0.0.1:5199/static/app.js → 200 · quote "const cfg = { apiKey: "[redacted]", env: "demo" };" (verified verbatim) · evidence sha256 388ab94e9648… · class information-disclosure
+6. [HIGH] Reflected XSS — unescaped payload in HTML response (confirmed) — `ZD-ef5c183ac32e` · `http://127.0.0.1:5199/api/search?q=%3Cscript%3Ezdr19440250%3C%2Fscript%3E` · confirmed live 2026-12-31
+   evidence: GET http://127.0.0.1:5199/api/search?q=%3Cscript%3Ezdr19440250%3C%2Fscript%3E → 200 · quote "<html><body><h1>Results for <script>zdr19440250</script></h1><ul></ul></body></html>" (verified verbatim) · evidence sha256 2447357956f5… · class xss
+7. [LOW] Premium paywall bypassed — hidden content URL from source — `ZD-9044137155da` · `http://127.0.0.1:5199/this/page/is/hidden/behind/an/incredibly/high/paywall/that/could/only/be/unlocked/by/sending/1btc/to/us` · confirmed live 2026-12-31
+   evidence: GET http://127.0.0.1:5199/this/page/is/hidden/behind/an/incredibly/high/paywall/that/could/only/be/unlocked/by/sending/1btc/to/us → 200 · quote "<binary wallpaper>" (verified verbatim) · evidence sha256 62f517e2d659… · class security-misconfiguration
+8. [LOW] Missing encoding: asset reachable only fully percent-encoded — `ZD-6108b3082b97` · `http://127.0.0.1:5199/assets/public/images/uploads/%e1%93%9a%e1%98%8f%e1%97%a2-%23zatschi-%23whoneedsfourlegs-1572600969477.jpg` · confirmed live 2026-12-31
+   evidence: GET http://127.0.0.1:5199/assets/public/images/uploads/%e1%93%9a%e1%98%8f%e1%97%a2-%23zatschi-%23whoneedsfourlegs-1572600969477.jpg → 200 · quote "<binary image>" (verified verbatim) · evidence sha256 e5d2a57a1c38… · class improper-input-validation
+Leads/hardening (aggregated counts only): 5 unverified lead(s) (1 medium, 4 low) · 13 hardening observation(s). Leads are not vulnerabilities until proven.
+
+NEW SINCE LAST SESSION
+- First session on this target — no delta. Everything above is new surface, and this run is now the baseline the next session diffs against.
+
+THE ONE BLOCKER
+[MEDIUM] Secret-shaped value in JS bundle (1 grouped, redacted) at `http://127.0.0.1:5199` — unverified lead, not proof.
+Exact question: Is 'Secret-shaped value in JS bundle (1 grouped, redacted)' at http://127.0.0.1:5199 actually exploitable (proof marker + negative control), or a false lead?
+What's needed: manual confirmation or an authenticated session to test it properly.
+
+Full evidence + delta: `/tmp/hermes-verify/out/zeroday-20261231-165108.hermes.md`
+Reports: `/tmp/hermes-verify/out/zeroday-20261231-165108.json`, `/tmp/hermes-verify/out/zeroday-20261231-165108.md`, `/tmp/hermes-verify/out/zeroday-20261231-165108.html`, `/tmp/hermes-verify/out/zeroday-20261231-165108.transcript.jsonl`, `/tmp/hermes-verify/out/zeroday-20261231-165108.dashboard.html`
+One ask: (a) give me manual confirmation / a session and I test the blocker now, or (b) skip it — I pivot myself to the next-best surface that needs no human input?
+Self-improvement review: Skill 'access-control-matrix' patched (references/127-0-0-1-hunt-2026-12-31.md)
+Session: read 8 skills · 2,769 requests · task 6m 07s

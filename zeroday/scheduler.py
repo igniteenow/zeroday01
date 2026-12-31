@@ -300,7 +300,36 @@ class Scheduler:
     def tick_once(self, now: float | None = None) -> list[str]:
         events = []
         jobs = load_jobs(self.path)
-        for job in due_jobs(jobs, now=now):
+        due = due_jobs(jobs, now=now)
+        if due:
+            # Idle/24-7 autonomy: decide the order by expected value
+            # (overdue + coverage gaps), never invent a target.
+            try:
+                from .decider import decide_idle_next
+                gaps = {}
+                try:
+                    from .graph import DualGraph
+                    graph = DualGraph()
+                    try:
+                        for job in due:
+                            cov = graph.coverage(job.get("target") or "")
+                            gaps[job.get("target") or ""] = int(
+                                cov.get("untested_cells")
+                                or cov.get("untested") or 0)
+                    finally:
+                        graph.close()
+                except Exception:
+                    gaps = {}
+                decision = decide_idle_next(due, gaps, now=now)
+                events.append(decision.narration())
+                # Run the decided job first, then the rest due.
+                due.sort(key=lambda j: 0 if str(j.get("target"))
+                         in decision.label else 1)
+                for job in due:
+                    job["last_decision"] = decision.as_dict()
+            except Exception:
+                pass
+        for job in due:
             kind = job.get("kind") or "hunt"
             label = job.get("report") if kind == "retest" else job["target"]
             events.append(f"{kind} fired: {label}")

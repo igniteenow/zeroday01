@@ -59,7 +59,7 @@ def format_plain(event: dict) -> str:
         return f"━━ {icon} {banner} — {event.get('label', '')} ━━"
     if kind in ("narration", "grouped", "summary"):
         return str(event.get("text") or "")
-    if kind in ("coordinator", "worker", "validator"):
+    if kind in ("coordinator", "worker", "validator", "toolchain"):
         return str(event.get("text") or kind)
     if kind == "thinking":
         return f"💭 Thinking… {event.get('text', '')}".rstrip()
@@ -143,16 +143,18 @@ def format_markup(event: dict) -> str:
     if kind == "finding":
         sev = str(event.get("severity", "info")).lower()
         return f"[bold {SEV_COLOR.get(sev, '#a8a8b8')}]{plain}[/]"
-    if kind in ("narration", "grouped", "summary"):
-        return str(event.get("text") or "")
-    if kind in ("coordinator", "worker", "validator"):
-        return str(event.get("text") or kind)
+    # Narration/coordinator/toolchain text is PLAIN text (it contains
+    # [HIGH], [parallel discovery], URLs...) — always escaped. The
+    # old raw return crashed Rich markup parsing on bracketed labels
+    # (found by the 160x45 Hermes screenshot, 2026-12-31).
     if kind == "narration":
         return f"[#e8e8f0]{plain}[/]"
     if kind in ("grouped", "summary"):
         return f"[#a8a8b8]{plain}[/]"
     if kind == "validator":
         return f"[bold #30d158]{plain}[/]"
+    if kind in ("coordinator", "worker", "toolchain"):
+        return f"[#a8a8b8]{plain}[/]"
     if kind == "thinking":
         return f"[italic #c792ea]{plain}[/]"
     if kind in ("decision", "planner"):
@@ -627,6 +629,21 @@ class CalmFeed:
             self._last_decision = str(event.get("text") or "")
             if _DECISION_SAY.search(self._last_decision):
                 self._say(out, f"🧭 {_clip(self._last_decision)}")
+            return out
+        if kind == "toolchain":
+            # External recon heartbeat: name the tool + elapsed so the
+            # Working line never sits silent on one phase sentence.
+            text = str(event.get("text") or "")
+            status = str(event.get("status") or "")
+            if status in ("started", "heartbeat"):
+                elapsed = event.get("elapsed_s") or 0
+                self._current = (text.rstrip("…"),
+                                 time.monotonic() - float(elapsed))
+            elif self._current and str(event.get("tool") or "") \
+                    in self._current[0]:
+                self._current = None
+            if text:
+                self._say(out, text, kind="toolchain", dedupe=False)
             return out
         if kind == "agent":
             # Five named specialists: one line per agent start/finish.

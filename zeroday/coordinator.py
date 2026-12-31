@@ -263,7 +263,8 @@ class Coordinator:
                     "objective": spec.get("objective", ""),
                     "text": f"Agent {objective.agent}: "
                             f"{spec.get('verb', 'working')}… "
-                            f"({spec.get('objective', '')})"})
+                            f"({spec.get('objective', '')}) "
+                            "[parallel wave]"})
         started = time.monotonic()
         try:
             out = executor(objective, llm)

@@ -151,8 +151,12 @@ Talk to me in plain words — I drive the whole engine from here:
                                       it; dry-run plan available)
   write script.py with content: …     write/edit files in the workspace
   run python code: print(1)           sandboxed code (runs at once)
-  what are you doing · why did        real task state: phase, last
-    you stop · where did you stop     action, blocker, stop reason
+  what are you doing · why did        real task state + decision log:
+    you stop · why did you do that    why I chose/pivoted/stopped
+  hunt <domain> (vague is fine)       I decide scope (exact host
+                                      first), recon order, specialists,
+                                      hypotheses by expected value,
+                                      pivots and when to stop — no menus
   set target <url> · set source <dir> pin the session context
   approval mode                       show approval mode
   approval mode autonomous|smart|manual
@@ -456,6 +460,7 @@ class AgentChatSession:
     surface: dict = field(default_factory=dict)
     # Approval mode persists with the session (survives restart).
     approval_mode: str = "autonomous"
+    decisions: list = field(default_factory=list)       # autonomous decision log
     history: list = field(default_factory=list)         # [{role, content}]
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
@@ -472,6 +477,7 @@ class AgentChatSession:
             "surface": _redact_obj(self.surface or {}),
             "approval_mode": normalize_approval_mode(
                 self.approval_mode) or "autonomous",
+            "decisions": _redact_obj(list(self.decisions or [])[-50:]),
             "history": [{"role": h.get("role", "user"),
                          "content": redact(h.get("content", ""))[:4000]}
                         for h in self.history[-100:]],
@@ -492,6 +498,7 @@ class AgentChatSession:
         s.surface = data.get("surface") or {}
         s.approval_mode = normalize_approval_mode(
             data.get("approval_mode")) or "autonomous"
+        s.decisions = data.get("decisions") or []
         s.history = data.get("history") or []
         s.created_at = float(data.get("created_at") or time.time())
         s.updated_at = float(data.get("updated_at") or time.time())
@@ -1094,6 +1101,10 @@ def parse_intent(text: str, session: AgentChatSession | None = None) -> Intent:
     # record, never casual chat. "how are you doing" is a status check
     # when a task exists, a greeting when none does.
     _status_q = [
+        (r"\bwhy did you (do that|choose|decide|pivot|skip|pick)\b|"
+         r"\bwhy that\b|\bexplain (your )?decision\b|"
+         r"\bwhy are you (doing|hunting|testing) (that|this)\b",
+         "why_decision"),
         (r"\bwhy did you (stop|pause|quit)\b|\bwhy (have you )?stopped\b",
          "why_stopped"),
         (r"\bwhere did you (stop|leave off|get to)\b|"
@@ -1767,6 +1778,18 @@ class AgentChat:
         if source_root:
             self.session.source_root = os.path.abspath(
                 os.path.expanduser(source_root))
+        # Hermes report quality + autonomous deciding: real session
+        # counters and a persistent decision log.
+        from .hermes_report import SessionStats
+        self.stats = SessionStats()
+        self._current_text = ""
+        self._continuations_done = 0
+        self._tried_actions: set[str] = set()
+        try:
+            self._max_continuations = max(0, int(os.environ.get(
+                "ZERODAY_MAX_CONTINUATIONS", "2")))
+        except ValueError:
+            self._max_continuations = 2
 
     # ------------------------------------------------------------ session
 
@@ -2079,6 +2102,30 @@ class AgentChat:
         except Exception:
             pass
 
+    def _record_decision(self, decision, on_event=None) -> dict:
+        """Log + narrate one autonomous decision (Deciding: X because
+        Y; skipping Z because ...). Persisted for why-explanations."""
+        row = decision.as_dict()
+        decisions = list(self.session.decisions or [])
+        decisions.append(row)
+        self.session.decisions = decisions[-50:]
+        self._emit(on_event, {"type": "narration",
+                              "text": row["narration"],
+                              "label": "deciding"})
+        self._task_update(last_action=row["narration"][:200])
+        return row
+
+    def _decisions_text(self, question: str = "") -> str:
+        from .decider import explain_decisions
+        rows = list(self.session.decisions or [])
+        agent = self._agent
+        if agent is not None:
+            for row in (getattr(agent, "info", {}) or {}).get(
+                    "decisions") or []:
+                if row not in rows:
+                    rows.append(row)
+        return explain_decisions(rows, question=question)
+
     def _ingest_har(self, data: dict, on_event=None) -> dict:
         """HAR → traffic store + graph + session surface + frontier.
         In-scope endpoints become hunt surface; out-of-scope hosts are
@@ -2243,7 +2290,8 @@ class AgentChat:
             if task.get("text") and isinstance(event, dict):
                 etype = event.get("type")
                 if etype in ("step", "tool", "phase", "finding",
-                             "decision", "thinking"):
+                             "decision", "thinking", "narration",
+                             "toolchain", "agent"):
                     label = (event.get("name") or event.get("label")
                              or event.get("title") or event.get("text")
                              or etype)
@@ -2380,14 +2428,34 @@ class AgentChat:
         rows = []
         if self._agent is not None:
             for f in getattr(self._agent, "findings", []) or []:
+                ev = getattr(f, "evidence", None)
+                _sid = getattr(f, "stable_id", "") or (
+                    "ZD-" + __import__("hashlib").sha256(
+                        "|".join([str(getattr(f, "category", "")),
+                                  str(getattr(f, "title", "?")),
+                                  str(getattr(f, "endpoint", ""))
+                                  ]).encode()).hexdigest()[:12])
                 rows.append({
                     "id": getattr(f, "id", None),
-                    "stable_id": getattr(f, "stable_id", ""),
+                    "stable_id": _sid,
                     "severity": getattr(f, "severity", "info"),
                     "title": redact(getattr(f, "title", "?")),
                     "endpoint": redact(getattr(f, "endpoint", "")),
+                    "category": getattr(f, "category", ""),
                     "confidence": getattr(f, "confidence", "suspected"),
                     "classification": getattr(f, "classification", ""),
+                    "tags": list(getattr(f, "tags", []) or []),
+                    "evidence_quote": redact(
+                        getattr(f, "evidence_quote", "")),
+                    "quote_verified": bool(
+                        getattr(f, "quote_verified", False)),
+                    "evidence": {
+                        "method": getattr(ev, "method", "") if ev else "",
+                        "url": redact(getattr(ev, "url", "")) if ev else "",
+                        "status": getattr(ev, "status", None) if ev else None,
+                        "sha256": (ev.sha256() if ev is not None
+                                   and hasattr(ev, "sha256") else ""),
+                    },
                 })
         if rows:
             self.session.last_findings = rows
@@ -2503,6 +2571,15 @@ class AgentChat:
             result = {"error": f"{name} raised {type(e).__name__}: {e}"}
         result = _redact_obj(result if isinstance(result, dict)
                              else {"result": result})
+        # Real session counters, wired into the one tool-execution
+        # path every chat/LLM/plan/approval tool flows through.
+        try:
+            self.stats.record_tool(name, args or {}, result)
+            self._tried_actions.add(name)
+            for _m in (args or {}).get("modules") or []:
+                self._tried_actions.add(f"attack:{_m}")
+        except Exception:
+            pass
         state = "failed" if result.get("error") or result.get("blocked") \
             else "completed"
         summary = str(result.get("error") or result.get("note") or
@@ -3504,6 +3581,11 @@ class AgentChat:
         if schema:
             artifacts.append(make_artifact("graphql", "schema",
                                            schema=schema))
+        artifacts.append(make_artifact(
+            "inventory", "findings",
+            finding_ids=[r.get("stable_id") for r in
+                         self.session.last_findings or []
+                         if isinstance(r, dict)]))
         return artifacts
 
     def _prior_work(self, target: str, *, revalidate: bool = False
@@ -3533,6 +3615,9 @@ class AgentChat:
             facts.append(f"{len(surface['subdomains'])} subdomain(s) mapped")
         data["session_confirmed"] = len(confirmed)
         data["session_endpoints"] = n_eps
+        # Prior finding rows (for Hermes delta + first-seen dates).
+        data["prior_findings"] = [dict(r) for r in findings
+                                  if isinstance(r, dict)]
         # Dual graph (cross-session).
         try:
             from .graph import DualGraph
@@ -3577,6 +3662,26 @@ class AgentChat:
                     data["report"] = {"path": str(report_path),
                                       "findings": n_rep,
                                       "age_days": report_age_days}
+                    _gen = rep.get("generated")
+                    _gen_ts = None
+                    try:
+                        from datetime import datetime as _dt
+                        _gen_ts = _dt.fromisoformat(
+                            str(_gen).replace("Z", "+00:00")
+                        ).timestamp() if _gen else None
+                    except Exception:
+                        _gen_ts = None
+                    if _gen_ts is None:
+                        _gen_ts = Path(str(report_path)).stat().st_mtime
+                    _known = {r.get("stable_id")
+                              for r in data["prior_findings"]}
+                    for _row in rep.get("findings") or []:
+                        if not isinstance(_row, dict):
+                            continue
+                        _row = dict(_row)
+                        _row.setdefault("first_seen_at", _gen_ts)
+                        if _row.get("stable_id") not in _known:
+                            data["prior_findings"].append(_row)
             except Exception:
                 report_path = None
         lessons = self._lessons_text(target)
@@ -3647,10 +3752,229 @@ class AgentChat:
             if info.get("graphql_schema"):
                 artifacts.append(make_artifact(
                     "graphql", "schema", schema=info["graphql_schema"]))
+            _fids = [getattr(f, "stable_id", "") for f in
+                     getattr(agent, "findings", []) or []]
+            if not _fids:
+                _fids = [r.get("stable_id") for r in
+                         self.session.last_findings or []
+                         if isinstance(r, dict)]
+            artifacts.append(make_artifact(
+                "inventory", "findings", finding_ids=_fids))
             if artifacts:
                 record_snapshot(target, artifacts)
         except Exception:
             pass
+
+    # ------------------------------------------------ Hermes final report
+    def _hermes_evidence_path(self, paths: dict, target: str) -> str:
+        paths = paths or {}
+        if paths.get("hermes"):
+            return str(paths["hermes"])
+        md = paths.get("markdown") or paths.get("md")
+        if md and Path(str(md)).is_file():
+            return str(Path(str(md)).with_suffix("")) + ".hermes.md"
+        host = (urlsplit(target if "://" in str(target)
+                         else "https://" + str(target)).hostname
+                or "target")
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+        return str(Path(self.out_dir).expanduser()
+                   / f"zeroday-hermes-{host}-{stamp}.md")
+
+    def _self_improve(self, *, kind: str, target: str, rows: list,
+                      info: dict, blocker: dict, delta,
+                      evidence_path: str, extra_lessons=None) -> dict:
+        """Self-improvement loop: patch the used/closest skill with
+        lessons + case-study reference. Reuses the agent finalize
+        patch when it already ran; respects auto-skill off."""
+        existing = (info or {}).get("self_improvement") or {}
+        if existing.get("line"):
+            return existing
+        agent = self._agent
+        if agent is not None and getattr(agent, "auto_skill", True) \
+                is False:
+            return {"line": "", "skipped": "auto-skill off"}
+        try:
+            from .hermes_report import skill_for_rows
+            from .skills import SkillLibrary, patch_skill_with_case_study
+            lessons = []
+            for row in rows or []:
+                if row.get("classification") == "confirmed" or \
+                        row.get("confidence") == "confirmed":
+                    lessons.append(
+                        f"confirmed: {row.get('title')} at "
+                        f"{row.get('endpoint')}")
+            lessons = lessons[:3]
+            if delta and delta.get("new_endpoints"):
+                lessons.append(
+                    "new surface since last session: "
+                    + ", ".join(delta["new_endpoints"][:6])
+                    + " — hunt the delta first")
+            lessons.append(f"blocker: {blocker.get('question')} "
+                           f"Needed: {blocker.get('needed')}")
+            lessons.extend(extra_lessons or [])
+            used = [e.get("name") for e in
+                    (info or {}).get("skills_used") or []
+                    if isinstance(e, dict) and e.get("name")]
+            skill_name = used[0] if used else (
+                "bug-bounty-recon" if kind == "Recon"
+                else skill_for_rows(rows))
+            host = (urlsplit(target if "://" in str(target)
+                             else "https://" + str(target)).hostname
+                    or "target")
+            library = getattr(agent, "skills", None) \
+                if agent is not None else None
+            if library is None:
+                library = SkillLibrary()
+            return patch_skill_with_case_study(
+                skill_name,
+                case_title=f"{host} {kind.lower()} "
+                           f"{time.strftime('%Y-%m-%d', time.gmtime())}",
+                lessons=lessons, target=target,
+                evidence_path=evidence_path, library=library)
+        except Exception as e:
+            return {"line": "Self-improvement review: could not patch "
+                            f"a skill ({type(e).__name__}: {e})",
+                    "error": str(e)}
+
+    def _finalize_hermes(self, *, kind: str, target: str, rows: list,
+                         info: dict, paths: dict, delta,
+                         prior_findings=None, revalidation=None,
+                         lessons_recalled: str = "",
+                         facts=None, extra_lessons=None,
+                         extra_evidence: str = "",
+                         on_event=None) -> dict:
+        """Build + write the Hermes final report (chat + evidence
+        file + Markdown report section). Returns the report dict."""
+        from .hermes_report import build_hermes_report, choose_blocker
+        evidence_path = self._hermes_evidence_path(paths, target)
+        blocker = choose_blocker(rows, info)
+        patched = self._self_improve(
+            kind=kind, target=target, rows=rows, info=info,
+            blocker=blocker, delta=delta,
+            evidence_path=evidence_path, extra_lessons=extra_lessons)
+        decisions = list(self.session.decisions or [])
+        for row in (info or {}).get("decisions") or []:
+            if row not in decisions:
+                decisions.append(row)
+        report = build_hermes_report(
+            kind=kind, target=target, findings=rows, info=info,
+            actions=list(self.stats.actions), facts=facts or [],
+            delta=delta, prior_findings=prior_findings,
+            revalidation=revalidation,
+            lessons_recalled=lessons_recalled,
+            evidence_path=evidence_path, report_paths=paths,
+            stats_line=self.stats.line(),
+            self_improvement_line=patched.get("line", ""),
+            decisions=decisions)
+        evidence_text = report["evidence_text"]
+        if extra_evidence:
+            evidence_text += "\n\n## Task detail\n\n" + extra_evidence
+        try:
+            path = Path(evidence_path).expanduser()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(evidence_text + "\n", encoding="utf-8")
+        except OSError:
+            pass
+        # Mirror into the Markdown report (replace prior Hermes
+        # section; never duplicate).
+        md = (paths or {}).get("markdown") or (paths or {}).get("md")
+        if md and Path(str(md)).is_file():
+            try:
+                text = Path(str(md)).read_text(encoding="utf-8",
+                                               errors="replace")
+                section = ("<!-- hermes-final-report -->\n"
+                           "## Final report (Hermes structure)\n\n"
+                           + report["evidence_text"]
+                           + "\n<!-- /hermes-final-report -->")
+                pattern = re.compile(
+                    r"<!-- hermes-final-report -->.*?"
+                    r"<!-- /hermes-final-report -->", re.DOTALL)
+                if pattern.search(text):
+                    text = pattern.sub(section, text, count=1)
+                else:
+                    text = text.rstrip("\n") + "\n\n" + section + "\n"
+                Path(str(md)).write_text(text, encoding="utf-8")
+            except OSError:
+                pass
+        report["evidence_path"] = evidence_path
+        report["self_improvement"] = patched
+        report["stats"] = self.stats.snapshot()
+        report["decisions"] = decisions
+        return report
+
+    def _maybe_continue(self, *, target: str, rows: list, info: dict,
+                        blocker: dict, stuck: bool, on_event):
+        """Self-directed continuation: when the blocker needs a human
+        (or the surface is stuck / frontier remains), decide the next
+        best runnable surface and DO it — unless the user said stop,
+        manual approval mode, or the continuation budget is spent.
+        Returns (facts, executed_bool)."""
+        from .decider import decide_next, user_said_stop
+        frontier = (info or {}).get("frontier") or {}
+        trigger = bool(blocker.get("human_only") or stuck
+                       or int(frontier.get("untested") or 0) > 0)
+        if not trigger:
+            return [], False
+        if self.approval_mode == "manual":
+            self._emit(on_event, {
+                "type": "narration",
+                "text": "Deciding: not auto-continuing because "
+                        "manual approval mode is on; the blocker "
+                        "and ask are in the final report."})
+            return [], False
+        tried = set(self._tried_actions)
+        surface = self.session.surface or {}
+        if surface.get("js_endpoints"):
+            tried.add("js_extract")
+        if surface.get("directories"):
+            tried.add("fuzz_dirs")
+        if surface.get("params"):
+            tried.add("param_discovery")
+        decision = decide_next({
+            "target": target, "findings": rows, "info": info,
+            "observations": self._observations(), "tried": tried,
+            "stuck_waves": 1 if stuck else 0, "blocker": blocker,
+            "user_said_stop": user_said_stop(self._current_text),
+            "continuations_done": self._continuations_done,
+            "max_continuations": self._max_continuations,
+            "budget_exhausted": bool((info or {}).get(
+                "budget_wrap_up")),
+        })
+        self._record_decision(decision, on_event)
+        if decision.action in ("stop", "report", "blocker"):
+            return [], False
+        if self._scope_allows(target) is False:
+            return [], False
+        args: dict = {"target": target, "approved": True}
+        if decision.action == "attack":
+            args = {"modules": [decision.module]
+                    if decision.module else []}
+        elif decision.action in ("js_extract", "param_discovery",
+                                 "fingerprint", "recon_sweep",
+                                 "fuzz_dirs", "browse"):
+            args = {"target": target, "url": target, "approved": True}
+        elif decision.action == "web_research":
+            args = {"query": f"{blocker.get('lead', '')[:80]} "
+                             f"exploitation technique"}
+        elif decision.action in ("pivot", "exploit", "retest",
+                                 "identity_diff", "playbook_next",
+                                 "collect_urls", "subdomain_enum",
+                                 "live_hosts"):
+            args = {"target": target, "approved": True}
+        else:
+            return [], False
+        self._continuations_done += 1
+        self._step(on_event, f"Self-directed pivot: {decision.label}",
+                   "running")
+        result = self._execute_tool(decision.action, args, on_event)
+        outcome = ("failed: " + str(result.get("error"))[:120]
+                   if result.get("error") else "done")
+        self._step(on_event, f"Self-directed pivot: {decision.label}",
+                   "failed" if result.get("error") else "completed",
+                   outcome)
+        fact = (f"Pivoted myself instead of stopping at the blocker: "
+                f"{decision.label} — {outcome}.")
+        return [fact], True
 
     def _tool_hunt(self, args: dict, on_event) -> dict:
         target = args.get("target") or self.session.target
@@ -3662,49 +3986,120 @@ class AgentChat:
                              "hunt refused; update the scope first",
                     "blocked": True}
         self.session.target = target
+        # Autonomous scope interpretation: vague order = exact host
+        # first; explicit scope always wins; deciding never widens.
+        try:
+            from .decider import decide_recon_order, decide_scope
+            scope, scope_decision = decide_scope(
+                self._current_text, target, self.session.scope)
+            if scope.get("decided"):
+                self.session.scope = scope
+                self._agent = self._executor = None
+            self._record_decision(scope_decision, on_event)
+            self._record_decision(
+                decide_recon_order(self._observations()), on_event)
+        except Exception:
+            pass
         if args.get("limits"):
             self.session.limits = {**(self.session.limits or {}),
                                    **args["limits"]}
         self._apply_limits()
         if args.get("resume"):
-            # Resume: skip endpoint+module pairs the dual graph already
-            # covers (existing agent flips the flag; a fresh one is
-            # built with it).
             self._agent_kwargs["resume"] = True
             if self._agent is not None:
                 self._agent.resume = True
         agent, _executor = self._ensure_agent(on_event)
         self._check_cancel()
-        # Prior-work recall FIRST (graph/report/snapshot diff +
-        # revalidation of prior confirmed findings), narrated before
-        # any new probing — don't re-tread June's surface blind.
         prior_text, prior_data = self._prior_work(target,
                                                   revalidate=True)
         self._emit(on_event, {"type": "narration", "text": prior_text})
         lessons = self._lessons_text(target)
+        if lessons:
+            self._emit(on_event, {"type": "narration",
+                                  "text": lessons.replace("\n", " "),
+                                  "label": "lessons"})
         self._emit(on_event, {"type": "thinking",
                               "text": f"hunting {target} — recon first, "
                                       "then attack what recon proves exists"})
         result = agent.run()
-        self._capture_snapshot(target, agent)
+        info = getattr(agent, "info", {}) or {}
         rows = self._findings_summary()
-        paths = (result or {}).get("paths") or {}
+        paths = dict((result or {}).get("paths") or {})
         self.session.last_report = paths
+        try:
+            self.stats.record_hunt_info(info, agent_key=id(agent))
+        except Exception:
+            pass
+        # Delta: agent finalize diff when present, else diff fresh
+        # artifacts BEFORE capturing the new snapshot.
+        delta = info.get("snapshot_delta")
+        if delta is None:
+            try:
+                from .snapshots import diff_snapshot, make_artifact
+                artifacts = self._fresh_artifacts(target)
+                endpoints = sorted(set(info.get("endpoints") or []))
+                if endpoints:
+                    artifacts.append(make_artifact(
+                        "inventory", "endpoints", endpoints=endpoints))
+                delta = diff_snapshot(target, artifacts)
+            except Exception:
+                delta = None
+        self._capture_snapshot(target, agent)
+        # Self-directed continuation: human blocker / stuck / frontier
+        # remaining → pivot myself to the next best surface.
+        from .hermes_report import choose_blocker
+        facts: list[str] = []
+        extra_lessons: list[str] = []
+        while True:
+            blocker = choose_blocker(rows, info)
+            stuck = not rows
+            new_facts, executed = self._maybe_continue(
+                target=target, rows=rows, info=info, blocker=blocker,
+                stuck=stuck, on_event=on_event)
+            if not executed:
+                break
+            facts.extend(new_facts)
+            extra_lessons.append(new_facts[0])
+            rows = self._findings_summary()
+            info = getattr(agent, "info", {}) or info
+            if self._continuations_done >= self._max_continuations:
+                break
         for row in rows:
             if row.get("confidence") == "confirmed":
                 self._record_lesson(
-                    f"confirmed: {row.get('title')} on "
+                    f"confirmed: {row.get('title')} at "
                     f"{row.get('endpoint')}", surface="hunt",
                     outcome="confirmed")
+        blocker = choose_blocker(rows, info)
+        self._record_lesson(
+            f"blocker on {target}: {blocker['question']} "
+            f"Needed: {blocker['needed']}",
+            surface="hunt", outcome="blocker")
+        report = self._finalize_hermes(
+            kind="Hunt", target=target, rows=rows, info=info,
+            paths=paths, delta=delta,
+            prior_findings=prior_data.get("prior_findings"),
+            revalidation=prior_data.get("revalidation"),
+            lessons_recalled=lessons,
+            facts=["Ran the full hunt (recon → enumerate → attack → "
+                   "pivot → chain → exploit → report) against "
+                   f"{target}."] + facts,
+            extra_lessons=extra_lessons, on_event=on_event)
+        paths = {**paths, "hermes": report["evidence_path"]}
+        self.session.last_report = paths
         return {"target": target, "findings": rows,
+                "text": report["text"], "hermes": report,
+                "blocker": report["blocker"],
+                "decisions": report["decisions"],
+                "stats": report["stats"],
+                "self_improvement": report["self_improvement"],
                 "prior_work": prior_data,
                 "lessons_recalled": lessons,
-                "budget": (agent.info.get("budget")
-                           if hasattr(agent, "info") else None),
+                "budget": info.get("budget"),
                 "count": len(rows),
-                "confirmed": sum(1 for r in rows
-                                 if r.get("confidence") == "confirmed"),
+                "confirmed": report["counts"]["confirmed"],
                 "paths": paths}
+
 
     # ---------------------------------------------------- source confinement
 
@@ -4171,6 +4566,7 @@ class AgentChat:
         schemas = self._tool_schemas()
         known_tools = {s["function"]["name"] for s in schemas}
         trace: list[str] = []
+        hermes_text = ""
         guard = GuardRail(mode=resolve_mode(), goal=text)
         stall = 0
         malformed_repaired: set[str] = set()
@@ -4255,6 +4651,10 @@ class AgentChat:
                             "not acceptable for a do-task.")})
                     continue
                 final = final or "(no reply)"
+                if hermes_text and "WHAT I DID" not in final:
+                    # The evidence-backed final report is the answer;
+                    # the model's summary must not replace it.
+                    final = hermes_text
                 self._emit(on_event, {"type": "stream", "text": final})
                 return AgentChatResult(final, intent="chat",
                                        data={"tool_trace": trace})
@@ -4312,6 +4712,9 @@ class AgentChat:
                 self._emit(on_event, {"type": "decision",
                                       "text": f"model chose tool: {name}"})
                 result = self._execute_tool(name, args, on_event)
+                if isinstance(result, dict) and result.get("text") and \
+                        "WHAT I DID" in str(result["text"]):
+                    hermes_text = str(result["text"])
                 wrapped = (f'<tool-output nonce="{nonce}" name="{name}">\n'
                            f'{summarize_tool_result(result, redact_fn=redact)}\n'
                            f'</tool-output>')
@@ -4607,6 +5010,7 @@ class AgentChat:
 
     def _handle_locked(self, text: str, on_event) -> AgentChatResult:
         self._cancel.clear()
+        self._current_text = text
         intent = parse_intent(text, self.session)
         # Task record: every work order starts a persistent task;
         # status/greeting/help/approve/deny never overwrite it.
@@ -4626,6 +5030,9 @@ class AgentChat:
                 intent.name == "chat" and has_task_content(text)):
             steps = [_plan_step_label(a) for a in
                      intent.args.get("actions") or []] or [intent.name]
+            self.stats.begin_task()
+            self._continuations_done = 0
+            self._tried_actions = set()
             self._task_start(text, steps)
             if intent.args.get("actions"):
                 self._task_update(actions=intent.args["actions"])
@@ -4900,8 +5307,11 @@ class AgentChat:
             brain = (getattr(self.llm, "model", "llm")
                      if self.llm and getattr(self.llm, "enabled", False)
                      else "deterministic (no LLM)")
+            _q = args.get("question") or "status"
+            _head = (self._decisions_text(_q) + "\n"
+                     if _q in ("why_decision", "why_stopped") else "")
             return AgentChatResult(
-                self._task_text(args.get("question") or "status")
+                _head + self._task_text(_q)
                 + f"\n**source:** {self.session.source_root or '—'} · "
                 f"**approvals:** {self.approval_label()} · "
                 f"**brain:** {brain} · **jobs:** {len(jobs)} · "
@@ -4955,14 +5365,9 @@ class AgentChat:
             if r.get("error"):
                 return AgentChatResult(f"⚠ {r['error']}", intent="hunt",
                                        ok=False, data=r)
-            paths = r.get("paths") or {}
-            tail = ("\n\nReports: " + ", ".join(
-                f"`{p}`" for p in paths.values())) if paths else ""
-            lessons = r.get("lessons_recalled") or ""
             return AgentChatResult(
-                (lessons + "\n\n" if lessons else "") +
-                f"Hunt complete on **{target}**.\n\n" +
-                self._summarize_findings(r.get("findings") or []) + tail,
+                r.get("text") or self._summarize_findings(
+                    r.get("findings") or []),
                 intent="hunt", data=r)
         if name in ("recon", "enumerate"):
             if args.get("scope"):
@@ -4980,9 +5385,16 @@ class AgentChat:
                     f"the pinned scope ({self._scope_text()}) — "
                     f"{name} refused.", intent=name, ok=False)
             r = self._execute_tool(name, {}, on_event)
-            return AgentChatResult(self._render_tool_result(name, r),
-                                   intent=name, ok=not r.get("error"),
-                                   data=r)
+            if r.get("error"):
+                return AgentChatResult(self._render_tool_result(name, r),
+                                       intent=name, ok=False, data=r)
+            body = self._render_tool_result(name, r)
+            report = self._recon_hermes(
+                name, self.session.target, r, body,
+                self._lessons_text(self.session.target), on_event)
+            return AgentChatResult(report["text"], intent=name,
+                                   ok=True,
+                                   data={**r, "hermes": report})
         if name == "attack":
             if args.get("target"):
                 self.session.target = args["target"]
@@ -5417,6 +5829,73 @@ class AgentChat:
             "Run `zeroday setup` to give me a brain for free-form chat.",
             intent="chat")
 
+    def _recon_hermes(self, name: str, target: str, r: dict,
+                      body: str, lessons: str, on_event) -> dict:
+        """Hermes final report for a recon/enumerate task, with
+        stuck-surface self-pivot before the report renders."""
+        surface = self.session.surface or {}
+        endpoints = list(surface.get("endpoints") or [])
+        info = {
+            "tech": surface.get("tech") or r.get("tech") or [],
+            "waf": r.get("waf") or [],
+            "endpoints": endpoints,
+            "surface": [{"path": p, "params": n} for p, n in
+                        (surface.get("params") or {}).items()],
+        }
+        if any("login" in str(e).lower() for e in endpoints):
+            info["auth_guidance"] = (
+                "Login found; hand me test credentials or a HAR — "
+                "auth-gated surface stays UNKNOWN until then.")
+        facts: list[str] = []
+        for ln in (body or "").splitlines():
+            ln = ln.strip().lstrip("- ").strip()
+            if ln and len(facts) < 6:
+                facts.append(ln[:260])
+        prior_confirmed = [row for row in self.session.last_findings
+                           or [] if isinstance(row, dict)
+                           and row.get("confidence") == "confirmed"]
+        if prior_confirmed:
+            facts.append(
+                f"{len(prior_confirmed)} prior confirmed finding(s) "
+                f"not revalidated in this recon task — see the last "
+                f"hunt report.")
+        # Stuck surface → pivot myself to a different surface.
+        progress = r.get("progress") or {}
+        assets = r.get("assets") or {}
+        stuck = bool(progress) and not any(progress.values()) or (
+            name in ("js_extract", "param_discovery", "collect_urls")
+            and not (r.get("endpoints") or r.get("urls")
+                     or assets.get("endpoints")))
+        extra_lessons: list[str] = []
+        if stuck:
+            from .hermes_report import choose_blocker
+            blocker = choose_blocker([], info)
+            new_facts, executed = self._maybe_continue(
+                target=target, rows=[], info=info, blocker=blocker,
+                stuck=True, on_event=on_event)
+            if executed:
+                facts.extend(new_facts)
+                extra_lessons.extend(new_facts)
+                surface = self.session.surface or {}
+                info["endpoints"] = list(surface.get("endpoints")
+                                         or endpoints)
+        # Delta vs last session, then capture this session as baseline.
+        delta = None
+        if target:
+            try:
+                from .snapshots import diff_snapshot
+                delta = diff_snapshot(target,
+                                      self._fresh_artifacts(target))
+            except Exception:
+                delta = None
+            self._capture_snapshot(target, self._agent)
+        report = self._finalize_hermes(
+            kind="Recon", target=target or "", rows=[], info=info,
+            paths={}, delta=delta, lessons_recalled=lessons,
+            facts=facts, extra_lessons=extra_lessons,
+            extra_evidence=body, on_event=on_event)
+        return report
+
     def _dispatch_recon(self, text, name, args, on_event) -> AgentChatResult:
         """One recon/playbook task: scope first, lessons recalled,
         approval gate for active non-loopback probing, live feed,
@@ -5443,9 +5922,17 @@ class AgentChat:
         r = self._execute_tool(tool_name, {**args, "approved": True},
                                on_event)
         body = r.get("text") or self._render_tool_result(tool_name, r)
-        return AgentChatResult(
-            "\n".join(notes + [body]) if notes else body,
-            intent=name, ok=not r.get("error"), data=r)
+        if r.get("error") or name in ("surface_show", "playbook",
+                                      "har_import"):
+            return AgentChatResult(
+                "\n".join(notes + [body]) if notes else body,
+                intent=name, ok=not r.get("error"), data=r)
+        lessons = notes[0] if notes and "Lessons recalled" in notes[0] \
+            else self._lessons_text(target)
+        report = self._recon_hermes(name, target or self.session.target,
+                                    r, body, lessons, on_event)
+        return AgentChatResult(report["text"], intent=name, ok=True,
+                               data={**r, "hermes": report})
 
     def _dispatch_hands(self, text, name, args, on_event) -> AgentChatResult:
         """One hands action: apply any scope statement first, gate,
@@ -5708,21 +6195,21 @@ class AgentChat:
             lines += [f"- {d}" for d in (r.get("diff") or [])[:6]]
             return "\n".join(lines)
         if name == "hunt":
+            if r.get("text"):
+                return r["text"]
             paths = r.get("paths") or {}
             tail = ("\n\nReports: " + ", ".join(
                 f"`{p}`" for p in paths.values())) if paths else ""
-            return (f"Hunt complete on **{r.get('target')}**.\n\n" +
+            return (f"Hunt done on **{r.get('target')}**.\n\n" +
                     self._summarize_findings(r.get("findings") or []) + tail)
         if name == "recon":
-            return (f"Recon done. **tech:** {r.get('tech') or '—'} · "
+            return (f"Recon: **tech:** {r.get('tech') or '—'} · "
                     f"**WAF:** {r.get('waf') or 'none seen'} · "
-                    f"**findings so far:** {r.get('findings_so_far', 0)}. "
-                    f"Say **enumerate** or **attack injection** next.")
+                    f"**findings so far:** {r.get('findings_so_far', 0)}.")
         if name == "enumerate":
             return (f"Enumerated **{len(r.get('endpoints') or [])} "
                     f"endpoint(s)**, {len(r.get('surface') or [])} input(s)"
-                    f"{' (authenticated)' if r.get('authenticated') else ''}. "
-                    f"Say **attack injection** or **hunt** for the full run.")
+                    f"{' (authenticated)' if r.get('authenticated') else ''}.")
         if name == "attack":
             new = r.get("new_findings") or []
             head = (f"Attack wave done ({', '.join(r.get('ran') or ['plan'])}"

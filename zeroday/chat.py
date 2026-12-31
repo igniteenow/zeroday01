@@ -115,8 +115,17 @@ _MOUSE_SEQ = re.compile(
 # only runs of 2+ fragments (or a string that is nothing but fragments)
 # are stripped here. Key-event leaks are handled in ChatBox._on_key.
 _TERM_SEQ = re.compile(
-    r"(?:\x1b)?\[20[01]~"                       # bracketed paste on/off
+    r"\x1b\[[0-9;:<=>?]*[ -/]*[@-~]"            # any real CSI (ESC present)
+    r"|(?:\x1b)?\[20[01]~"                       # bracketed paste on/off
     r"|(?:\x1b\[[ABCD]|\x1bO[ABCD])+"           # real CSI/SS3 arrows
+    # Kitty keyboard protocol + general CSI with ESC eaten (Ahmi photo
+    # 2026-12-31: '[107;;107u[100;;100u' typed into the composer).
+    # Param-CSI shape only: a ';'/':' separator or a private marker
+    # (<=>?) must be present, and the final is a letter/@/~ — never
+    # ']', so pasted code 'arr[0]' / '[1;2]' / '[A]' survives.
+    r"|\[[<=>?][0-9][0-9;:]*[ -/]*[@A-Za-z~]"   # [?25l [>4;1m [?1u
+    r"|\[\d+(?:[:;][0-9:;]*)+[ -/]*[@A-Za-z~]"  # [107;;107u [1;5A
+    r"|\[\d+u"                                  # kitty plain [97u
     r"|(?:\[[ABCD]){2,}"                       # leaked '[A[A[B' runs
     r"|(?:O[ABCD]){3,}")                       # leaked SS3 runs
 
@@ -126,8 +135,8 @@ def strip_mouse_sequences(text: str) -> str:
     Windows Terminal) leak into input as literal text like
     '[<35;112;31M' or '[A[A[B'. Mouse/scroll must never type into the
     composer. A lone '[A' in pasted code survives (see _TERM_SEQ)."""
-    text = _MOUSE_SEQ.sub("", text or "")
-    text = _TERM_SEQ.sub("", text)
+    text = _TERM_SEQ.sub("", text or "")
+    text = _MOUSE_SEQ.sub("", text)
     if re.fullmatch(r"(?:\[[ABCD]|O[ABCD])+", text.strip()):
         return ""
     return text
@@ -270,11 +279,20 @@ class ChatBox(TextArea):
         r"|\[M.{3}"                            # X10 mouse
         r"|\[20[01]~"                          # bracketed paste
         r"|\[\d{1,3}(?:;\d{1,3})*[ABCDHF~]"    # CSI keys [1;5A [5~ [H
-        r"|\[[ABCDHF]"                         # bare CSI arrow/home/end
+        # Kitty keyboard CSI-u + general CSI finals (ESC eaten):
+        # '[107;;107u' (key release), '[?25l', '[>4;1m', '[1;2P'.
+        # Requires a ';'/':' separator or private marker, final is a
+        # letter/@/~ (never ']'), so typed '[1;2]' and '[hello'
+        # still flush as literal code/text.
+        r"|\[[<=>?][0-9][0-9;:]*[ -/]*[@A-Za-z~]"
+        r"|\[\d+(?:[:;][0-9:;]*)+[ -/]*[@A-Za-z~]"
+        r"|\[\d+u"                            # kitty plain [97u
+        r"|\[[ABCDHFZ]"                        # bare CSI arrow/home/end/tab
         r"|\d{1,4};\d{1,5}[Mm]")               # bare fragment '7;20M'
     _SEQ_PREFIX = re.compile(
         r"\[<(\d*(;\d*){0,2})?"
-        r"|\[\d*(;\d*){0,2}"
+        r"|\[[<=>?][0-9;:]*[ -/]?"
+        r"|\[\d*(?:[:;][0-9:;]*)?[ -/]?"
         r"|\[M.{0,2}"
         r"|\["
         r"|\d+(;\d*)?")
@@ -354,11 +372,14 @@ class ChatBox(TextArea):
         buf, self._seq_buf = self._seq_buf, ""
         if not buf:
             return
-        if re.fullmatch(r"\[<\d.*|\[\d+;\d*|\d+;\d+", buf, re.DOTALL) and (
+        if re.fullmatch(r"\[<\d.*|\[\d+(?:[:;][0-9:;]*)+|\d+;\d+",
+                        buf, re.DOTALL) and (
                 re.match(r"\[<\d", buf)
+                # '[107;;107' — empty-param kitty shape is never code.
+                or re.fullmatch(r"\[\d+;;[0-9;]*", buf)
                 or time.monotonic() - self._last_mouse_at
                 <= self._STRAY_M_WINDOW_S + self._SEQ_TIMEOUT_S):
-            return  # truncated mouse report — never type it
+            return  # truncated mouse/kitty report — never type it
         # Bypass insert()'s strip: this is proven-literal typing.
         TextArea.insert(self, buf)
 
@@ -382,7 +403,7 @@ class ChatBox(TextArea):
         now = time.monotonic()
         if self._seq_buf:
             candidate = self._seq_buf + ch
-            if re.fullmatch(r"\[[ABCDHF]", candidate) and not (
+            if re.fullmatch(r"\[[ABCDHFZ]", candidate) and not (
                     self._seq_empty or now - self._seq_started_at
                     <= self._FRAG_WINDOW_S * 2):
                 # Slow-typed '[A' after real text is code, not a leak.

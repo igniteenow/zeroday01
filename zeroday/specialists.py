@@ -175,10 +175,9 @@ def run_specialists(tasks: dict[str, list], executor, *,
                    "proven_facts": tuple(proven_facts),
                    "surface": tuple(surface), "budget": budget}
         started = time.monotonic()
-        emit({"type": "agent", "agent": agent, "state": "running",
-              "objective": spec["objective"],
-              "text": f"Agent {agent}: {spec['verb']}… "
-                      f"({len(queue)} task(s); {spec['objective']})"})
+        # Start narration is emitted by run_specialists in canonical
+        # order (recon -> surface -> auth -> injection) before the
+        # pool starts; per-thread emits read out of order.
         for task in queue:
             if result.tasks_done + result.tasks_failed >= budget.max_steps \
                     or time.monotonic() - started > budget.max_time_s:
@@ -218,6 +217,16 @@ def run_specialists(tasks: dict[str, list], executor, *,
 
     started = time.monotonic()
     discovery = [a for a in SPECIALISTS if a != "validator"]
+    # Sequence the narration sensibly even though discovery runs in
+    # parallel: recon/surface first, validator last (after discovery
+    # merges). Labelled parallel so nobody reads it as serial order.
+    for agent in discovery:
+        spec = SPECIALISTS[agent]
+        emit({"type": "agent", "agent": agent, "state": "running",
+              "objective": spec["objective"],
+              "text": f"Agent {agent}: {spec['verb']}… "
+                      f"({len(tasks.get(agent) or [])} task(s); "
+                      f"{spec['objective']}) [parallel discovery]"})
     results: dict[str, AgentResult] = {}
     with ThreadPoolExecutor(max_workers=5,
                             thread_name_prefix="zeroday-agent") as pool:
@@ -234,7 +243,8 @@ def run_specialists(tasks: dict[str, list], executor, *,
     emit({"type": "agent", "agent": "validator", "state": "running",
           "objective": val_result.objective,
           "text": f"Agent validator: {SPECIALISTS['validator']['verb']}"
-                  f"… ({len(merged)} proposal(s) to confirm or kill)"})
+                  f"… ({len(merged)} proposal(s) to confirm or kill) "
+                  "[after discovery]"})
     summary: dict = {}
     if validator is not None:
         try:

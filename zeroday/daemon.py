@@ -170,6 +170,35 @@ class WatchDaemon:
                 diff["new_cves"] = new_cves
             if tech:
                 state["tech"] = tech
+            try:
+                from .decider import Decision as _Decision
+                if diff["counts"]["new"] or diff["endpoints_added"]:
+                    _dec = _Decision(
+                        action="hunt", label="hunt the new surface now",
+                        because=f"{diff['counts']['new']} new finding(s) "
+                                f"and {len(diff['endpoints_added'])} new "
+                                f"endpoint(s) since last cycle — fresh "
+                                f"surface outranks waiting",
+                        confidence=0.9, expected_value=8.0,
+                        kind="idle",
+                        guardrails=["only the authorized watch target",
+                                    "budgets cap every run"])
+                else:
+                    _dec = _Decision(
+                        action="stop", label="wait for the next cycle",
+                        because="nothing changed since last cycle; "
+                                "re-hunting identical surface wastes "
+                                "budget — drift/CVE checks stay armed",
+                        confidence=0.85, expected_value=2.0,
+                        alternatives=[{"label": "hunt again immediately",
+                                       "why": "no delta to hunt",
+                                       "ev": 1.0}],
+                        kind="idle",
+                        guardrails=["only the authorized watch target"])
+                state["last_decision"] = _dec.as_dict()
+                print(f"[watch] {_dec.narration()}")
+            except Exception:
+                pass
             state.update({
                 "cycles": cycle,
                 "findings": cur_sig,

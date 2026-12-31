@@ -215,7 +215,12 @@ class SkillLibrary:
         for d in self.skills_dirs:
             if not d.is_dir():
                 continue
-            for p in sorted(d.glob("*.md")):
+            # Flat skills first, then patched dir-layout skills
+            # (<name>/SKILL.md) so a self-improvement patch wins over
+            # the flat/builtin original of the same name.
+            paths = sorted(d.glob("*.md")) + \
+                sorted(d.glob("*/SKILL.md"))
+            for p in paths:
                 s = self._load_file(p)
                 if s is None:
                     continue
@@ -593,3 +598,216 @@ def _pivot_direction(tags: list[str]) -> str:
         moves.append("- Keep the per-sink token discipline: every URL-accepting parameter "
                      "gets its own token so callbacks attribute exactly.")
     return "\n".join(moves)
+
+
+# --------------------------------------------------------------------------- #
+# Self-improvement patching (Hermes loop): versioned append, never silent
+# --------------------------------------------------------------------------- #
+
+def case_studies(skill: Skill) -> list[str]:
+    """Case-study references recorded in a skill body
+    (``references/<case>.md``), in order, deduped."""
+    refs = re.findall(r"references/([A-Za-z0-9._-]+\.md)",
+                      skill.body or "")
+    out: list[str] = []
+    for ref in refs:
+        path = f"references/{ref}"
+        if path not in out:
+            out.append(path)
+    return out
+
+
+def _bump_patch_version(version: str) -> str:
+    parts = []
+    for piece in str(version or "1.0.0").split("."):
+        digits = re.match(r"\d+", piece)
+        parts.append(int(digits.group(0)) if digits else 0)
+    while len(parts) < 3:
+        parts.append(0)
+    parts[2] += 1
+    return ".".join(str(x) for x in parts[:3])
+
+
+def patch_skill_with_case_study(
+        name: str, *, case_title: str, lessons: list[str],
+        target: str = "", evidence_path: str = "",
+        library: SkillLibrary | None = None,
+        user_dir: str | None = None,
+        description: str = "", category: str = "recon",
+        tags: list[str] | None = None) -> dict:
+    """Patch a skill with what this hunt/task taught, Hermes-style.
+
+    Layout (user store only — a builtin skill file is never modified;
+    patching a builtin copies it into the user store first):
+
+        ~/.zeroday/skills/<name>/SKILL.md          (version bumped)
+        ~/.zeroday/skills/<name>/references/<case>.md
+        ~/.zeroday/skills/<name>/history.jsonl     (append-only)
+
+    The case file appends a dated section on repeat hunts; history
+    records every patch. Returns {skill, version, case_ref, paths,
+    line} where ``line`` is the one-line self-improvement review.
+    """
+    from datetime import datetime, timezone
+    from urllib.parse import urlsplit
+
+    from .findings import redact_text, redact_url
+
+    skill_name = _slug(name)
+    if user_dir:
+        root = Path(user_dir).expanduser()
+    elif library is not None and library.skills_dirs:
+        root = library.skills_dirs[-1]
+    else:
+        root = Path.home() / ".zeroday" / "skills"
+    skill_dir = root / skill_name
+    # Confinement: the patch may only ever write inside the user store.
+    if Path(skill_dir).resolve().parent != Path(root).resolve() \
+            and root.exists():
+        raise ValueError(f"skill name escapes user store: {name!r}")
+
+    existing = library.get(skill_name) if library is not None else None
+    if existing is None:
+        # Load whatever exists (patched dir, flat user, builtin)
+        # without touching it.
+        probe = SkillLibrary(
+            skills_dirs=[str(root)] if user_dir else None,
+            state_dir=str(root.parent))
+        existing = probe.get(skill_name)
+        if library is None:
+            library = probe
+    if existing is not None:
+        skill = Skill(
+            name=skill_name, description=existing.description,
+            body=existing.body, tags=list(existing.tags),
+            category=existing.category, author=existing.author,
+            created_by=existing.created_by,
+            version=_bump_patch_version(existing.version),
+            triggers=list(existing.triggers),
+            modules=list(existing.modules), tools=list(existing.tools),
+            success_criteria=list(existing.success_criteria),
+            requires=list(existing.requires),
+            grants=list(existing.grants))
+    else:
+        skill = Skill(
+            name=skill_name,
+            description=(description or
+                         "Recon-first hunting: map surface, rank "
+                         "hypotheses by expected value, prove or "
+                         "leave UNKNOWN.")[:120],
+            body=(
+                f"# {skill_name}\n\n"
+                "## When to use\n\nAt hunt/recon start on a target "
+                "whose surface is not fully mapped.\n\n"
+                "## Procedure\n\n"
+                "1. Recall prior lessons/case studies for this "
+                "target/tech before probing.\n"
+                "2. Diff against the last snapshot; hunt fresh "
+                "surface first.\n"
+                "3. Rank hypotheses by expected value; assign "
+                "specialists; pivot when a surface is stuck.\n"
+                "4. Confirmed means proof + negative control; leads "
+                "stay leads; untested stays UNKNOWN.\n\n"
+                "## Pitfalls\n\n- Re-treading last session's surface "
+                "while the delta sits untested.\n"
+                "- Claiming clean from absence of proof.\n\n"
+                "## Verification\n\n- Every confirmed finding "
+                "replays; the delta and blocker are in the final "
+                "report.\n"),
+            tags=tags or ["recon", "methodology"],
+            category=category, created_by="agent", version="1.0.0")
+
+    case_slug = _slug(case_title)[:64] or "case"
+    case_ref = f"references/{case_slug}.md"
+    clean_lessons = []
+    for lesson in lessons or []:
+        text = redact_text(_untrusted_fragment(str(lesson))).strip()
+        text = " ".join(text.split())[:400]
+        if text and text not in clean_lessons:
+            clean_lessons.append(text)
+    if not clean_lessons:
+        clean_lessons = ["No confirmed proof this run; untested "
+                         "surface remains UNKNOWN, never safe."]
+    host = (urlsplit(target).hostname or "") if target else ""
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    # Skill body: case-study index (append-only, deduped).
+    body = skill.body.rstrip("\n")
+    if "## Case studies" not in body:
+        body += ("\n\n## Case studies (self-improvement)\n\n"
+                 "Patched from real hunts; read the latest case "
+                 "before re-hunting this surface.\n")
+    if case_ref not in body:
+        body += f"\n- [{case_slug}]({case_ref}) — {stamp}" + \
+            (f" · {host}" if host else "")
+    skill.body = body + "\n"
+
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    (skill_dir / "references").mkdir(parents=True, exist_ok=True)
+    skill_path = skill_dir / "SKILL.md"
+    skill_path.write_text(skill.to_markdown(), encoding="utf-8",
+                          newline="")
+    skill.path = str(skill_path)
+
+    case_path = skill_dir / "references" / f"{case_slug}.md"
+    section = [f"\n## {stamp}" + (f" — {host}" if host else ""), ""]
+    section.append(f"Case: {redact_text(str(case_title))[:200]}")
+    if target:
+        section.append(f"Target: {redact_url(str(target))}")
+    if evidence_path:
+        section.append(f"Evidence: `{evidence_path}`")
+    section.append("")
+    section.append("Lessons:")
+    section.extend(f"- {lesson}" for lesson in clean_lessons)
+    section.append("")
+    if case_path.is_file():
+        with case_path.open("a", encoding="utf-8") as fh:
+            fh.write("\n".join(section))
+    else:
+        case_path.write_text(
+            f"# Case study: {redact_text(str(case_title))[:160]}\n"
+            + "\n".join(section), encoding="utf-8")
+
+    history_path = skill_dir / "history.jsonl"
+    with history_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "ts": time.time(), "date": stamp,
+            "version": skill.version, "case_ref": case_ref,
+            "host": host, "lessons": clean_lessons,
+        }) + "\n")
+
+    if library is not None:
+        # Keep the live library honest: the patched skill is what the
+        # next hunt loads (triggers/modules preserved from builtin).
+        skill.use_count = existing.use_count if existing else 0
+        library._skills[skill_name] = skill
+    return {
+        "skill": skill_name, "version": skill.version,
+        "case_ref": case_ref, "skill_path": str(skill_path),
+        "case_path": str(case_path),
+        "history_path": str(history_path),
+        "lessons": clean_lessons,
+        "line": (f"Self-improvement review: Skill '{skill_name}' "
+                 f"patched ({case_ref})"),
+    }
+
+
+def recalled_case_lesson(skill: Skill) -> str:
+    """Latest lesson from a patched skill's newest case study, for
+    visible reuse at the next hunt start. '' when none."""
+    refs = case_studies(skill)
+    if not refs or not skill.path:
+        return ""
+    base = Path(skill.path).parent
+    for ref in reversed(refs):
+        try:
+            text = (base / ref).read_text(encoding="utf-8",
+                                          errors="replace")
+        except OSError:
+            continue
+        lessons = [ln.strip()[2:].strip()
+                   for ln in text.splitlines()
+                   if ln.strip().startswith("- ")]
+        if lessons:
+            return f"{ref}: {lessons[-1]}"[:300]
+    return ""

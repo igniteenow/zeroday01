@@ -566,10 +566,32 @@ class Deck(ScrollFollow, App):
                     f"ctrl+c stop[/]")
         else:
             state = "hunting" if self.state == "hunting" else "ready"
+            stats_seg = ""
+            try:
+                stats = getattr(self._agent_chat, "stats", None)
+                snap = stats.snapshot() if stats is not None else {}
+                bits = []
+                if snap.get("files_edited"):
+                    bits.append(f"edited {snap['files_edited']}")
+                if snap.get("files_read"):
+                    bits.append(f"read {snap['files_read']}")
+                if snap.get("skills_loaded"):
+                    bits.append(f"skills {snap['skills_loaded']}")
+                if snap.get("commands_run"):
+                    bits.append(f"ran {snap['commands_run']} cmds")
+                if snap.get("web_searches"):
+                    bits.append(f"web {snap['web_searches']}")
+                if snap.get("requests") is not None:
+                    bits.append(f"{snap['requests']:,} req")
+                if bits:
+                    stats_seg = " · " + " · ".join(bits)
+            except Exception:
+                stats_seg = ""
             text = (f"[{STATUS_GOOD}]● {state}[/] [{MUTED}]· "
                     f"{self._brain_label()} · ctx [{bar}] {pct}% · "
                     f"~{tokens:,} tok · {_esc(self._cwd_branch())} · "
-                    f"◆ approvals — {self._approvals_label()} | "
+                    f"◆ approvals — {self._approvals_label()}"
+                    f"{stats_seg} | "
                     f"enter send · tab queue · F2 activity · "
                     f"ctrl+c stop · /help[/]")
         if not self._follow_tail and self._new_steps:

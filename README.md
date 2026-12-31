@@ -219,6 +219,64 @@ in its JS bundle, like a modern single-page app:
 # Terminal 2 chat:  hunt http://127.0.0.1:5002
 ```
 
+### Step 6b — Just say "hunt it": it decides, then reports Hermes-style
+
+You do not have to drive it step by step. A vague order is enough:
+
+```
+❯ hunt https://your-authorized-target.example
+```
+
+**It decides itself** — and says each decision out loud as
+`Deciding: X because Y (confidence …, EV …); skipping Z because …`:
+
+- **Scope**: a bare domain starts **exact-host first**. Deciding never
+  widens authorization; to include subdomains say so explicitly
+  (e.g. `scope: include subdomains` / pin the scope first).
+- **Recon order, specialists, hypotheses**: ordered by expected value
+  (impact × confidence ÷ cost) from what recon actually proved;
+  recon/surface narration comes before the validator/chainer, and
+  parallel specialist work is labelled `[parallel …]`.
+- **Pivot/stop**: when a surface is stuck it pivots itself; when the
+  blocker truly needs a human (a second account, a token, scope) it
+  says so — then pivots to the next-best surface that needs no human
+  instead of stopping, unless you said `then stop`.
+- **Slow external tools** (nmap/whatweb/nuclei/ffuf) have hard caps
+  (60/45/120/90s) inside one 180s budget, heartbeat narration naming
+  the tool + elapsed time, and an explicit
+  `Deciding: abandoning nuclei after 120s …` line — never a silent
+  freeze. Override with `ZERODAY_TOOL_TIMEOUT` /
+  `ZERODAY_TOOLCHAIN_BUDGET` (seconds).
+- Ask `❯ why did you do that` or `❯ why did you stop` anytime —
+  answered from the decision log (also in Activity/trace/graph).
+
+**The final report is Hermes-structured**, in chat and in the
+evidence file (`*.hermes.md` beside the Markdown report):
+
+```
+Hunt done. Here's the state, tight and evidence-backed.
+WHAT I DID
+CONFIRMED (live, right now)   ← numbered, stable IDs + dates, proof only
+NEW SINCE LAST SESSION        ← real snapshot delta (or honest
+                                 "first session — no delta")
+THE ONE BLOCKER               ← highest-value untested lead, the exact
+                                 question, and what's needed
+Full evidence + delta: `…hermes.md`
+One ask: (a) …, or (b) …?
+Self-improvement review: Skill '<name>' patched (references/<case>.md)
+Session: edited 1 file · read 3 skills · ran 38 commands · … requests
+```
+
+Leads/hardening are **aggregated counts only** — never a flood, and
+never called vulnerabilities until proven. The `Session:` line counts
+only work that actually ran (unknown categories are omitted, never
+invented). After each hunt the agent patches its own skill notes with
+the lessons + a case-study reference under
+`~/.zeroday/skills/<name>/` (`SKILL.md` version-bumped,
+`references/<case>.md`, append-only `history.jsonl` — builtin skills
+are never overwritten), and the next hunt visibly recalls that lesson
+before probing.
+
 ### Step 7 — Point it at code and other work
 
 Same chat box, plain English:

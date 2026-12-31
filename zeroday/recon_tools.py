@@ -33,7 +33,11 @@ from urllib.parse import urlsplit
 
 import requests
 
-TIMEOUT = 180
+# Hard cap per external recon tool: was 180s (nmap 240s),
+# sequential tools could freeze a hunt silently for
+# minutes (Ahmi photo 2026-12-31, 484s). 60s + stage
+# narration in agent._osint_sweep bounds the silence.
+TIMEOUT = 60
 HTTP_TIMEOUT = 15
 
 # Common service ports worth a quick connect scan when no fast scanner exists.
@@ -236,7 +240,7 @@ def run_nmap(host: str, ports: list[int] | None = None) -> list[int]:
     else:
         argv += ["--top-ports", "100"]
     argv += [host]
-    code, out = _run(argv, timeout=240)
+    code, out = _run(argv, timeout=60)
     found: list[int] = []
     if code == 0:
         for line in out.splitlines():

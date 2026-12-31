@@ -162,7 +162,7 @@ def test_hunt_loopback_no_approval_and_followups():
     ctl = make_ctl()
     r = ctl.handle("hey, hunt http://127.0.0.1:5001")
     assert r.ok and r.intent == "hunt"
-    assert "1 confirmed vuln" in r.text and "SQLi in login" in r.text
+    assert "CONFIRMED (live, right now)" in r.text and "SQLi in login" in r.text
     assert ctl.session.target == "http://127.0.0.1:5001"
     # Follow-ups use session state.
     r = ctl.handle("summarize findings")
@@ -212,7 +212,7 @@ def test_non_loopback_hunt_requires_approval_then_runs():
     assert r.needs_approval and r.approval.action == "hunt"
     assert ctl.pending_approval is not None
     r = ctl.handle("yes")
-    assert r.ok and "Hunt complete" in r.text
+    assert r.ok and "Hunt done. Here's the state" in r.text
     assert ctl.pending_approval is None
 
 
@@ -559,6 +559,6 @@ def test_deck_agent_chat_approval_flow():
             box.text = "yes"
             await pilot.press("enter")
             await _pump(pilot)
-            assert "Hunt complete" in _text(app)
+            assert "Hunt done" in _text(app)
             assert app._busy is False
     _run(go())

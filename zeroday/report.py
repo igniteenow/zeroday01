@@ -291,6 +291,12 @@ def to_markdown(findings: list[Finding], info: dict, target: str) -> str:
         + "".join(f"| {k} | {v} |\n" for k, v in s.items()
                   if not k.startswith("_"))
     )
+    hermes = info.get("hermes_report") or {}
+    if hermes.get("text"):
+        lines.append("\n<!-- hermes-final-report -->\n"
+                     "## Final report (Hermes structure)\n\n"
+                     + hermes["text"] + "\n"
+                     "<!-- /hermes-final-report -->")
     if info.get("executive_summary"):
         from .findings import redact_text as _rt
         lines.append("\n## Executive summary\n\n" + _rt(info["executive_summary"]))
