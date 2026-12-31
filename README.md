@@ -1496,6 +1496,34 @@ machine-dependent, recall/FP are not.
 - Scope ledger (`--scope`) is recorded in the report; the audit trail makes every
   request attributable.
 
+## zeroday vs ARTEX (sourced comparison)
+
+Full aspect-by-aspect scorecard with evidence for both sides:
+[`SCORECARD.md`](SCORECARD.md). Summary — **11 wins, 9 loses, 10 ties
+(win-or-tie 21/30 = 70.0%)**, scored from a source-level read of
+`github.com/BaaRai/ARTEX` @ `main` (v0.7.2+; see
+`docs/research/artex-architecture.md`) against this repo's measured
+numbers. No ARTEX run was executed: ARTEX ships a Juice Shop harness
+but publishes no Juice/precision results ("judge precision and gates
+are unmeasured" in its docs), while zeroday's are in
+[`BENCHMARKS.md`](BENCHMARKS.md) (Juice 89/118 proven, 65/118
+app-confirmed, audited precision 68/68, benign 0 confirmed).
+
+Where zeroday is ahead: measured precision + published benchmarks,
+deterministic no-LLM mode ($0), install footprint (Python + SQLite vs
+Go/Next.js/PostgreSQL/containers), evidence replay/retest lifecycle,
+identity-diff authz proof, built-in OAST canary, client reporting +
+tracker exports, scope gate on actual command/request egress, secrets
+hygiene for agent-run commands, chat TUI.
+
+Where ARTEX is ahead (named loses): planner sophistication
+(event-driven, todos, steer/kill), coverage-frontier termination gate,
+dual-graph richness, skills library (18 vs 4), argv-level intercept
+rules, sandbox egress-allowlist network enforcement, MITM proxy
+maturity (hash-addressed evidence, offline verify), capability
+ledger, cross-worker trace search. Closing those is future work, not
+a claim made here.
+
 ## Hardening (Phase 13)
 
 - **Sandbox** (`zeroday/sandbox.py`): shell/tool creation as above;
