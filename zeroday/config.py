@@ -18,6 +18,10 @@ Config file (``~/.zeroday/config.json``)::
       "model": "",
       "base_url": "",
       "api_key": "",          // written with 0600 perms; env vars always win
+      "api_key_env": "",      // PREFERRED: name of an env var holding the
+                              // key (e.g. "DEEPSEEK_API_KEY") — the secret
+                              // itself never lands on disk. In the wizard,
+                              // answer the key prompt with env:NAME.
       "created_at": 1798000000.0
     }
 
@@ -111,6 +115,7 @@ def load_config() -> dict:
         "model": "",
         "base_url": "",
         "api_key": "",
+        "api_key_env": "",
         "created_at": None,
         # Identity-diff refs: {"userA": {"cookie_env": "MY_COOKIE",
         # "markers": [...], "role": "user"}} — env var NAMES only,
@@ -128,9 +133,44 @@ def load_config() -> dict:
     return cfg
 
 
+_ENV_REF_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def resolve_api_key(cfg: dict) -> str:
+    """The configured key: env-ref wins, then stored value.
+
+    ``api_key_env`` names an environment variable; only the *name* is
+    persisted. A stored ``api_key`` of the form ``env:NAME`` is treated
+    the same way (and normalized on save), so a secret value is never
+    required on disk. Plaintext storage remains available for
+    convenience — owner-only file (0600 in a 0700 dir) — but it is not
+    encryption at rest; see SECURITY.md.
+    """
+    import os
+    name = str(cfg.get("api_key_env") or "").strip()
+    stored = str(cfg.get("api_key") or "").strip()
+    if not name and stored.startswith("env:"):
+        name = stored[4:].strip()
+        stored = ""
+    if name and _ENV_REF_RE.match(name):
+        return os.environ.get(name, "") or stored
+    return stored
+
+
 def save_config(cfg: dict) -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        import os
+        os.chmod(CONFIG_DIR, 0o700)
+    except OSError:
+        pass
     cfg = dict(cfg, version=CONFIG_VERSION)
+    # Normalize env:NAME key answers into a reference — the resolved
+    # secret is never written back to disk.
+    stored = str(cfg.get("api_key") or "").strip()
+    if stored.startswith("env:") and _ENV_REF_RE.match(stored[4:].strip()):
+        cfg["api_key_env"] = stored[4:].strip()
+        cfg["api_key"] = ""
     CONFIG_PATH.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
     try:
         # The config can hold an API key — keep it owner-only on POSIX.
@@ -294,7 +334,8 @@ def run_first_run_wizard() -> dict:
             print(f"  -> {hint}.")
         else:
             api_key = _ask_secret(
-                f"API key ({hint}; stored in {CONFIG_PATH}, env vars override)",
+                f"API key ({hint}; stored in {CONFIG_PATH}, env vars override; "
+                f"or answer env:NAME to store only a reference)",
                 keep_existing=bool(prev_key))
             if not api_key:
                 api_key = prev_key
@@ -314,6 +355,7 @@ def run_first_run_wizard() -> dict:
         "model": model,
         "base_url": base_url,
         "api_key": api_key,
+        "api_key_env": prev.get("api_key_env") or "",
         "created_at": prev.get("created_at") or time.time(),
         "identities": prev.get("identities") or {},
     }
@@ -343,7 +385,7 @@ def apply_llm_config(cfg: dict) -> None:
         os.environ.setdefault("PENTEST_LLM_MODEL", cfg["model"])
     if cfg.get("base_url"):
         os.environ.setdefault("PENTEST_LLM_BASE_URL", cfg["base_url"])
-    key = cfg.get("api_key") or ""
+    key = resolve_api_key(cfg)
     if key:
         # Generic var first (accepted by every OpenAI-compatible preset),
         # then the provider's canonical var (covers anthropic, whose preset

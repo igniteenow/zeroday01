@@ -48,6 +48,20 @@ from .toolchain import collect as collect_toolchain
 from .waf import detect_waf
 
 
+def _feed_detail(findings) -> str:
+    """Feed wording: confirmed/lead/hardening counted separately —
+    a module that produced only leads must not read as 'N findings'
+    next to confirmed vulnerabilities."""
+    from .validation import classify
+    counts = {"confirmed": 0, "lead": 0, "hardening": 0}
+    for f in findings or []:
+        cls = getattr(f, "classification", None) or classify(f)
+        counts[cls if cls in counts else "lead"] += 1
+    parts = [f"{counts[k]} {k}" for k in
+             ("confirmed", "lead", "hardening") if counts[k]]
+    return "finding(s): " + ", ".join(parts) if parts else "no findings"
+
+
 def _is_ip(host: str) -> bool:
     """True for a dotted-quad IPv4 (and rough IPv6) literal — not a domain."""
     import re as _re
@@ -970,7 +984,24 @@ class PentestAgent:
             eps, surf = order_surface_untested_first(
                 ctx.endpoints, ctx.surface, covered)
             if getattr(self, "resume", False) and paths:
-                keep = set(untested_paths_for(name, paths, covered))
+                # Module-run truth first: a module that completed against
+                # a surface covering today's paths is skipped outright
+                # (coverage cells alone almost never cover every path,
+                # which is why wave 1 used to rerun in full). New paths
+                # narrow the rerun to just the new surface.
+                keep = None
+                if graph is not None:
+                    try:
+                        prior = graph.module_run(
+                            self.target, name, label=label,
+                            authenticated=bool(getattr(
+                                self.session, "authenticated", False)))
+                    except Exception:
+                        prior = None
+                    if prior and prior.get("status") == "done":
+                        keep = set(paths) - set(prior.get("surface") or [])
+                if keep is None:
+                    keep = set(untested_paths_for(name, paths, covered))
                 if not keep:
                     skipped_resume.add(name)
                     continue
@@ -1045,7 +1076,7 @@ class PentestAgent:
                         "state": "failed" if err and not findings else "completed",
                         "index": idx, "total": total, "duration_s": round(dur, 2),
                         "detail": (err[:120] if err and not findings else
-                                   f"{len(findings)} finding(s)" if findings
+                                   _feed_detail(findings) if findings
                                    else "no findings — not proof of safety")})
             n = len(findings)
             collected.extend(findings)
@@ -1060,9 +1091,11 @@ class PentestAgent:
                     f.tags.append(f"module:{name}")
             sev = sum(1 for f in findings if f.severity in ("critical", "high"))
             if n:
-                print(f"    [{label}] {name}: {n} finding(s) ({sev} high/critical)")
+                print(f"    [{label}] {name}: {_feed_detail(findings)} "
+                      f"({sev} high/critical)")
             else:
-                print(f"    [{label}] {name}: no findings")
+                print(f"    [{label}] {name}: no findings — "
+                      f"not proof of safety")
             # Dual graph coverage: a cell exists only where this module
             # actually sent requests during its run (wire transcript
             # delta ∩ dispatched surface) — never "module ran, so every
@@ -1094,6 +1127,12 @@ class PentestAgent:
                             1 for f in _findings
                             if normalize_path(f.endpoint) == _p))
                 g.commit()
+                g.record_module_run(
+                    self.target, _name, paths, label=label,
+                    authenticated=bool(getattr(
+                        self.session, "authenticated", False)),
+                    status="stalled" if _status == "stalled" else "done",
+                    findings=len(_findings), hunt_id=self.hunt_id)
                 g.record_intent(
                     f"attack module {_name}",
                     anchor=f"host:{urlsplit(self.target).hostname or ''}",

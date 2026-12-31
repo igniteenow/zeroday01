@@ -105,6 +105,18 @@ CREATE INDEX IF NOT EXISTS idx_edges_src ON asset_edges(src);
 CREATE INDEX IF NOT EXISTS idx_explore_kind ON exploration(kind, hunt_id);
 CREATE INDEX IF NOT EXISTS idx_explore_anchor ON exploration(anchor);
 CREATE INDEX IF NOT EXISTS idx_coverage_host ON coverage_cells(host, module);
+CREATE TABLE IF NOT EXISTS module_runs (
+    host        TEXT NOT NULL,
+    module      TEXT NOT NULL,
+    label       TEXT NOT NULL DEFAULT 'attack',
+    surface     TEXT NOT NULL DEFAULT '[]',  -- JSON sorted dispatched paths
+    authenticated INTEGER NOT NULL DEFAULT 0,
+    status      TEXT NOT NULL DEFAULT 'done', -- done|stalled
+    findings    INTEGER NOT NULL DEFAULT 0,
+    hunt_id     TEXT,
+    updated_at  REAL NOT NULL,
+    PRIMARY KEY (host, module, label, authenticated)
+);
 """
 
 
@@ -509,6 +521,57 @@ class DualGraph:
                 "SELECT endpoint, module FROM coverage_cells "
                 "WHERE status='tested'").fetchall()
         return {(r["endpoint"], r["module"]) for r in rows}
+
+    # ------------------------------------------------------- module runs
+    # Resume truth: coverage cells only exist where a module actually
+    # sent requests to dispatched paths, so "every path covered" almost
+    # never holds and wave 1 reran in full (Juice resume: 450s vs 281s
+    # fresh). A module-run record proves the module completed against a
+    # specific dispatched surface; --resume skips it when the current
+    # surface is a subset, and narrows to new paths otherwise.
+
+    def record_module_run(self, target: str, module: str, paths, *,
+                          label: str = "attack", authenticated: bool = False,
+                          status: str = "done", findings: int = 0,
+                          hunt_id: str | None = None) -> None:
+        host = host_of(target)
+        surface = sorted({normalize_path(p) for p in (paths or [])})
+        # Merge with any prior surface: coverage only grows.
+        prior = self.module_run(target, module, label=label,
+                                authenticated=authenticated)
+        if prior and status == "done":
+            surface = sorted(set(surface) | set(prior["surface"]))
+        self._conn.execute(
+            "INSERT INTO module_runs (host, module, label, surface, "
+            "authenticated, status, findings, hunt_id, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(host, module, label, authenticated) DO UPDATE SET "
+            "surface=excluded.surface, status=excluded.status, "
+            "findings=excluded.findings, hunt_id=excluded.hunt_id, "
+            "updated_at=excluded.updated_at",
+            (host, module, label, json.dumps(surface),
+             1 if authenticated else 0, status, int(findings or 0),
+             hunt_id, time.time()))
+        self._conn.commit()
+
+    def module_run(self, target: str, module: str, *,
+                   label: str = "attack",
+                   authenticated: bool = False) -> dict | None:
+        row = self._conn.execute(
+            "SELECT surface, status, findings, hunt_id, updated_at "
+            "FROM module_runs WHERE host=? AND module=? AND label=? "
+            "AND authenticated=?",
+            (host_of(target), module, label,
+             1 if authenticated else 0)).fetchone()
+        if not row:
+            return None
+        try:
+            surface = json.loads(row["surface"] or "[]")
+        except ValueError:
+            surface = []
+        return {"surface": surface, "status": row["status"],
+                "findings": row["findings"], "hunt_id": row["hunt_id"],
+                "updated_at": row["updated_at"]}
 
     def coverage(self, target: str | None = None,
                  modules: list[str] | None = None) -> dict:

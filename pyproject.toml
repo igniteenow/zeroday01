@@ -5,9 +5,9 @@ description = "Fully autonomous end-to-end web application pentest agent: recon,
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "requests>=2.31,<3",
-    "beautifulsoup4>=4.12,<5",
-    "PyYAML>=6.0,<7",
+    "requests>=2.32.4,<3",  # floor past CVE-2024-35195
+    "beautifulsoup4>=4.12.3,<5",
+    "PyYAML>=6.0.2,<7",
     "textual>=1.0,<9",
 ]
 
@@ -18,10 +18,10 @@ Issues = "https://github.com/igniteenow/zeroday01/issues"
 
 [project.optional-dependencies]
 test = [
-    "pytest>=8,<9",
+    "pytest>=8.3.4,<9",
 ]
 browser = [
-    "playwright>=1.40,<2",
+    "playwright>=1.49.1,<2",  # floor past CVE-2025-59288 (SSL verify)
 ]
 
 [project.scripts]
@@ -34,3 +34,14 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["zeroday"]
+
+# Transitive floors past known-vulnerable releases (Dependabot): these
+# constrain resolution without becoming direct dependencies.
+[tool.uv]
+constraint-dependencies = [
+    "urllib3>=2.2.2",          # CVE-2024-37891
+    "certifi>=2024.7.4",       # CVE-2024-39689
+    "idna>=3.7",               # CVE-2024-3651
+    "charset-normalizer>=3.4.0",
+    "soupsieve>=2.6",
+]

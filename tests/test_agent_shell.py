@@ -82,16 +82,13 @@ def test_run_command_is_cross_platform():
     assert any(c["command"] == "echo robo-canary" for c in executor.command_history)
 
 
-def test_run_command_timeout_is_handled(monkeypatch):
-    import subprocess
+def test_run_command_timeout_is_handled():
+    import sys
 
     executor = ToolExecutor(PentestAgent("http://127.0.0.1:1", use_toolchain=False, enable_browser=False))
-
-    def boom(*a, **k):
-        raise subprocess.TimeoutExpired(cmd="x", timeout=1)
-
-    monkeypatch.setattr("zeroday.agent_shell.subprocess.run", boom)
-    result = json.loads(executor.call("run_command", {"command": "anything"}))
+    cmd = f'{sys.executable} -c "import time;time.sleep(30)"'
+    result = json.loads(executor.call(
+        "run_command", {"command": cmd, "timeout": 1}))
     assert result["exit"] == -1
     assert "timed out" in result["error"]
 

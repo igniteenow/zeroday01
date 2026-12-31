@@ -16,6 +16,7 @@ import json
 import os
 import shutil
 import subprocess
+from .sandbox import scrub_env
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from typing import Callable
@@ -62,7 +63,8 @@ def run_adapter(
     except Exception:
         return []
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                       env=scrub_env())
     except Exception:  # FileNotFoundError, TimeoutExpired, OSError
         return []
     stdout = p.stdout or ""

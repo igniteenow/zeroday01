@@ -122,7 +122,7 @@ def tools_present(monkeypatch):
 
 
 def fake_run_factory(stdout="", stderr="", returncode=0):
-    def fake_run(argv, capture_output=True, text=True, timeout=None):
+    def fake_run(argv, capture_output=True, text=True, timeout=None, **kwargs):
         return FakeProc(stdout, stderr, returncode)
     return fake_run
 
@@ -265,7 +265,7 @@ def test_nuclei_parse(tools_present, tmp_path):
 def test_ffuf_parse_from_output_file(tools_present, tmp_path):
     (tmp_path / "ffuf.json").write_text(json.dumps(FFUF_JSON))
 
-    def fake_run(argv, capture_output=True, text=True, timeout=None):
+    def fake_run(argv, capture_output=True, text=True, timeout=None, **kwargs):
         assert "-o" in argv
         assert any(a.endswith("ffuf.json") for a in argv)
         assert any(a.endswith("/FUZZ") for a in argv)

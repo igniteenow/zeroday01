@@ -56,6 +56,27 @@ _SECRET_TEXT_PATTERNS = [
                 r"[^\"']+([\"'])"), r"\1" + REDACTED + r"\2"),
     (re.compile(r"(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?token)"
                 r"(\s*=\s*)[^\s&\"',;]+"), r"\1\2" + REDACTED),
+    # Phase 13 audit additions: shapes the first pass missed.
+    # JWTs anywhere (header.payload.signature, base64url).
+    (re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\."
+                r"[A-Za-z0-9_\-]{8,}\b"), REDACTED),
+    # PEM private-key blocks.
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?"
+                r"-----END [A-Z ]*PRIVATE KEY-----", re.S), REDACTED),
+    # token/session/cookie assignments in text, JSON-ish, and form bodies.
+    (re.compile(r"(?i)([\"']?(?:access[_-]?token|refresh[_-]?token|"
+                r"auth[_-]?token|id[_-]?token|session(?:id|_id)?|token|"
+                r"client[_-]?secret|private[_-]?key)[\"']?\s*[:=]\s*[\"'])"
+                r"[^\"']+([\"'])"), r"\1" + REDACTED + r"\2"),
+    (re.compile(r"(?i)\b(access[_-]?token|refresh[_-]?token|auth[_-]?token|"
+                r"id[_-]?token|sessionid|session_id|token)"
+                r"(\s*=\s*)[^\s&\"',;]+"), r"\1\2" + REDACTED),
+    # Cookie-pair material: session-like cookie names with values.
+    (re.compile(r"(?i)\b(session|sessionid|sid|auth|jwt|connect\.sid)"
+                r"(\s*=\s*)[^\s;,\"']{8,}"), r"\1\2" + REDACTED),
+    # More provider key shapes.
+    (re.compile(r"\b(?:github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_\-]{16,}|"
+                r"AIza[A-Za-z0-9_\-]{30,}|hf_[A-Za-z0-9]{30,})\b"), REDACTED),
 ]
 
 
@@ -95,8 +116,13 @@ def redact_url(url: Any) -> str:
         query = re.sub(
             r"(?i)(^|[&;])(" + "|".join(sorted(_SECRET_KEYS)) + r")=[^&;]*",
             lambda m: f"{m.group(1)}{m.group(2)}={REDACTED}", query)
+    fragment = parts.fragment
+    if fragment and "=" in fragment:
+        fragment = re.sub(
+            r"(?i)(^|[&;])(" + "|".join(sorted(_SECRET_KEYS)) + r")=[^&;]*",
+            lambda m: f"{m.group(1)}{m.group(2)}={REDACTED}", fragment)
     return redact_text(urlunsplit(
-        (parts.scheme, netloc, parts.path, query, parts.fragment)))
+        (parts.scheme, netloc, parts.path, query, fragment)))
 
 
 def redact_body(body: Any) -> str | None:
@@ -280,15 +306,15 @@ class Finding:
         return {
             "id": self.id,
             "stable_id": self.stable_id,
-            "title": self.title,
+            "title": redact_text(self.title),
             "severity": self.severity,
             "category": self.category,
             "endpoint": redact_url(self.endpoint),
             "confidence": self.confidence,
             "classification": self.classification,
             "description": redact_text(self.description),
-            "remediation": self.remediation,
-            "tags": list(self.tags or []),
+            "remediation": redact_text(self.remediation),
+            "tags": [redact_text(t) for t in (self.tags or [])],
             "poc": redact_text(self.poc),
             "evidence_quote": redact_text(self.evidence_quote),
             "quote_verified": bool(self.quote_verified),

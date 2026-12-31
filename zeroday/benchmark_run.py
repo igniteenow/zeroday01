@@ -644,6 +644,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--yes", action="store_true",
                     help="approve hunting a non-loopback --juice-url "
                          "(only instances you are authorized to test)")
+    ap.add_argument("--no-write", action="store_true",
+                    help="do not write BENCHMARKS.md/benchmarks.json "
+                         "(CI gate mode)")
     ap.add_argument("--out-md", default="BENCHMARKS.md")
     ap.add_argument("--out-json", default="benchmarks.json")
     args = ap.parse_args(argv)
@@ -662,11 +665,12 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError) as e:
         print(f"[!] benchmark: {e}", file=sys.stderr)
         return 2
-    Path(args.out_md).write_text(render_markdown(results),
-                                 encoding="utf-8")
-    Path(args.out_json).write_text(json.dumps(results, indent=2),
-                                   encoding="utf-8")
-    print(f"[benchmark] wrote {args.out_md} and {args.out_json}")
+    if not args.no_write:
+        Path(args.out_md).write_text(render_markdown(results),
+                                     encoding="utf-8")
+        Path(args.out_json).write_text(json.dumps(results, indent=2),
+                                       encoding="utf-8")
+        print(f"[benchmark] wrote {args.out_md} and {args.out_json}")
     benign = results["benign"]
     print(f"[benchmark] benign confirmed={benign['confirmed']} "
           f"FP rate={benign['false_positive_rate_pct']}%")

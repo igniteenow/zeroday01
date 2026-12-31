@@ -512,9 +512,16 @@ _SECRET_FILE_PATTERNS = (
 class ToolExecutor:
     """Dispatches tool calls to a ``PentestAgent``, tracking what has run."""
 
-    def __init__(self, agent: PentestAgent, command_timeout: int = 120) -> None:
+    def __init__(self, agent: PentestAgent, command_timeout: int = 120,
+                 approve=None) -> None:
         self.agent = agent
         self.command_timeout = command_timeout
+        # Sandbox approval hook for run_command/create_tool (see
+        # zeroday.sandbox). The chat layer gates these tools with an
+        # operator yes/no before dispatch; the autonomous loop can pass
+        # its own callback here. None = no extra gate beyond scope +
+        # destructive/obfuscated refusals.
+        self._approve = approve
         self._recon_done = False
         self._enum_done = False
         self.command_history: list[dict] = []
@@ -728,18 +735,16 @@ class ToolExecutor:
             f.write(code)
         self.agent.info.setdefault("created_tools", []).append(script_path)
         argv = [sys.executable, script_path] + [str(a) for a in (args.get("args") or [])]
-        try:
-            p = subprocess.run(argv, capture_output=True, text=True, timeout=120)
-            return {
-                "tool": script_path,
-                "exit": p.returncode,
-                "stdout": (p.stdout or "")[-8000:],
-                "stderr": (p.stderr or "")[-2000:],
-            }
-        except subprocess.TimeoutExpired:
-            return {"tool": script_path, "exit": -1, "error": "timed out after 120s"}
-        except Exception as e:
-            return {"tool": script_path, "exit": -1, "error": f"{type(e).__name__}: {e}"}
+        # Sandboxed: env scrubbed of keys, cwd jailed to the tools dir,
+        # timeout clamped, approval hook consulted (zeroday.sandbox).
+        from .sandbox import run_sandboxed
+        result = run_sandboxed(
+            argv, jail_root=ws, cwd=ws,
+            timeout=args.get("timeout") or 120,
+            approve=self._approve,
+            description=f"create_tool {name}")
+        result["tool"] = script_path
+        return result
 
     # --------------------------------------- research / payloads / code read
 
@@ -1003,7 +1008,8 @@ class ToolExecutor:
         command = str(args.get("command") or "").strip()
         if not command:
             return {"error": "empty command"}
-        timeout = int(args.get("timeout") or self.command_timeout)
+        from .sandbox import clamp_timeout
+        timeout = clamp_timeout(args.get("timeout") or self.command_timeout)
         # Scope gate on the actual command: any URL/host/IP it touches must be
         # in scope. This fires BEFORE the process exists.
         ok, offenders = self._scope.check_command(command)
@@ -1030,25 +1036,15 @@ class ToolExecutor:
         # Record the command for attribution/audit.
         self.command_history.append({"command": command, "timeout": timeout})
         self.agent.info.setdefault("commands", []).append(command)
-        cwd = self.agent.out_dir if os.path.isdir(self.agent.out_dir) else None
-        try:
-            p = subprocess.run(
-                command,
-                shell=True,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                cwd=cwd,
-            )
-            return {
-                "exit": p.returncode,
-                "stdout": (p.stdout or "")[-8000:],
-                "stderr": (p.stderr or "")[-2000:],
-            }
-        except subprocess.TimeoutExpired:
-            return {"exit": -1, "error": f"timed out after {timeout}s"}
-        except Exception as e:
-            return {"exit": -1, "error": f"{type(e).__name__}: {e}"}
+        # Sandboxed: env scrubbed of operator keys, cwd jailed to the
+        # engagement output dir, timeout clamped + process-group kill,
+        # approval hook consulted (zeroday.sandbox documents limits).
+        from .sandbox import run_sandboxed
+        jail = self.agent.out_dir or "."
+        return run_sandboxed(
+            command, jail_root=jail, cwd=args.get("cwd"),
+            timeout=timeout, approve=self._approve,
+            description="run_command")
 
     def _tool_get_findings(self, args: dict) -> dict:
         sev = args.get("severity")
@@ -1082,11 +1078,12 @@ class AgentLoop:
     def __init__(self, agent: PentestAgent, llm: LLM | LLMRouter | None = None,
                  max_iterations: int = DEFAULT_MAX_ITERATIONS,
                  guard_mode: str | None = None,
-                 fallback: LLM | LLMRouter | None = None) -> None:
+                 fallback: LLM | LLMRouter | None = None,
+                 approve=None) -> None:
         self.agent = agent
         self.llm = llm
         self.max_iterations = max_iterations
-        self.executor = ToolExecutor(agent)
+        self.executor = ToolExecutor(agent, approve=approve)
         # Guard mode: bounded escalation when the model balks (reframe →
         # decompose → rotate → autopilot). `off` restores the legacy behavior;
         # `god` never accepts a refusal — it burns through every configured

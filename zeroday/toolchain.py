@@ -12,13 +12,15 @@ import json
 import os
 import shutil
 import subprocess
+from .sandbox import scrub_env
 
 TIMEOUT = 180
 
 
 def _run(argv: list[str], timeout: int = TIMEOUT) -> tuple[int, str]:
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                       env=scrub_env())
         return p.returncode, (p.stdout or "") + (p.stderr or "")
     except Exception as e:  # FileNotFoundError, TimeoutExpired, OSError
         return -1, f"error: {e}"

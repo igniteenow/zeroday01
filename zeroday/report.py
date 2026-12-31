@@ -17,7 +17,7 @@ import html
 import json
 from datetime import datetime, timezone
 
-from .findings import Finding, sort_findings
+from .findings import Finding, redact_text, redact_url, sort_findings
 
 SEVERITY_COLOR = {
     "critical": "#b91c1c",
@@ -347,7 +347,7 @@ def to_markdown(findings: list[Finding], info: dict, target: str) -> str:
         lines.append("\n## TLS certificate\n\n- Subject: " + str(info["tls"].get("subject", "")))
         lines.append("- Issuer: " + str(info["tls"].get("issuer", "")))
         lines.append("- SANs: " + ", ".join(info["tls"].get("sans", [])))
-    from .findings import redact_text
+    from .findings import redact_text, redact_url
     from .validation import calibrate_all
     calibrate_all(findings)
     sections = [
@@ -363,8 +363,8 @@ def to_markdown(findings: list[Finding], info: dict, target: str) -> str:
         for f in group:
             from .scoring import score_finding
             sc = score_finding(f)
-            lines.append(f"### [{f.severity.upper()}] {f.title}")
-            lines.append(f"- **ID:** `{f.stable_id}` (replay: `zeroday replay {f.stable_id}`)  \n- **Category:** {f.category}  \n- **Endpoint:** `{f.endpoint}`  \n- **Confidence:** {f.confidence}")
+            lines.append(f"### [{f.severity.upper()}] {redact_text(f.title)}")
+            lines.append(f"- **ID:** `{f.stable_id}` (replay: `zeroday replay {f.stable_id}`)  \n- **Category:** {f.category}  \n- **Endpoint:** `{redact_url(f.endpoint)}`  \n- **Confidence:** {f.confidence}")
             lines.append(
                 f"- **CWE:** {sc.cwe} ({sc.cwe_name})  \n"
                 f"- **CVSS 3.1:** {sc.score:.1f} ({sc.severity})"
@@ -532,7 +532,7 @@ def _finding_html(f: Finding, retest: dict[str, dict]) -> str:
         f'<span class="badge">{_e(sc.cwe)}</span>'
         f'<span class="badge cvss">CVSS 3.1 {sc.score:.1f} '
         f'({_e(sc.severity)}){" provisional" if sc.provisional else ""}</span>',
-        f"<h3>{_e(f.title)}</h3>",
+        f"<h3>{_e(redact_text(f.title))}</h3>",
         f'<div class="meta">ID <code>{_e(f.stable_id)}</code> · '
         f"category {_e(f.category)} · confidence {_e(f.confidence)} · "
         f"endpoint <code>{_e(redact_url(f.endpoint))}</code></div>",
@@ -744,7 +744,7 @@ def _retest_html(findings, info: dict) -> str:
             entry = retest.get(f.stable_id) or {}
             rows.append(
                 f"<tr><td><code>{_e(f.stable_id)}</code></td>"
-                f"<td>{_e(f.title)}</td>"
+                f"<td>{_e(redact_text(f.title))}</td>"
                 f"<td>{_e(entry.get('state') or 'not retested')}</td>"
                 f"<td>{_e(entry.get('checked_at') or '—')}</td></tr>")
         parts.append(
@@ -817,7 +817,7 @@ def to_html(findings: list[Finding], info: dict, target: str) -> str:
                 or "not retested"
             rows.append(
                 f"<tr><td><code>{_e(f.stable_id)}</code></td>"
-                f"<td>{_e(f.title)}</td>"
+                f"<td>{_e(redact_text(f.title))}</td>"
                 f"<td>{_e(str(f.severity).upper())}</td>"
                 f"<td>{_e(sc.cwe)}</td>"
                 f"<td class='cvss'>{sc.score:.1f} ({_e(sc.severity)})</td>"

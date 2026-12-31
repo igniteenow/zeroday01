@@ -1,0 +1,52 @@
+# CI: full test suite + benign false-positive gate.
+# The benign gate is the precision contract: a hunt of the hardened
+# demo/benign_app.py fixture must yield 0 confirmed findings, or CI fails.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    name: ${{ matrix.os }} / py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8  # v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install uv
+        uses: astral-sh/setup-uv@e92bafb625a026c3591b1df064b78e4d44e65081  # v5
+      - name: Install project
+        run: uv sync --extra test
+      - name: Run tests
+        run: uv run pytest tests/ -q
+      - name: Doctor (environment self-check)
+        run: uv run zeroday doctor --no-ping
+      - name: Version (brand check)
+        run: uv run zeroday --version
+
+  benign-fp-gate:
+    name: benign false-positive gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8  # v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+        with:
+          python-version: "3.12"
+      - name: Install uv
+        uses: astral-sh/setup-uv@e92bafb625a026c3591b1df064b78e4d44e65081  # v5
+      - name: Install project
+        run: uv sync --extra test
+      - name: Benign fixture hunt must confirm nothing
+        run: uv run zeroday benchmark --benign-only --ci-gate --no-write

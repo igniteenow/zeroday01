@@ -1231,11 +1231,16 @@ in `command_blocks` before the process exists.
   Anything short of proof is labeled `suspected`. Reproduce-before-report
   is on by default: confirmed findings are re-fired and downgraded if the
   effect no longer shows.
-* **The LLM drives with operator privileges.** In interactive/ReAct mode
-  the model's `create_tool` executes generated Python and `run_command`
-  runs shell — with full user privileges, on the wire-scope-gated network.
-  This is the agent's escape hatch by design. All commands and created
-  tools are recorded in the report (`commands`, `created_tools`).
+* **The LLM's shell is sandboxed, not operator-privileged.** In
+  interactive/ReAct mode the model's `create_tool` executes generated
+  Python and `run_command` runs shell through `zeroday/sandbox.py`:
+  clamped timeout with process-group kill, allow-listed environment
+  (operator API keys / identity credentials are never inherited),
+  cwd/HOME/TMPDIR jailed to the engagement output dir, output caps, and
+  an approval hook (chat asks the operator yes/no first). It is process
+  hygiene, not OS isolation — same UID, no network namespace; see
+  [`SECURITY.md`](SECURITY.md) for the honest limits. All commands and
+  created tools are recorded in the report (`commands`, `created_tools`).
 * **Target content is untrusted.** Every tool result the model sees is
   wrapped in a per-run nonce envelope that marks it as data, not
   instructions. This is an *advisory* control — a sufficiently clever page
@@ -1490,6 +1495,37 @@ machine-dependent, recall/FP are not.
 - Rate-limited by default; configurable.
 - Scope ledger (`--scope`) is recorded in the report; the audit trail makes every
   request attributable.
+
+## Hardening (Phase 13)
+
+- **Sandbox** (`zeroday/sandbox.py`): shell/tool creation as above;
+  external scanner subprocesses (adapters/recon/toolchain) also run with
+  the scrubbed environment.
+- **Secrets by reference**: answer the setup wizard's key prompt with
+  `env:NAME` (or set `api_key_env` in `~/.zeroday/config.json`) and only
+  the variable *name* is stored — the key never lands on disk. Plaintext
+  storage remains available (0600 file, 0700 dir) but is not encryption
+  at rest; see `SECURITY.md`.
+- **Redaction audit**: canary secrets planted in findings/traffic must
+  not survive report JSON/MD/HTML/dashboard, Jira/GitHub/CSV exports,
+  the dual graph (summary + raw DB bytes), the traffic store/HAR, the
+  console feed/dashboard, or MCP payloads — pinned by
+  `tests/test_hardening_phase13.py`. The audit caught and fixed
+  unredacted finding titles/endpoints and added JWT/PEM/token-session
+  shapes to the central redactor.
+- **Resume actually skips wave 1**: module-run records in the dual graph
+  prove a module completed against a dispatched surface; `--resume`
+  skips it when today's surface is covered and narrows to new paths
+  otherwise (coverage cells alone almost never cover every path, which
+  is why resume used to rerun wave 1 — Juice: 450s vs 281s fresh).
+  Demo demonstration (5 modules vs `demo/app.py`, loopback): fresh
+  2.3s / 21 requests → resume 0.0s / 0 requests, all 5 modules
+  `skipped (resume)`.
+- **CI** (`.github/workflows/ci.yml`): test matrix (Linux/Windows/macOS
+  × Python 3.10–3.12) plus a benign false-positive gate job
+  (`zeroday benchmark --benign-only --ci-gate --no-write`).
+  `LICENSE` (MIT), `SECURITY.md`, Dependabot config, and dependency
+  floors past known-vulnerable releases are in the repo.
 
 ## Tests
 
