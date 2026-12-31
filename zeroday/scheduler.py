@@ -1,26 +1,36 @@
 """zeroday's 24/7 scheduler — hunts on a clock, even when nobody is watching.
 
-Jobs live in ~/.zeroday/jobs.json. Anything that can parse an interval can
-add one; the TUI's scheduler thread (and `zeroday --every` headless mode)
-fires them. Each run is a SUBPROCESS engagement — a crashed hunt can never
-take the operator console down with it.
+Jobs live in ~/.zeroday/jobs.json and survive restarts. A job is created only
+by the operator (chat, deck, or CLI) for a target they authorize at schedule
+time; that authorization is recorded on the job and the scheduler never
+expands scope on its own. Each run is a SUBPROCESS engagement — a crashed
+hunt can never take the daemon/console down with it.
 
-Interval syntax: "30m", "2h", "1d", or "every 2h" style phrases.
+Schedules: interval ("30m", "every 2h", "1d") or a 5-field cron expression
+("0 3 * * *" = daily 03:00 local). Failed runs back off exponentially
+(5m, 10m, 20m ... capped 6h). Run history (last 20) kept on the job.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
+import threading
 import time
+import uuid
+from datetime import datetime, timedelta
 from pathlib import Path
 
 _INTERVAL_RE = re.compile(
     r"^(?:every\s+)?(\d+)\s*(s|sec|m|min|h|hr|hour|d|day)s?\b", re.IGNORECASE)
 _UNIT_SECONDS = {"s": 1, "sec": 1, "m": 60, "min": 60, "h": 3600, "hr": 3600,
                  "hour": 3600, "d": 86400, "day": 86400}
+_BACKOFF_BASE = 300
+_BACKOFF_CAP = 6 * 3600
+_HISTORY_CAP = 20
 
 
 def parse_interval(text: str) -> int | None:
@@ -31,10 +41,78 @@ def parse_interval(text: str) -> int | None:
     return int(m.group(1)) * _UNIT_SECONDS[m.group(2).lower()]
 
 
-def jobs_path() -> Path:
+def _cron_field(spec: str, lo: int, hi: int) -> set[int] | None:
+    out: set[int] = set()
+    for part in spec.split(","):
+        part = part.strip()
+        step = 1
+        if "/" in part:
+            part, _, s = part.partition("/")
+            if not s.isdigit() or int(s) == 0:
+                return None
+            step = int(s)
+        if part == "*":
+            start, end = lo, hi
+        elif "-" in part:
+            a, _, b = part.partition("-")
+            if not (a.isdigit() and b.isdigit()):
+                return None
+            start, end = int(a), int(b)
+        elif part.isdigit():
+            start = end = int(part)
+        else:
+            return None
+        if start < lo or end > hi or start > end:
+            return None
+        out.update(range(start, end + 1, step))
+    return out or None
+
+
+def parse_cron(expr: str) -> list[set[int]] | None:
+    """Validate a 5-field cron expression. None when invalid."""
+    fields = expr.strip().split()
+    if len(fields) != 5:
+        return None
+    bounds = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)]
+    parsed = [_cron_field(f, lo, hi) for f, (lo, hi) in zip(fields, bounds)]
+    if any(p is None for p in parsed):
+        return None
+    parsed[4] = {0 if d == 7 else d for d in parsed[4]}
+    return parsed
+
+
+def cron_matches(expr: str, when: datetime) -> bool:
+    p = parse_cron(expr)
+    if p is None:
+        return False
+    dow = (when.weekday() + 1) % 7
+    dom_ok, dow_ok = when.day in p[2], dow in p[4]
+    day_ok = (dom_ok or dow_ok) if (len(p[2]) < 31 and len(p[4]) < 7) \
+        else (dom_ok and dow_ok)
+    return (when.minute in p[0] and when.hour in p[1]
+            and when.month in p[3] and day_ok)
+
+
+def next_cron_run(expr: str, after: float | None = None) -> float | None:
+    if parse_cron(expr) is None:
+        return None
+    t = datetime.fromtimestamp(after if after is not None else time.time())
+    t = t.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    for _ in range(60 * 24 * 366):
+        if cron_matches(expr, t):
+            return t.timestamp()
+        t += timedelta(minutes=1)
+    return None
+
+
+def state_dir() -> Path:
     p = Path.home() / ".zeroday"
     p.mkdir(parents=True, exist_ok=True)
-    return p / "jobs.json"
+    return p
+
+
+def jobs_path() -> Path:
+    return state_dir() / "jobs.json"
 
 
 def load_jobs(path: Path | None = None) -> list[dict]:
@@ -48,38 +126,95 @@ def load_jobs(path: Path | None = None) -> list[dict]:
 
 def save_jobs(jobs: list[dict], path: Path | None = None) -> None:
     p = path or jobs_path()
-    p.write_text(json.dumps(jobs, indent=2), encoding="utf-8")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(jobs, indent=2), encoding="utf-8")
+    tmp.replace(p)
 
 
-def add_job(target: str, every: str, path: Path | None = None) -> dict | None:
-    secs = parse_interval(every)
-    if secs is None:
+def add_job(target: str, every: str | None = None, path: Path | None = None,
+            *, cron: str | None = None, authorized_by: str = "operator",
+            out_dir: str = "./reports/scheduled") -> dict | None:
+    """Record a recurring hunt; scheduling it IS the operator authorization,
+    stored on the job and never widened later."""
+    secs = parse_interval(every) if every else None
+    if cron is not None and parse_cron(cron) is None:
+        return None
+    if secs is None and cron is None:
         return None
     jobs = load_jobs(path)
-    job = {"target": target, "every_seconds": secs, "added": time.time(),
-           "last_run": 0.0, "last_status": "never"}
+    now = time.time()
+    job = {"id": uuid.uuid4().hex[:8], "target": target,
+           "every_seconds": secs, "cron": cron, "added": now,
+           "authorized_by": authorized_by, "authorized_at": now,
+           "enabled": True, "last_run": 0.0, "last_status": "never",
+           "fail_count": 0, "next_run": now, "out_dir": out_dir,
+           "history": []}
+    if cron:
+        job["next_run"] = next_cron_run(cron, after=now - 60) or now
     jobs.append(job)
     save_jobs(jobs, path)
     return job
 
 
+def cancel_job(job_id: str, path: Path | None = None) -> dict | None:
+    jobs = load_jobs(path)
+    for i, j in enumerate(jobs):
+        if str(j.get("id", "")).startswith(job_id) or j.get("target") == job_id:
+            removed = jobs.pop(i)
+            save_jobs(jobs, path)
+            return removed
+    return None
+
+
 def due_jobs(jobs: list[dict], now: float | None = None) -> list[dict]:
     now = time.time() if now is None else now
-    return [j for j in jobs
-            if now - float(j.get("last_run", 0)) >= float(j.get("every_seconds", 0))]
+    due = []
+    for j in jobs:
+        if not j.get("enabled", True):
+            continue
+        if j.get("cron"):
+            if now >= float(j.get("next_run") or 0):
+                due.append(j)
+        else:
+            interval_due = (now - float(j.get("last_run", 0))
+                            >= float(j.get("every_seconds") or 0)
+                            or not j.get("last_run"))
+            if j.get("fail_count"):
+                # In backoff: the backoff clock alone decides the retry.
+                if now >= float(j.get("next_run") or 0):
+                    due.append(j)
+                continue
+            if interval_due:
+                due.append(j)
+    return due
 
 
-def run_job(job: dict, out_dir: str = "./reports/scheduled") -> str:
-    """Fire one engagement as a subprocess. Returns a one-line outcome."""
-    Path(out_dir).mkdir(parents=True, exist_ok=True)
+def _schedule_next(job: dict, now: float, ok: bool) -> None:
+    if ok:
+        job["fail_count"] = 0
+        if job.get("cron"):
+            job["next_run"] = next_cron_run(job["cron"], after=now) or now + 3600
+        else:
+            job["next_run"] = now + float(job.get("every_seconds") or 3600)
+    else:
+        job["fail_count"] = int(job.get("fail_count", 0)) + 1
+        backoff = min(_BACKOFF_BASE * (2 ** (job["fail_count"] - 1)),
+                      _BACKOFF_CAP)
+        job["next_run"] = now + backoff
+
+
+def run_job(job: dict, out_dir: str | None = None) -> str:
+    out = out_dir or job.get("out_dir") or "./reports/scheduled"
+    Path(out).mkdir(parents=True, exist_ok=True)
     try:
         p = subprocess.run(
-            [sys.executable, "-m", "zeroday.cli", job["target"], "--out", out_dir],
+            [sys.executable, "-m", "zeroday.cli", job["target"], "--out", out],
             capture_output=True, text=True, timeout=3600)
         ok = p.returncode == 0
         m = re.search(r"findings\s+(\d+)", p.stdout or "")
         n = m.group(1) if m else "?"
-        return f"{'done' if ok else 'failed'} · {n} findings"
+        return f"{'done' if ok else 'failed'} · {n} findings · reports in {out}"
     except subprocess.TimeoutExpired:
         return "timed out"
     except Exception as e:
@@ -87,27 +222,30 @@ def run_job(job: dict, out_dir: str = "./reports/scheduled") -> str:
 
 
 class Scheduler:
-    """Minimal ticker: check due jobs on an interval, run them serially."""
+    """Ticker: check due jobs, run serially, persist state each tick."""
 
     def __init__(self, path: Path | None = None, tick_seconds: float = 30.0,
-                 on_event=None):
+                 on_event=None, runner=None):
         self.path = path
         self.tick = tick_seconds
-        self.on_event = on_event  # callback(str) for UI notices
-        self._stop = threading_event()
+        self.on_event = on_event
+        self.runner = runner or run_job
+        self._stop = threading.Event()
 
-    @staticmethod
-    def _now() -> float:
-        return time.time()
-
-    def tick_once(self) -> list[str]:
+    def tick_once(self, now: float | None = None) -> list[str]:
         events = []
         jobs = load_jobs(self.path)
-        for job in due_jobs(jobs):
+        for job in due_jobs(jobs, now=now):
             events.append(f"hunt fired: {job['target']}")
-            outcome = run_job(job)
-            job["last_run"] = self._now()
+            outcome = self.runner(job)
+            finished = time.time() if now is None else now
+            job["last_run"] = finished
             job["last_status"] = outcome
+            _schedule_next(job, finished, ok=outcome.startswith("done"))
+            hist = job.setdefault("history", [])
+            hist.append({"at": finished, "status": outcome,
+                         "out_dir": job.get("out_dir")})
+            del hist[:-_HISTORY_CAP]
             events.append(f"hunt {outcome} ({job['target']})")
         save_jobs(jobs, self.path)
         return events
@@ -123,6 +261,61 @@ class Scheduler:
         self._stop.set()
 
 
-def threading_event():
-    import threading
-    return threading.Event()
+def _pid_file() -> Path:
+    return state_dir() / "daemon.pid"
+
+
+def _log_file() -> Path:
+    d = state_dir() / "logs"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / "daemon.log"
+
+
+def daemon_status() -> dict:
+    pid = None
+    try:
+        pid = int(_pid_file().read_text().strip())
+    except Exception:
+        pass
+    running = False
+    if pid:
+        try:
+            os.kill(pid, 0)
+            running = True
+        except OSError:
+            running = False
+    return {"running": running, "pid": pid if running else None,
+            "log": str(_log_file()), "jobs": len(load_jobs())}
+
+
+def daemon_start() -> dict:
+    st = daemon_status()
+    if st["running"]:
+        return {**st, "note": "already running"}
+    log = open(_log_file(), "ab")
+    kwargs: dict = {"stdout": log, "stderr": log, "stdin": subprocess.DEVNULL}
+    if os.name == "nt":
+        kwargs["creationflags"] = (subprocess.CREATE_NEW_PROCESS_GROUP
+                                   | getattr(subprocess, "DETACHED_PROCESS", 0))
+    else:
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "zeroday.cli", "--daemon"], **kwargs)
+    _pid_file().write_text(str(proc.pid), encoding="utf-8")
+    return {"running": True, "pid": proc.pid, "log": str(_log_file()),
+            "jobs": len(load_jobs()), "note": "started"}
+
+
+def daemon_stop() -> dict:
+    st = daemon_status()
+    if not st["running"]:
+        _pid_file().unlink(missing_ok=True)
+        return {**st, "note": "not running"}
+    import signal
+    try:
+        os.kill(st["pid"], signal.SIGTERM)
+    except OSError:
+        pass
+    _pid_file().unlink(missing_ok=True)
+    return {"running": False, "pid": None, "log": str(_log_file()),
+            "jobs": len(load_jobs()), "note": f"stopped pid {st['pid']}"}

@@ -289,6 +289,9 @@ def parse_intent(text: str, session: AgentChatSession | None = None) -> Intent:
         return Intent("status")
     if low in ("jobs", "/jobs", "scheduled jobs", "show jobs", "list jobs"):
         return Intent("jobs")
+    m = re.match(r"(?:cancel|remove|delete|unschedule)\s+(?:job\s+)?(\S+)", blow)
+    if m:
+        return Intent("cancel_job", {"job_id": m.group(1)})
     if low in ("doctor", "/doctor", "check yourself", "self check",
                "self-check", "environment check"):
         return Intent("doctor")
@@ -707,6 +710,10 @@ class AgentChat:
         if name == "jobs":
             from .scheduler import load_jobs
             return {"jobs": load_jobs(self.jobs_path)}
+        if name == "cancel_job":
+            from .scheduler import cancel_job
+            removed = cancel_job(str(args.get("job_id", "")), path=self.jobs_path)
+            return {"removed": removed} if removed else {"error": "no such job"}
         if name in ("read_code", "list_source", "audit_source") and \
                 self._agent is None:
             # Source-only work needs no live target/agent.
@@ -1214,11 +1221,21 @@ class AgentChat:
             if not jobs:
                 return AgentChatResult("Nothing scheduled. Say **schedule "
                                        "<url> every 2h**.", intent="jobs")
+            def _when(j):
+                return (f"cron {j['cron']}" if j.get("cron") else
+                        f"every {int(j.get('every_seconds') or 0) // 60}m")
             return AgentChatResult("\n".join(
-                f"- {j.get('target')} · every "
-                f"{int(j.get('every_seconds', 0)) // 60}m · last: "
+                f"- `{j.get('id', '?')}` {j.get('target')} · {_when(j)} · last: "
                 f"{j.get('last_status', 'never')}" for j in jobs),
                 intent="jobs", data=r)
+        if name == "cancel_job":
+            r = self._execute_tool("cancel_job", args, on_event)
+            if r.get("error"):
+                return AgentChatResult(f"⚠ {r['error']} — say **jobs** to see ids.",
+                                       intent="cancel_job", ok=False, data=r)
+            j = r["removed"]
+            return AgentChatResult(f"Cancelled job **{j.get('id')}** ({j.get('target')}).",
+                                   intent="cancel_job", data=r)
         if name == "doctor":
             r = self._execute_tool("doctor", {}, on_event)
             return AgentChatResult(f"```\n{r.get('report', '')}\n```",

@@ -70,7 +70,9 @@ _STEP_STYLE = {
     "cancelled": ("⊘", MUTED),
 }
 
-WELCOME = ("Hey — I'm zeroday, healthy and ready. How can I help you? "
+WELCOME = ("**ZERODAY** · autonomous pentest agent — reasoning · decision · "
+           "attack engines ready.\n\n"
+           "Hey — I'm zeroday, healthy and ready. How can I help you? "
            "**What are we hunting today?** Say **hunt http://target** and "
            "I'll go to work, or just talk to me — **read the source in "
            "./app**, **audit ./app**, **attack injection** and "

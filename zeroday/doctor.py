@@ -119,7 +119,15 @@ def run_checks(ping: bool = False) -> dict:
         _check_writable(Path(tempfile.gettempdir())),
     ]
 
+    from .banner import engine_status
+    from .scheduler import daemon_status, load_jobs
+    try:
+        sched = {"jobs": len(load_jobs()), "daemon": daemon_status()}
+    except Exception:
+        sched = {"jobs": 0, "daemon": {"running": False}}
     report = {
+        "engines": [{"name": n, "posture": d} for n, d in engine_status()],
+        "scheduler": sched,
         "platform": {
             "os": platform.system(),
             "release": platform.release(),
@@ -173,6 +181,14 @@ def format_text(report: dict) -> str:
                          "(run `zeroday setup` to add one)")
         for e in brain.get("engines", []):
             lines.append(f"  {e['provider']:<12} {e['model']:<28} {e['status']}")
+    lines.append("")
+    lines.append("Engines:")
+    for e in report.get("engines", []):
+        lines.append(f"  {e['name']:<10}{e['posture']}")
+    sched = report.get("scheduler") or {}
+    lines.append(f"  scheduler {sched.get('jobs', 0)} job(s), daemon "
+                 f"{'running' if (sched.get('daemon') or {}).get('running') else 'stopped'}"
+                 "  (zeroday schedule list / zeroday daemon status)")
     lines.append("")
     lines.append("State directories:")
     for d in report["state_dirs"]:

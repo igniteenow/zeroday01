@@ -1,0 +1,18 @@
+[Unit]
+Description=zeroday autonomous pentest agent (24/7 scheduled hunts)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# EDIT these two paths to your clone:
+WorkingDirectory=/home/YOU/zeroday01
+ExecStart=/home/YOU/zeroday01/.venv/bin/zeroday --daemon
+Restart=on-failure
+RestartSec=30
+# Brain (optional, BYOK) — or use `zeroday setup` once instead:
+# Environment=PENTEST_LLM_API_KEY=...
+# Environment=PENTEST_LLM_MODEL=...
+
+[Install]
+WantedBy=default.target

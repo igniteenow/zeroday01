@@ -343,6 +343,70 @@ def _run_agent_chat(argv: list[str]) -> int:
     return 0 if result.ok else 1
 
 
+
+def _run_schedule(argv: list[str]) -> int:
+    """`zeroday schedule add|list|cancel` — 24/7 recurring hunts."""
+    import argparse as _ap
+    from .scheduler import add_job, cancel_job, load_jobs
+    ap = _ap.ArgumentParser(prog="zeroday schedule")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("add", help="Schedule a recurring hunt (operator-authorized target)")
+    a.add_argument("target")
+    a.add_argument("--every", help="Interval: 30m, 2h, 1d")
+    a.add_argument("--cron", help='Cron expression, e.g. "0 3 * * *" (daily 03:00)')
+    a.add_argument("--out", default="./reports/scheduled")
+    sub.add_parser("list", help="List scheduled jobs")
+    c = sub.add_parser("cancel", help="Cancel a job by id")
+    c.add_argument("job_id")
+    args = ap.parse_args(argv)
+    if args.cmd == "add":
+        if not args.every and not args.cron:
+            ap.error("schedule add needs --every 2h or --cron '0 3 * * *'")
+        job = add_job(_validate_target(args.target), args.every,
+                      cron=args.cron, out_dir=args.out)
+        if not job:
+            print("[!] invalid interval/cron expression")
+            return 2
+        when = f"cron {job['cron']}" if job.get("cron") else f"every {job['every_seconds']//60}m"
+        print(f"[+] job {job['id']}: hunt {job['target']} {when} "
+              f"(authorized by operator, reports in {job['out_dir']})")
+        print("    run it 24/7 with: zeroday daemon start")
+        return 0
+    if args.cmd == "list":
+        jobs = load_jobs()
+        if not jobs:
+            print("No scheduled jobs. Add one: "
+                  "zeroday schedule add http://target --every 2h")
+            return 0
+        for j in jobs:
+            when = f"cron {j['cron']}" if j.get("cron") else f"every {(j.get('every_seconds') or 0)//60}m"
+            print(f"{j.get('id','?')}  {j['target']}  {when}  "
+                  f"last: {j.get('last_status','never')}  "
+                  f"runs: {len(j.get('history') or [])}")
+        return 0
+    removed = cancel_job(args.job_id)
+    print(f"[-] cancelled {removed['id']} ({removed['target']})" if removed
+          else f"[!] no job matching {args.job_id!r}")
+    return 0 if removed else 1
+
+
+def _run_daemon(argv: list[str]) -> int:
+    """`zeroday daemon start|stop|status|run` — the 24/7 autonomous mode."""
+    from .scheduler import daemon_start, daemon_status, daemon_stop
+    cmd = argv[0] if argv else "status"
+    if cmd == "run":
+        return _main_impl(["--daemon"])
+    fn = {"start": daemon_start, "stop": daemon_stop,
+          "status": daemon_status}.get(cmd)
+    if fn is None:
+        print("usage: zeroday daemon start|stop|status|run")
+        return 2
+    st = fn()
+    state = f"running (pid {st['pid']})" if st["running"] else "not running"
+    print(f"[*] zeroday daemon: {state} · {st['jobs']} scheduled job(s) · "
+          f"log {st['log']}" + (f" · {st['note']}" if st.get("note") else ""))
+    return 0
+
 def _main_impl(argv: list[str] | None = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
@@ -378,6 +442,10 @@ def _main_impl(argv: list[str] | None = None) -> int:
         from .dashboard import main as dashboard_main
         return dashboard_main(argv[1:])
     # `zeroday watch <target> ...` runs the 24/7 autonomous watch daemon.
+    if argv and argv[0] == "schedule":
+        return _run_schedule(argv[1:])
+    if argv and argv[0] == "daemon":
+        return _run_daemon(argv[1:])
     if argv and argv[0] == "watch":
         argv = ["--watch"] + argv[1:]
 
@@ -416,10 +484,12 @@ def _main_impl(argv: list[str] | None = None) -> int:
             # subprocesses — a crashed hunt never kills the daemon.
             from .scheduler import Scheduler
             from .scheduler import load_jobs
+            from .banner import startup_banner
+            print(startup_banner())
             print("[*] zeroday daemon — 24/7 scheduled hunts "
                   f"({len(load_jobs())} job(s) in ~/.zeroday/jobs.json)")
-            print("    add jobs from the deck (/schedule <url> every 2h) "
-                  "or edit the file. Ctrl+C to stop.")
+            print("    add jobs: zeroday schedule add <url> --every 2h "
+                  "(or --cron '0 3 * * *'). Ctrl+C to stop.")
             try:
                 Scheduler(on_event=lambda ev: print(f"  ⏰ {ev}")).serve_forever()
             except KeyboardInterrupt:
@@ -541,12 +611,12 @@ def _main_impl(argv: list[str] | None = None) -> int:
                            agent_name=cfg.get("agent_name") or "zeroday")
         return shell.repl(initial_goal=args.goal)
 
-    from .banner import engagement_brief, wordmark
+    from .banner import engagement_brief, startup_banner
     brain = (f"{getattr(llm, 'model', 'llm')} · llm-augmented"
              if llm.enabled else "deterministic (no LLM)")
     engine = (f"depth {args.depth} · rate {args.rate}s · waves {args.waves} · "
               f"exploitation {'off' if args.no_exploit else 'on'}")
-    print(wordmark())
+    print(startup_banner(brain=brain, brain_on=bool(llm.enabled)))
     print(engagement_brief(args.target, brain=brain, engine=engine))
 
     # White-box fusion: audit the source tree first; the findings become

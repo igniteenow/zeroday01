@@ -54,3 +54,60 @@ def engagement_brief(
     lines.append(_kv("scope", "authorized targets only — "
                               "every finding carries request/response evidence"))
     return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- #
+# Hermes/Robo/OpenClaw-pattern startup banner: big wordmark, engine posture,
+# brain + scope status. Pure ASCII art (safe on Kali/Ubuntu/Red Hat/macOS and
+# legacy Windows consoles); colour only on a TTY and never under NO_COLOR.
+# --------------------------------------------------------------------------- #
+
+import os as _os
+
+_ASCII = """
+##### ##### #####   ###  #####   #   #   #
+    # #     #    # #   # #    # # #   # #
+   #  ####  #####  #   # #    # #####  #
+  #   #     #   #  #   # #    # #   #  #
+##### ##### #    #  ###  #####  #   #  #
+""".strip(chr(10))
+
+
+def _colour_ok() -> bool:
+    if _os.environ.get("NO_COLOR") is not None:
+        return False
+    try:
+        return bool(sys.stdout.isatty())
+    except Exception:
+        return False
+
+
+def engine_status(brain_on: bool = False) -> list[tuple[str, str]]:
+    """The three engines Ahmi named, with live posture."""
+    return [
+        ("reasoning", "LLM-augmented hypotheses" if brain_on
+         else "deterministic hypotheses (no LLM key)"),
+        ("decision", "attack plan by severity x confidence, coverage ledger"),
+        ("attack", "46 modules / 12 bug classes, evidence + PoC per finding"),
+    ]
+
+
+def startup_banner(*, brain: str = "deterministic (no LLM)",
+                   brain_on: bool = False, scope: str = "authorized targets only",
+                   version: str | None = None) -> str:
+    if version is None:
+        try:
+            from . import __version__ as version
+        except Exception:
+            version = "1.0.0"
+    art = _ASCII
+    if _colour_ok():
+        art = "\x1b[38;5;208m" + art + "\x1b[0m"
+    lines = [art,
+             f"  zeroday v{version} - autonomous pentest agent (pentest only)",
+             f"  brain     {brain}"]
+    for name, desc in engine_status(brain_on):
+        lines.append(f"  {name:<10}{desc}")
+    lines.append(f"  scope     {scope}")
+    lines.append("  What are we hunting today?")
+    return "\n".join(lines)

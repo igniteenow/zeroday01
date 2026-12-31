@@ -1,0 +1,4 @@
+# zeroday 24/7 via cron (alternative to systemd / `zeroday daemon start`).
+# Install:  crontab -e   then paste ONE line (edit the path first).
+# Keeps the scheduler daemon alive across reboots; jobs live in ~/.zeroday/jobs.json.
+@reboot cd /home/YOU/zeroday01 && .venv/bin/zeroday daemon start >> ~/.zeroday/logs/cron.log 2>&1

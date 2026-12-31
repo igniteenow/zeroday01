@@ -195,6 +195,38 @@ Same chat box, plain English:
 `stop` cancels a running task. For a real target you are authorized to
 test: `❯ let's hunt https://your-authorized-target.example`.
 
+### Step 8 — Run it 24/7 (autonomous, on a schedule)
+
+zeroday can hunt on a clock while you sleep. You schedule only targets you
+are authorized to test — that authorization is recorded with the job, and
+the scheduler never widens scope on its own.
+
+```bash
+# Schedule recurring hunts (interval OR cron expression):
+zeroday schedule add http://127.0.0.1:5001 --every 2h
+zeroday schedule add https://your-authorized-target.example --cron "0 3 * * *"
+zeroday schedule list            # ids, schedule, last status, run count
+zeroday schedule cancel <id>     # stop a job
+
+# Start the 24/7 daemon (detached; PID + log under ~/.zeroday/):
+zeroday daemon start
+zeroday daemon status
+zeroday daemon stop
+```
+
+Jobs live in `~/.zeroday/jobs.json`, survive restarts, keep run history and
+report paths, and back off automatically if a target keeps failing. In the
+chat box the same thing is: `schedule <url> every 2h`, `jobs`,
+`cancel job <id>`.
+
+**Survive reboots** — pick your OS:
+
+| OS | One command |
+|---|---|
+| Kali / Ubuntu / Debian / Red Hat / Fedora (systemd) | `./scripts/service/install-systemd.sh` |
+| Any Linux/macOS (cron) | paste the line from `scripts/service/zeroday.cron` into `crontab -e` |
+| Windows (Task Scheduler) | `powershell -ExecutionPolicy Bypass -File scripts\service\install-windows-task.ps1` |
+
 ### Approval prompts — why it sometimes asks yes/no
 
 Before running a shell command, creating a tool, or hunting a
