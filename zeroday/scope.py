@@ -179,6 +179,7 @@ class Scope:
         scheme: str = "http",
         port: int | None = None,
         excluded=(),
+        exact_hosts=(),
     ) -> None:
         self.target_host = target_host
         self.allowed = frozenset(allowed)
@@ -189,6 +190,12 @@ class Scope:
         self.include_subdomains = include_subdomains
         self.scheme = scheme
         self.port = port
+        # Conversational exact-host scope ("only 127.0.0.1"): when set,
+        # ONLY these hosts are allowed — the loopback model must not
+        # widen 127.0.0.1 to localhost, nor exact host to subdomains.
+        self.exact_hosts = frozenset(
+            str(h).strip().lower() for h in exact_hosts
+            if str(h).strip())
 
     # ------------------------------------------------------------------ #
     # construction
@@ -273,6 +280,8 @@ class Scope:
         host = host.rstrip(".").lower()
         if self._host_excluded(host):
             return False
+        if self.exact_hosts:
+            return host in self.exact_hosts
         if self.target_is_loopback:
             return _is_loopback_host(host)
         for entry in self.allowed:
@@ -491,3 +500,41 @@ class Scope:
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return f"Scope(target={self.target_host!r}, allowed={sorted(self.allowed)!r})"
+
+
+def scope_from_session(scope: dict | None, target: str | None = None):
+    """Build the ONE Scope from conversational session scope.
+
+    Phase-2 unification: browser/replay/identities/traffic/HAR all take
+    this Scope instead of rebuilding ``Scope.from_target`` (which
+    silently re-widened exact-host scope to subdomains and loopback
+    scope to every loopback name). Returns None when no conversational
+    scope is pinned — callers fall back to their target-derived scope.
+    """
+    scope = scope or {}
+    hosts = [str(h).strip().lower() for h in scope.get("hosts") or []
+             if str(h).strip()]
+    excluded = [str(h).strip().lower()
+                for h in scope.get("excluded") or [] if str(h).strip()]
+    if not hosts and not excluded:
+        return None
+    include_subdomains = bool(scope.get("include_subdomains"))
+    target_host = _parse_host(target) if target else None
+    if not hosts:
+        # Exclusions only: base scope from the target, minus excluded.
+        if not target:
+            return None
+        return Scope.from_target(target, excluded=excluded)
+    allowed: set[str] = set(hosts)
+    if include_subdomains:
+        allowed |= {"*." + h for h in hosts}
+    anchor = target_host if target_host in hosts else hosts[0]
+    return Scope(
+        target_host=anchor,
+        allowed=allowed,
+        target_is_ip=_is_ip(anchor),
+        target_is_loopback=_is_loopback_host(anchor),
+        include_subdomains=include_subdomains,
+        excluded=excluded,
+        exact_hosts=() if include_subdomains else tuple(hosts),
+    )

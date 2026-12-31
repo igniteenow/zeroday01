@@ -810,6 +810,7 @@ def diff_row(req: MatrixRequest, responses: dict,
 def run_authz_matrix(target: str, requests: list[MatrixRequest],
                      identities: list[Identity] | None = None, *,
                      approved: bool = False, timeout: float = 10.0,
+                     scope=None,
                      rate_limit: float = 0.0, on_event=None,
                      client_factory=None) -> MatrixResult:
     """Replay ``requests`` as each configured identity and diff.
@@ -854,7 +855,8 @@ def run_authz_matrix(target: str, requests: list[MatrixRequest],
         emit(f"👤 identity-diff blocked: {result.error}")
         return result
     try:
-        scope = Scope.from_target(target)
+        # Session scope (exact-host) wins; never re-widen via from_target.
+        scope = scope or Scope.from_target(target)
     except ValueError as e:
         result.error = f"unparseable target: {e}"
         emit(f"👤 identity-diff blocked: {result.error}")

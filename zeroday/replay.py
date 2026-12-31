@@ -202,6 +202,7 @@ def _verdict(finding: Finding, new_status, new_body: str,
 
 def replay_finding(finding: Finding, *, target_base: str | None = None,
                    report_target: str | None = None, approved: bool = False,
+                   scope=None,
                    timeout: float = 10.0, on_event=None,
                    client=None) -> ReplayResult:
     """Re-send the stored payload request and verdict the response.
@@ -238,7 +239,8 @@ def replay_finding(finding: Finding, *, target_base: str | None = None,
 
     scope_origin = target_base or report_target or url
     try:
-        scope = Scope.from_target(scope_origin)
+        # Session scope (exact-host) wins; never re-widen via from_target.
+        scope = scope or Scope.from_target(scope_origin)
     except ValueError as e:
         result.error = f"unparseable scope origin: {e}"
         emit(f"↻ replay blocked: {result.error}")

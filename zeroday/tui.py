@@ -189,6 +189,15 @@ class Deck(ScrollFollow, App):
         self._user_scroll(self._transcript(), event.action)
         self._paint_footer()
 
+    def on_key(self, event) -> None:
+        # Bubble-phase belt: heal any mouse fragment that reached the
+        # composer (the stateful recognizer in ChatBox is layer one;
+        # this catches assembly by any other route, hunt running or not).
+        try:
+            self.query_one("#composer", ChatBox)._heal()
+        except Exception:
+            pass
+
     def on_mouse_scroll_up(self, event) -> None:
         self._wheel(event, "line_up")
 

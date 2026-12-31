@@ -151,3 +151,116 @@ def test_feed_pauses_while_reading_history_and_resumes():
             await pilot.pause()
             assert t.scroll_target_y >= t.max_scroll_y - 2
     asyncio.run(go())
+
+
+# Ahmi's exact leaked sequence (photo 2026-12-31 09:19 EST, during a
+# hunt): SGR wheel button 64, ESC eaten, fragments interleaved, doubled
+# 'MM', truncated tail. Root cause was per-character sanitizing in
+# _on_key: each char passed alone and the sequence assembled in the
+# composer. These tests feed it CHAR BY CHAR as key events — inserting
+# the whole string at once (the old test) never reproduced the bug.
+AHMI_LEAK = ("[<64;92;19M[<64;92;19M[<64;107;21M[<64;107;20M7;20M"
+             "[<64;107;20M[<64;107;21M[<64;107;21MM[<64;95;17M"
+             "[<64;95;17M[<64;95;17M[<64;95")
+
+
+def test_strip_exact_ahmi_leak_and_variants():
+    assert strip_mouse_sequences(AHMI_LEAK) == ""
+    assert strip_mouse_sequences("[<65;10;5m") == ""      # wheel down, release
+    assert strip_mouse_sequences("[<0;10;5M[<35;11;5M") == ""  # click+move
+    assert strip_mouse_sequences("[<64;95") == ""          # truncated tail
+    assert strip_mouse_sequences("64;92;19M") == ""        # bare report
+    assert strip_mouse_sequences("hello [<64;1;2M world") == "hello  world"
+    assert strip_mouse_sequences("[<div>") == "[<div>"     # not mouse-shaped
+
+
+def test_exact_leak_char_by_char_during_hunt_never_types():
+    async def go():
+        app = _deck()
+        async with app.run_test(size=(120, 32)) as pilot:
+            await pilot.pause()
+            _fill(app)
+            await pilot.pause()
+            t = app._transcript()
+            box = app.query_one("#composer")
+            bottom = t.scroll_target_y
+            # Simulate hunt-running state: busy, composer focused.
+            app._busy = True
+            app.state = "hunting"
+            box.focus()
+            for ch in AHMI_LEAK:
+                await pilot.press(ch)
+            await pilot.pause()
+            assert box.text == "", repr(box.text)
+            # Wheel-up fragments scrolled the chat instead of typing.
+            assert t.scroll_target_y < bottom
+            # Truncated tail '[<64;95' is buffered, then dropped on
+            # timeout — it must never flush into the composer.
+            await pilot.pause(0.6)
+            assert box.text == "", repr(box.text)
+            app._busy = False
+    asyncio.run(go())
+
+
+def test_wheel_click_move_during_hunt_scroll_not_type():
+    async def go():
+        app = _deck()
+        async with app.run_test(size=(120, 32)) as pilot:
+            await pilot.pause()
+            _fill(app)
+            await pilot.pause()
+            t = app._transcript()
+            box = app.query_one("#composer")
+            app._busy = True
+            app.state = "hunting"
+            from textual import events
+            bottom = t.scroll_target_y
+            # Real mouse events over the composer: wheel up/down,
+            # click, move — none may type; wheel scrolls chat.
+            app.post_message(events.MouseScrollUp(
+                box, 5, 5, 0, -1, 64, False, False, False,
+                screen_x=5, screen_y=30))
+            await pilot.pause()
+            assert t.scroll_target_y < bottom
+            before = t.scroll_target_y
+            app.post_message(events.MouseScrollDown(
+                box, 5, 5, 0, 1, 65, False, False, False,
+                screen_x=5, screen_y=30))
+            app.post_message(events.MouseMove(
+                box, 6, 5, 1, 0, 35, False, False, False,
+                screen_x=6, screen_y=30))
+            await pilot.click("#composer")
+            await pilot.pause()
+            assert t.scroll_target_y > before
+            assert box.text == ""
+            # Leaked SGR click/move/wheel-down as key chars too.
+            for ch in "[<0;10;5M[<35;11;5M[<65;10;5m":
+                await pilot.press(ch)
+            await pilot.pause()
+            assert box.text == "", repr(box.text)
+            app._busy = False
+    asyncio.run(go())
+
+
+def test_self_heal_clears_prefilled_fragments_and_typing_survives():
+    async def go():
+        app = _deck()
+        async with app.run_test(size=(120, 32)) as pilot:
+            await pilot.pause()
+            box = app.query_one("#composer")
+            # Fragments already in the composer auto-clear (interval heal).
+            box.text = AHMI_LEAK
+            await pilot.pause(0.7)
+            assert box.text == "", repr(box.text)
+            # Legit typing that merely resembles fragments survives:
+            # brackets, code, numbers, semicolons.
+            for ch in "arr[0] = [1;2]":
+                await pilot.press(ch)
+            await pilot.pause(0.6)
+            assert box.text == "arr[0] = [1;2]", repr(box.text)
+            box.text = ""
+            for ch in "hunt 127.0.0.1:5001":
+                await pilot.press(ch)
+            await pilot.pause(0.6)
+            assert box.text == "hunt 127.0.0.1:5001", repr(box.text)
+    asyncio.run(go())

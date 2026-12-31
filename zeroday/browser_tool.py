@@ -457,7 +457,7 @@ def _playwright_browse(url, scope, identity, timeout_ms, screenshot_path,
             "note": ""}
 
 
-def browse_url(url: str, *, target: str | None = None,
+def browse_url(url: str, *, target: str | None = None, scope=None,
                allow_hosts: list[str] | None = None,
                identity=None, identity_name: str | None = None,
                approved: bool = False, screenshot: str | Path | None = None,
@@ -478,7 +478,8 @@ def browse_url(url: str, *, target: str | None = None,
     if parts.scheme not in ("http", "https") or not parts.hostname:
         return _result(url=raw, blocked=True,
                        error=f"unparseable URL (fail-closed): {url!r}")
-    scope = Scope.from_target(target or raw, extra_allowed=allow_hosts)
+    # Session scope (exact-host) wins; never re-widen via from_target.
+    scope = scope or Scope.from_target(target or raw, extra_allowed=allow_hosts)
     ok, reason = scope.check_url(raw)
     if not ok or not scope.egress_allowed(raw):
         return _result(url=redact_url(raw), blocked=True,

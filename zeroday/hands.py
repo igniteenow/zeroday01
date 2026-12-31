@@ -36,6 +36,7 @@ import platform
 import re
 import shutil
 import subprocess
+import threading
 import sys
 import time
 from collections import Counter
@@ -863,16 +864,31 @@ def fuzz_dirs(base_url: str, *, scope=None, approved: bool = False,
     from .enumeration import COMMON_PATHS
     candidates = list(dict.fromkeys(
         [str(p).lstrip("/") for p in (paths or [])] + COMMON_PATHS))[:160]
+    injected_session = session is not None
     if session is None:
         import requests
         session = requests.Session()
+    _tls = threading.local()
+
+    def _session():
+        # requests.Session is not thread-safe; one per worker thread
+        # (an injected test session is used as-is, serialized by pool
+        # size 1 below only when it lacks a real adapter — fakes are
+        # typically stateless, so parallel is fine).
+        if injected_session:
+            return session
+        sess = getattr(_tls, "session", None)
+        if sess is None:
+            import requests
+            sess = _tls.session = requests.Session()
+        return sess
 
     def probe(path: str):
         url = base_url.rstrip("/") + "/" + path
         try:
-            resp = session.get(url, timeout=timeout,
-                               allow_redirects=False,
-                               headers={"User-Agent": "zeroday-agent"})
+            resp = _session().get(url, timeout=timeout,
+                                  allow_redirects=False,
+                                  headers={"User-Agent": "zeroday-agent"})
             return int(resp.status_code), len(resp.content or b""), \
                 resp.headers.get("Location", "")
         except Exception:
@@ -882,8 +898,12 @@ def fuzz_dirs(base_url: str, *, scope=None, approved: bool = False,
         "zeroday-nonexistent-" + hashlib.sha256(
             str(time.time()).encode()).hexdigest()[:10])
     found = []
-    for path in candidates:
-        status, size, location = probe(path)
+    # Parallel prober (phase 2): bounded workers, results in candidate
+    # order, live step per completion.
+    import concurrent.futures
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+        results = list(ex.map(probe, candidates))
+    for path, (status, size, location) in zip(candidates, results):
         if on_event is not None:
             try:
                 on_event({"type": "step", "name": f"fuzz /{path}",

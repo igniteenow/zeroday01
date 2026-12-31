@@ -919,14 +919,14 @@ def _params_of(ex: Exchange) -> list[str]:
 
 
 def exchanges_surface(exchanges: list[Exchange],
-                      target: str | None = None) -> list[dict]:
+                      target: str | None = None, scope=None) -> list[dict]:
     """Deduped enumeration surface ``[{method, path, params, url}]``.
 
     With ``target`` only in-scope exchanges contribute (scope never widens
     by import); without one, every observed host contributes — recording
     observed surface sends nothing.
     """
-    scope = Scope.from_target(target) if target else None
+    scope = scope or (Scope.from_target(target) if target else None)
     merged: dict[tuple, dict] = {}
     for ex in exchanges:
         if ex.method == "CONNECT" or not ex.host:
@@ -945,23 +945,24 @@ def exchanges_surface(exchanges: list[Exchange],
 
 
 def traffic_surface(target: str, store: TrafficStore | None = None,
-                    limit: int = 2000) -> list[dict]:
+                    limit: int = 2000, scope=None) -> list[dict]:
     """Surface for ``target`` from recorded traffic (hunt enumeration feed)."""
     own = store is None
     store = store or TrafficStore()
     try:
-        return exchanges_surface(store.list(limit=limit), target=target)
+        return exchanges_surface(store.list(limit=limit), target=target,
+                                 scope=scope)
     finally:
         if own:
             store.close()
 
 
 def feed_graph(exchanges: list[Exchange], target: str | None = None,
-               graph_db=None) -> int:
+               graph_db=None, scope=None) -> int:
     """Record observed endpoints/params into the dual graph. Returns the
     number of endpoint rows fed. Best-effort: graph failures never break
     capture/import."""
-    surface = exchanges_surface(exchanges, target=target)
+    surface = exchanges_surface(exchanges, target=target, scope=scope)
     if not surface:
         return 0
     try:
@@ -1060,14 +1061,14 @@ def _headers_from_har(items) -> dict:
 
 def import_har(data: dict, store: TrafficStore, *,
                target: str | None = None, graph_db=None,
-               feed: bool = True) -> dict:
+               feed: bool = True, scope=None) -> dict:
     """Import a parsed HAR document. Secrets are redacted on the way in
     (the store boundary does it), endpoints feed the graph. Sends nothing."""
     log = data.get("log") if isinstance(data, dict) else None
     entries = (log or {}).get("entries") if isinstance(log, dict) else None
     if not isinstance(entries, list):
         raise ValueError("not a HAR file: missing log.entries")
-    scope = Scope.from_target(target) if target else None
+    scope = scope or (Scope.from_target(target) if target else None)
     imported: list[Exchange] = []
     skipped = 0
     for entry in entries:
@@ -1113,8 +1114,9 @@ def import_har(data: dict, store: TrafficStore, *,
             duration_ms=entry.get("time")
             if isinstance(entry.get("time"), (int, float)) else None,
             note="har import", ts=ts))
-    surface = exchanges_surface(imported, target=target)
-    fed = feed_graph(imported, target=target, graph_db=graph_db) if feed else 0
+    surface = exchanges_surface(imported, target=target, scope=scope)
+    fed = feed_graph(imported, target=target, graph_db=graph_db,
+                     scope=scope) if feed else 0
     return {"imported": len(imported), "skipped": skipped,
             "endpoints": len(surface), "graph_fed": fed,
             "surface": surface,
@@ -1286,7 +1288,7 @@ def repeater(store: TrafficStore, selector: str, *,
              headers: dict | None = None, body: str | None = None,
              target: str | None = None, approved: bool = False,
              timeout: float = 15.0, upstream_ca: str | None = None,
-             sender=None, graph_db=None) -> RepeaterResult:
+             sender=None, graph_db=None, scope=None) -> RepeaterResult:
     """Edit + resend one exchange (or a bare URL), scope-gated, diffed.
 
     Scope: ``target`` if declared, else the original exchange's origin.
@@ -1336,7 +1338,7 @@ def repeater(store: TrafficStore, selector: str, *,
             send_headers[k] = v
     send_body = base_body if body is None else body
 
-    scope = Scope.from_target(target or base_url)
+    scope = scope or Scope.from_target(target or base_url)
     ok, reason = scope.check_url(send_url)
     if not ok or not scope.egress_allowed(send_url):
         return RepeaterResult(

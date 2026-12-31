@@ -960,6 +960,12 @@ findings and reports. Talk in plain words; follow-ups use session state:
 ❯ fuzz directories on http://127.0.0.1:5001 · install ffuf · tool status
 ❯ write probe.py with content: print(1) · run python code: print(6*7)
 ❯ what are you doing · where did you stop · why did you stop
+❯ start recon on example.com · enumerate subdomains of example.com
+❯ check live hosts · port scan 127.0.0.1 · collect urls for example.com
+❯ extract endpoints from JS on http://127.0.0.1:5001 · find parameters on http://127.0.0.1:5001/search
+❯ fingerprint http://127.0.0.1:5001 · look at the subdomains · look at live targets
+❯ plan of attack for example.com · what would you check next
+❯ import capture.har
 ```
 
 Work orders are never treated as small talk, even when they start with
@@ -1008,6 +1014,46 @@ from chat, Activity and session files. Sessions persist (target, source
 root, last findings/report, redacted history) under
 `~/.zeroday/sessions/<id>.json` and resume with `--session <id>`.
 `stop` cancels a running task cooperatively between tool calls/phases.
+
+**Recon is a first-class chat task** (phase 2): `start recon on X` runs a
+scope-labelled sweep — fingerprint, subdomain enumeration (passive
+crt.sh/cert-transparency + wayback + DNS brute with a small wordlist),
+live-host probing, port scan (builtin socket connect scan of top ports,
+plus nmap when installed), historical URL collection, JS endpoint
+extraction and hidden-parameter discovery. Passive discovery may
+*report* any subdomain, but active probing touches **in-scope hosts
+only** — everything else is labelled `passive-only (report only, never
+probed)`. Results persist to the session surface and the dual graph
+(assets) and seed the hunt frontier, so `look at the subdomains`,
+`show directories` and `look at live targets` answer from recorded
+state with no new traffic, and a later `hunt` attacks the discovered
+surface. Steps compose in one plan (`enumerate subdomains of X then
+hunt it`). Downloading or importing a HAR feeds its parsed
+endpoints/hosts into the traffic store, graph, session surface and
+frontier immediately (in-scope only; sends nothing; secrets redacted),
+and browser/replay/identity-matrix/repeater all enforce the one pinned
+session scope — exact-host scope is never re-widened.
+
+**Playbook + lessons:** a 30-years methodology layer ranks hypotheses
+from what recon actually observed (tech, endpoints, params, findings)
+with the next test for each, chains tiny confirmed/suspected vulns via
+a capability ledger (a chain is confirmed only when both parents are),
+and reports untested surface as UNKNOWN, never safe. `plan of attack
+for X` / `what would you check next` answer from it, and the hunt's
+decision phase uses the hypotheses to order attack modules. Lessons
+are persisted per target/tech and recalled at task/hunt start
+("last time on this target/tech: …").
+
+**LLM coordination repair:** if the model prints tool calls as text,
+JSON, fenced blocks, `<tool_call>` tags or DeepSeek special tokens,
+they are parsed and executed; malformed arguments are repaired or the
+error is sent back once for self-repair; the loop runs
+plan→act→observe→replan with structured context (scope, target, task
+state, graph/coverage, findings, planner, lessons) refreshed each
+round and tool results summarized/redacted/capped. A questions-only,
+refusing or stalling model on a do-task gets one guard reframe, then
+the deterministic engine executes the parsed intent — approval and
+scope gates still apply.
 
 ## Client-grade report + issue exports (Jira / GitHub / CSV)
 

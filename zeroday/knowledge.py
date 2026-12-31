@@ -120,6 +120,21 @@ def _migrate(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_outcomes_stack ON outcomes(stack_sig, module)")
     # Research cache: CVE/technique lookups are expensive and rate-limited —
     # cache them so repeat engagements against the same stack are instant.
+    # Playbook lessons: per-target/tech senior-hacker memory, recalled
+    # at hunt/task start ("last time on this tech...").
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS lessons (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            host        TEXT NOT NULL DEFAULT '',
+            stack_sig   TEXT NOT NULL DEFAULT 'generic',
+            surface     TEXT NOT NULL DEFAULT '',
+            lesson      TEXT NOT NULL,
+            outcome     TEXT NOT NULL DEFAULT '',
+            created_at  REAL NOT NULL
+        )""")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_lessons_host_sig "
+        "ON lessons(host, stack_sig)")
     conn.execute("""
         CREATE TABLE IF NOT EXISTS research_cache (
             key         TEXT PRIMARY KEY,
@@ -232,6 +247,44 @@ class KnowledgeStore:
             "FROM outcomes WHERE stack_sig = ? GROUP BY module",
             (stack_sig,),
         ).fetchall()]
+
+    # ------------------------------------------------------------ lessons
+
+    def record_lesson(self, *, host: str = "", stack_sig: str = "generic",
+                      surface: str = "", lesson: str = "",
+                      outcome: str = "") -> None:
+        """Persist one playbook lesson (deduped by host+sig+lesson)."""
+        if not lesson:
+            return
+        cur = self._conn.execute(
+            "SELECT id FROM lessons WHERE host = ? AND stack_sig = ? "
+            "AND lesson = ?", (host, stack_sig, lesson)).fetchone()
+        if cur:
+            self._conn.execute(
+                "UPDATE lessons SET created_at = ?, outcome = ? "
+                "WHERE id = ?", (time.time(), outcome, cur["id"]))
+        else:
+            self._conn.execute(
+                "INSERT INTO lessons (host, stack_sig, surface, lesson, "
+                "outcome, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (host, stack_sig, surface, lesson, outcome, time.time()))
+        self._conn.commit()
+
+    def recall_lessons(self, *, host: str = "",
+                       stack_sig: str = "generic",
+                       limit: int = 5) -> list[dict]:
+        """Lessons for this host first, then this stack signature."""
+        rows = [dict(r) for r in self._conn.execute(
+            "SELECT * FROM lessons WHERE host = ? AND host != '' "
+            "ORDER BY created_at DESC LIMIT ?", (host, limit)).fetchall()]
+        if len(rows) < limit:
+            seen = {r["id"] for r in rows}
+            rows += [dict(r) for r in self._conn.execute(
+                "SELECT * FROM lessons WHERE stack_sig = ? "
+                "AND stack_sig != 'generic' "
+                "ORDER BY created_at DESC LIMIT ?",
+                (stack_sig, limit)).fetchall() if r["id"] not in seen]
+        return rows[:limit]
 
     # ------------------------------------------------------- research cache
 

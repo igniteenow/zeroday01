@@ -94,11 +94,18 @@ def validate_brain(brain) -> list[str]:
     return warnings
 
 
+# EVERY SGR variant: any button (0 click, 35 move, 64/65 wheel, ...),
+# any coordinates, press M / release m, doubled terminators ('...21MM'
+# when a fragment interleaves), bare reports whose '[<' was eaten
+# ('64;92;19M'), partial fragments ('7;20M'), and truncated tails
+# ('[<64;95' at end of text — the rest never arrived).
 _MOUSE_SEQ = re.compile(
-    r"(?:\x1b)?\[<\d{1,3};\d{1,4};\d{1,4}[Mm]"
+    r"(?:\x1b)?\[<\d{1,4};\d{1,5};\d{1,5}[Mm]+"
     r"|(?:\x1b)?\[M.{3}"          # legacy X10 mouse report
-    r"|(?:\x1b)?\[\d{1,3};\d{1,4};\d{1,4}[Mm]"  # SGR w/o '<'
-    r"|\d{1,3};\d{1,4}M")  # leaked fragment '129;27M'
+    r"|(?:\x1b)?\[\d{1,4};\d{1,5};\d{1,5}[Mm]+"  # SGR w/o '<'
+    r"|\d{1,4};\d{1,5};\d{1,5}[Mm]+"   # bare '64;92;19M'
+    r"|\d{1,4};\d{1,5}[Mm]+"            # leaked fragment '7;20M'
+    r"|(?:\x1b)?\[<\d*(?:;\d*){0,2}$")  # truncated tail '[<64;95'
 
 # Other terminal escape fragments that must never type into the composer:
 # bracketed-paste markers, and *runs* of arrow-key fragments. With mouse
@@ -219,6 +226,21 @@ class ChatBox(TextArea):
     transcript; Up/Down/Home/End scroll it when the composer is empty
     (multiline editing untouched otherwise); Ctrl+Up/Down/Home/End
     always scroll.
+
+    Mouse-leak defence (Ahmi, Kali in Windows Terminal, 2026-12-31):
+    during a hunt the wheel arrived as literal key characters —
+    '[<64;92;19M[<64;107;20M7;20M...' typed into the composer. Root
+    cause: the old _on_key sanitized ONE character at a time, and
+    '[', '<', '6', '4', ';' each pass strip_mouse_sequences unchanged,
+    so the sequence assembled itself in the composer even though the
+    whole-string regex covered it (insert()/paste were fine). The fix
+    is a STATEFUL cross-key recognizer: characters that could start an
+    SGR/CSI/SS3/fragment sequence are buffered (never inserted) until
+    the terminator proves it is a mouse report (swallowed; wheel
+    buttons 64/65 scroll the chat) or a mismatch/timeout proves it is
+    typing (flushed literally, so '[hello' and 'arr[0]' still work).
+    A post-insert self-heal re-strips the full composer text as a
+    second layer, so fragments already sitting in the box auto-clear.
     """
 
     class Submitted(Message):
@@ -232,15 +254,62 @@ class ChatBox(TextArea):
             super().__init__()
 
     # A '[' (or SS3 'O') immediately followed (<60ms) by A/B/C/D is a
-    # leaked arrow-key fragment from alternate-scroll, not typing: the
-    # '[' is removed and A/B scroll the chat instead. Typing a literal
-    # '[A' slower than that, or pasting it, keeps the text.
+    # leaked arrow-key fragment from alternate-scroll, not typing.
     _FRAG_WINDOW_S = 0.06
+    # Buffered potential-sequence chars resolve after this long with no
+    # next key: mouse-shaped buffers drop, plain typing flushes.
+    _SEQ_TIMEOUT_S = 0.4
+    # A stray 'M'/'m' this soon after a swallowed mouse report is the
+    # doubled terminator ('...21MM[<...'), not typing.
+    _STRAY_M_WINDOW_S = 0.3
+
+    # Complete leaked sequences (ESC eaten) and their prefixes.
+    _SEQ_COMPLETE = re.compile(
+        r"\[<\d{1,4};\d{1,5};\d{1,5}[Mm]"      # SGR mouse, any button
+        r"|\[\d{1,4};\d{1,5};\d{1,5}[Mm]"      # SGR w/o '<'
+        r"|\[M.{3}"                            # X10 mouse
+        r"|\[20[01]~"                          # bracketed paste
+        r"|\[\d{1,3}(?:;\d{1,3})*[ABCDHF~]"    # CSI keys [1;5A [5~ [H
+        r"|\[[ABCDHF]"                         # bare CSI arrow/home/end
+        r"|\d{1,4};\d{1,5}[Mm]")               # bare fragment '7;20M'
+    _SEQ_PREFIX = re.compile(
+        r"\[<(\d*(;\d*){0,2})?"
+        r"|\[\d*(;\d*){0,2}"
+        r"|\[M.{0,2}"
+        r"|\["
+        r"|\d+(;\d*)?")
+    _SGR_BUTTON = re.compile(r"\[<?(\d{1,4});")
 
     def __init__(self) -> None:
         super().__init__(id="composer", show_line_numbers=False, soft_wrap=True)
         self._frag_char = ""
         self._frag_at = 0.0
+        self._seq_buf = ""
+        self._seq_timer = None
+        self._last_mouse_at = 0.0
+        self._seq_empty = True
+        self._seq_started_at = 0.0
+
+    # ------------------------------------------------------ self-heal
+
+    def on_mount(self) -> None:
+        # Second layer: fragments that somehow landed in the composer
+        # (assembled before this fix, IME, driver quirks) auto-clear.
+        self.set_interval(0.5, self._heal)
+
+    def _heal(self) -> None:
+        try:
+            text = self.text
+        except Exception:
+            return
+        cleaned = strip_mouse_sequences(text)
+        if cleaned != text:
+            self.text = cleaned
+            try:
+                lines = cleaned.split("\n")
+                self.cursor_location = (len(lines) - 1, len(lines[-1]))
+            except Exception:
+                pass
 
     def insert(self, text, *args, **kwargs):
         return super().insert(strip_mouse_sequences(str(text)), *args, **kwargs)
@@ -255,6 +324,104 @@ class ChatBox(TextArea):
             return
         await super()._on_paste(event)
 
+    # ------------------------------------------- cross-key recognizer
+
+    def _seq_is_prefix(self, buf: str) -> bool:
+        return bool(self._SEQ_PREFIX.fullmatch(buf))
+
+    def _seq_complete(self, buf: str) -> bool:
+        return bool(self._SEQ_COMPLETE.fullmatch(buf))
+
+    def _arm_seq_timer(self) -> None:
+        if self._seq_timer is not None:
+            try:
+                self._seq_timer.stop()
+            except Exception:
+                pass
+        try:
+            self._seq_timer = self.set_timer(
+                self._SEQ_TIMEOUT_S, self._seq_timeout)
+        except Exception:
+            self._seq_timer = None
+
+    def _seq_timeout(self) -> None:
+        self._seq_timer = None
+        self._resolve_seq_buf()
+
+    def _resolve_seq_buf(self) -> None:
+        """Timeout/mismatch: mouse-shaped buffers drop ('[<64;95'
+        truncated tail); plain typing flushes literally ('[', '2026')."""
+        buf, self._seq_buf = self._seq_buf, ""
+        if not buf:
+            return
+        if re.fullmatch(r"\[<\d.*|\[\d+;\d*|\d+;\d+", buf, re.DOTALL) and (
+                re.match(r"\[<\d", buf)
+                or time.monotonic() - self._last_mouse_at
+                <= self._STRAY_M_WINDOW_S + self._SEQ_TIMEOUT_S):
+            return  # truncated mouse report — never type it
+        # Bypass insert()'s strip: this is proven-literal typing.
+        TextArea.insert(self, buf)
+
+    def _swallow_seq(self, buf: str) -> None:
+        self._seq_buf = ""
+        self._last_mouse_at = time.monotonic()
+        m = self._SGR_BUTTON.match(buf)
+        button = int(m.group(1)) if m else None
+        if button == 64 or buf in ("[A", "[1;5A"):
+            self.post_message(self.ScrollChat("line_up"))
+        elif button == 65 or buf in ("[B", "[1;5B"):
+            self.post_message(self.ScrollChat("line_down"))
+        elif buf == "[A":
+            self.post_message(self.ScrollChat("line_up"))
+        elif buf == "[B":
+            self.post_message(self.ScrollChat("line_down"))
+
+    def _feed_seq_char(self, ch: str) -> bool:
+        """Feed one printable char to the recognizer. True = consumed
+        (buffered or swallowed); False = not sequence-shaped, type it."""
+        now = time.monotonic()
+        if self._seq_buf:
+            candidate = self._seq_buf + ch
+            if re.fullmatch(r"\[[ABCDHF]", candidate) and not (
+                    self._seq_empty or now - self._seq_started_at
+                    <= self._FRAG_WINDOW_S * 2):
+                # Slow-typed '[A' after real text is code, not a leak.
+                self._resolve_seq_buf()
+                return self._feed_seq_char(ch)
+            if self._seq_complete(candidate):
+                self._swallow_seq(candidate)
+                return True
+            if self._seq_is_prefix(candidate):
+                self._seq_buf = candidate
+                self._arm_seq_timer()
+                return True
+            # Mismatch: resolve what we held, then judge ch afresh.
+            self._resolve_seq_buf()
+            return self._feed_seq_char(ch)
+        # Stray doubled terminator right after a mouse report.
+        if ch in "Mm" and now - self._last_mouse_at <= \
+                self._STRAY_M_WINDOW_S and self._last_mouse_at:
+            self._last_mouse_at = now
+            return True
+        if ch == "[":
+            self._seq_buf = ch
+            self._seq_empty = not self.text.strip()
+            self._seq_started_at = now
+            self._arm_seq_timer()
+            return True
+        # Bare fragment '7;20M': only start buffering digits when the
+        # composer is empty or a mouse report just landed — mid-text
+        # numbers type normally (self-heal covers assembled fragments).
+        if ch.isdigit() and (not self.text.strip()
+                             or now - self._last_mouse_at
+                             <= self._STRAY_M_WINDOW_S + 0.2):
+            self._seq_buf = ch
+            self._seq_empty = not self.text.strip()
+            self._seq_started_at = now
+            self._arm_seq_timer()
+            return True
+        return False
+
     def _scroll(self, event, action: str) -> None:
         event.prevent_default()
         event.stop()
@@ -264,32 +431,41 @@ class ChatBox(TextArea):
         key = event.key
         ch = getattr(event, "character", None) or ""
         now = time.monotonic()
-        # Leaked arrow fragment: '[A' / '[B' / 'OA' arriving as key chars.
-        # Burst timing, or a lone '[' in an otherwise empty composer
-        # (wheel leak while hunting); 'arr[A' typed as code is preserved.
-        lone_bracket = (self._frag_char == "["
-                        and self.text.strip() == "[")
-        if (ch in "ABCD" and self._frag_char in "[O"
-                and (now - self._frag_at <= self._FRAG_WINDOW_S
-                     or lone_bracket)):
-            self._frag_char = ""
-            event.prevent_default()
-            event.stop()
-            self.action_delete_left()  # remove the '[' just inserted
-            if ch == "A":
-                self.post_message(self.ScrollChat("line_up"))
-            elif ch == "B":
-                self.post_message(self.ScrollChat("line_down"))
+        # Printable chars go through the cross-key recognizer FIRST —
+        # before the composer can insert them one by one. (Escape-key
+        # named keys have no printable character and fall through.)
+        if ch and len(ch) == 1 and ch.isprintable() and \
+                key not in ("enter", "tab"):
+            # SS3 leak 'OA'/'OB': 'O' was inserted as a letter; the
+            # A/B right after it (burst, or lone 'O' in empty box)
+            # proves the pair was an arrow fragment.
+            lone_o = (self._frag_char == "O"
+                      and self.text.strip() == "O")
+            if ch in "ABCD" and self._frag_char == "O" and (
+                    now - self._frag_at <= self._FRAG_WINDOW_S or lone_o):
+                self._frag_char = ""
+                event.prevent_default()
+                event.stop()
+                self.action_delete_left()
+                if ch == "A":
+                    self.post_message(self.ScrollChat("line_up"))
+                elif ch == "B":
+                    self.post_message(self.ScrollChat("line_down"))
+                return
+            if self._feed_seq_char(ch):
+                event.prevent_default()
+                event.stop()
+                self._frag_char = ""
+                return
+            self._frag_char = "O" if ch == "O" else ""
+            self._frag_at = now
+            await super()._on_key(event)
+            self._heal()
             return
-        if ch in "[O":
-            self._frag_char, self._frag_at = ch, now
-        elif ch:
-            self._frag_char = ""
-        # Swallow leaked mouse-report fragments whole; never type them.
-        if ch and strip_mouse_sequences(ch) != ch:
-            event.prevent_default()
-            event.stop()
-            return
+        # Non-printable key: resolve any buffered prefix first so
+        # Enter submits literal typing, not a held-back '['.
+        if self._seq_buf:
+            self._resolve_seq_buf()
         if key == "escape":
             event.prevent_default()
             event.stop()
@@ -297,6 +473,7 @@ class ChatBox(TextArea):
         if key == "enter":
             event.prevent_default()
             event.stop()
+            self._heal()
             self.post_message(self.Submitted(self))
             return
         if key == "ctrl+j":
@@ -327,6 +504,7 @@ class ChatBox(TextArea):
             if key == "end":
                 return self._scroll(event, "bottom")
         await super()._on_key(event)
+        self._heal()
 
 
 class ChatApp(ScrollFollow, App):
@@ -386,6 +564,13 @@ class ChatApp(ScrollFollow, App):
 
     def on_chat_box_scroll_chat(self, event: ChatBox.ScrollChat) -> None:
         self._user_scroll(self._transcript(), event.action)
+
+    def on_key(self, event) -> None:
+        # Bubble-phase belt: whatever reached the composer, heal it.
+        try:
+            self.query_one("#composer", ChatBox)._heal()
+        except Exception:
+            pass
 
     def on_mouse_scroll_up(self, event) -> None:
         self._wheel(event, "line_up")

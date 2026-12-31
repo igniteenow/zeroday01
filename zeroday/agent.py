@@ -151,6 +151,7 @@ class PentestAgent:
         enable_planner: bool = True,
         max_planner_dispatches: int = 24,
         planner_debounce_s: float = 2.0,
+        exact_scope_hosts: list[str] | None = None,
     ) -> None:
         self.target = target
         self.rate_limit = rate_limit
@@ -222,6 +223,12 @@ class PentestAgent:
             target, extra_allowed=extra_allowed,
             include_subdomains=include_subdomains,
             excluded=list(excluded_hosts or []))
+        if exact_scope_hosts:
+            # Conversational exact-host scope: ONLY these hosts, even
+            # loopback aliases (127.0.0.1 != localhost) are refused.
+            self.scope.exact_hosts = frozenset(
+                str(h).strip().lower() for h in exact_scope_hosts
+                if str(h).strip())
         self.client.scope = self.scope
         # Built-in OAST canary: blind SSRF/XXE confirm ONLY on a
         # token-matched callback. Loopback listener; external base via
@@ -1299,7 +1306,7 @@ class PentestAgent:
             known = {(str(r.get("method") or "GET").upper(),
                       str(r.get("path") or "")) for r in surface}
             merged = 0
-            for row in traffic_surface(self.target):
+            for row in traffic_surface(self.target, scope=self.scope):
                 key = (row["method"], row["path"])
                 if row["path"] not in endpoints:
                     endpoints.append(row["path"])
@@ -1479,6 +1486,10 @@ class PentestAgent:
         # triggers as the auditable reason. Outcomes are recorded at
         # finalize against the modules each skill drove.
         plan = self._apply_skills(plan)
+        # Playbook layer (30-years methodology): hypotheses from what
+        # recon proved exists reorder the plan; lessons from prior
+        # hunts on this target/tech are recalled into the feed/report.
+        plan = self._apply_playbook(plan)
         # Cross-worker trace consult: what prior hunts/workers already
         # did on this host, before a single probe is repeated.
         self._consult_prior_traces()
@@ -1513,6 +1524,64 @@ class PentestAgent:
                             "rationale": rationale},
                     dedupe_key=f"intent:{self.hunt_id}:{module}")
         self._graph_write(_intents)
+        return plan
+
+    def _apply_playbook(self, plan):
+        """Playbook hypotheses boost module priorities (demonstrable
+        ordering), chains/UNKNOWNs/lessons land in info + feed.
+        Reorders only — coverage sweep still runs every module."""
+        try:
+            from .playbook import (chain_paths, hypotheses,
+                                   recall_lessons, unknown_notes)
+            observations = {
+                "tech": self.info.get("tech") or [],
+                "waf": self.info.get("waf") or [],
+                "headers": self.info.get("headers") or {},
+                "endpoints": self.info.get("endpoints") or [],
+                "surface": self.info.get("surface") or [],
+                "subdomains": self.info.get("subdomains") or [],
+                "findings": list(self.findings or []),
+            }
+            hyps = hypotheses(observations)
+            lessons = recall_lessons(
+                getattr(self, "knowledge", None), target=self.target,
+                tech=observations["tech"])
+            self.info["playbook"] = {
+                "hypotheses": hyps,
+                "chains": chain_paths(self.findings or []),
+                "unknowns": unknown_notes(observations),
+                "lessons_recalled": lessons,
+            }
+            if lessons:
+                self._decide(
+                    "lessons recalled: " + "; ".join(
+                        str(row.get("lesson", ""))[:90]
+                        for row in lessons[:3]))
+                self._emit({"type": "decision",
+                            "text": "📚 last time on this target/tech: "
+                                    + "; ".join(
+                                        str(r.get("lesson", ""))[:90]
+                                        for r in lessons[:3])})
+            boost: dict[str, tuple[int, str]] = {}
+            for h in hyps:
+                for module in h["modules"]:
+                    if h["priority"] > boost.get(module, (0, ""))[0]:
+                        boost[module] = (h["priority"], h["surface"])
+            for step in plan:
+                if step.module in boost:
+                    priority, surface = boost[step.module]
+                    step.priority = round(
+                        step.priority + priority / 100.0, 3)
+                    step.rationale += (
+                        f" [playbook: {surface} p{priority}]")
+            plan = sorted(plan, key=lambda step: -step.priority)
+            top = ", ".join(
+                f"{h['surface']} (p{h['priority']})" for h in hyps[:4])
+            self._decide(f"playbook hypotheses: {top}")
+            self._emit({"type": "decision",
+                        "text": f"♟ playbook: {top} — modules reordered"})
+        except Exception:
+            pass  # playbook must never fail a hunt
         return plan
 
     def _apply_skills(self, plan):
@@ -2748,6 +2817,38 @@ class PentestAgent:
                     verified=(f.confidence == "confirmed"),
                     target=self.target,
                 )
+            # Playbook lessons: what this hunt taught, per target/tech,
+            # recalled at the next hunt/task start. Confirmed findings
+            # and chains are lessons; a hunt with no proof records the
+            # UNKNOWN surfaces instead of a false 'clean' lesson.
+            try:
+                from .playbook import chain_paths, record_lesson
+                tech = self.info.get("tech") or []
+                confirmed = [f for f in self.findings
+                             if f.confidence == "confirmed"]
+                for f in confirmed[:5]:
+                    record_lesson(
+                        self.knowledge, target=self.target, tech=tech,
+                        surface=str(f.category or ""),
+                        lesson=f"confirmed: {f.title} at {f.endpoint}",
+                        outcome="confirmed")
+                for chain in chain_paths(self.findings)[:3]:
+                    record_lesson(
+                        self.knowledge, target=self.target, tech=tech,
+                        lesson=f"chain ({chain['status']}): "
+                               f"{chain['path']} -> {chain['impact']}",
+                        outcome=chain["status"])
+                if not confirmed:
+                    unknowns = (self.info.get("playbook") or {}).get(
+                        "unknowns") or []
+                    record_lesson(
+                        self.knowledge, target=self.target, tech=tech,
+                        lesson="no confirmed findings; UNKNOWN remains: "
+                               + ("; ".join(unknowns[:2])
+                                  or "untested surface"),
+                        outcome="unknown")
+            except Exception:
+                pass
             # Bounded memory: after learning, compact so the store keeps only
             # what is worth remembering (precise, important, recent).
             pruned = self.knowledge.compact()
