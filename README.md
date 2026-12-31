@@ -246,6 +246,39 @@ chat box the same thing is: `schedule <url> every 2h`, `jobs`,
 | Any Linux/macOS (cron) | paste the line from `scripts/service/zeroday.cron` into `crontab -e` |
 | Windows (Task Scheduler) | `powershell -ExecutionPolicy Bypass -File scripts\service\install-windows-task.ps1` |
 
+### Step 9 — Replay a finding (prove it still exists, or prove it's fixed)
+
+Every confirmed finding is **evidence-bound**: the report stores the exact
+payload request/response that proved it, plus the baseline and
+negative-control request/response where captured, a verbatim evidence quote
+checked against the stored response body, and a stable ID like
+`ZD-1a2b3c4d5e6f`. Secrets (Authorization/Cookie/API keys) are redacted in
+everything stored. To re-test a finding later — after a patch, in a review:
+
+```bash
+# 1. Hunt the demo (Step 6), then list findings in chat to see the IDs:
+#    ❯ summarize findings        →  1. [critical] SQL injection … `ZD-…`
+
+# 2. Replay by stable ID (newest report is found automatically),
+#    or point at a specific report:
+zeroday replay ZD-1a2b3c4d5e6f
+zeroday replay ZD-1a2b3c4d5e6f --report reports/zeroday-<timestamp>.json
+
+# 3. Or replay against the patched/staging copy (same path, new origin):
+zeroday replay ZD-1a2b3c4d5e6f --target http://127.0.0.1:5002
+```
+
+In the chat box the same thing is: `❯ replay finding 1`.
+
+You get a live feed and one honest verdict: **still-reproducible** (the
+evidence quote came back), **fixed** (target answers normally, proof gone),
+or **changed** (endpoint gone / 5xx / unrelated — no honest call possible).
+Exit codes: `0` still-reproducible, `1` fixed, `2` changed/error — so CI
+can gate on it. Replay is scope-gated to the report target (or `--target`
+origin) and asks for approval before re-sending a payload to any
+non-loopback host (`--yes` skips the prompt; only for targets you are
+authorized to test).
+
 ### Approval prompts — why it sometimes asks yes/no
 
 Before running a shell command, creating a tool, or hunting a

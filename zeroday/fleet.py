@@ -25,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
 from .attack import AttackModule, get_module, module_names
-from .findings import Finding
+from .findings import Finding, attach_evidence_bundle
 
 
 # --------------------------------------------------------------------------- #
@@ -126,6 +126,13 @@ class Coordinator:
             return []
         finally:
             _ = started
+        # Bind wire evidence before the worker's transcript is discarded.
+        transcript = getattr(getattr(ctx, "client", None), "transcript", [])
+        for f in findings:
+            try:
+                attach_evidence_bundle(f, transcript)
+            except Exception:
+                pass
         return list(findings)
 
     def run(self, make_ctx, surface_paths: list[str]) -> list[Finding]:

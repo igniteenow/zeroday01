@@ -146,6 +146,10 @@ def _classify(f) -> tuple[str, str | None]:
     title = getattr(f, "title", "") or ""
     tags = " ".join(getattr(f, "tags", []) or [])
     hay = f"{title} {tags}".lower()
+    # Evidence-bound gate: a verbatim quote that is not in the stored
+    # response body cannot carry a confirmed finding, whatever claimed it.
+    if "quote-mismatch" in (getattr(f, "tags", []) or []):
+        return "lead", "medium"
     for pat, cap in _HARDENING:
         if re.search(pat, hay):
             return "hardening", cap

@@ -346,6 +346,61 @@ def _run_agent_chat(argv: list[str]) -> int:
 
 
 
+def _run_replay(argv: list[str]) -> int:
+    """`zeroday replay <finding-id> [--report PATH] [--target BASE] [--yes]`
+
+    Re-sends the stored payload request (scope-gated; non-loopback needs
+    approval) and verdicts still-reproducible / fixed / changed.
+    Exit: 0 still-reproducible, 1 fixed, 2 changed/error/usage.
+    """
+    import argparse as _ap
+    from .livefeed import print_event
+    from .replay import is_loopback_url, replay_from_report
+    ap = _ap.ArgumentParser(prog="zeroday replay")
+    ap.add_argument("finding_id",
+                    help="stable ZD- id, numeric id, or 1-based position")
+    ap.add_argument("--report", metavar="PATH",
+                    help="report JSON (default: newest zeroday-*.json nearby)")
+    ap.add_argument("--target", metavar="BASE",
+                    help="rebase onto another origin (patched/staging); "
+                         "scope is built from this origin")
+    ap.add_argument("--yes", action="store_true",
+                    help="approve replay against a non-loopback target "
+                         "(only for targets you are authorized to test)")
+    args = ap.parse_args(argv)
+    approved = bool(args.yes)
+    if not approved and sys.stdin.isatty():
+        # Peek at the destination to decide whether to prompt: loopback
+        # replays (the demo) never prompt.
+        try:
+            from .replay import find_latest_report, load_report, resolve_finding
+            path = args.report or find_latest_report()
+            data = load_report(path) if path else {}
+            finding, _ = resolve_finding(data.get("findings") or [],
+                                         args.finding_id)
+            url = (args.target or (finding.evidence.url if finding else ""))
+            if url and not is_loopback_url(url):
+                answer = input(
+                    f"Replay finding {args.finding_id} against non-loopback "
+                    f"{url}? Only if authorized. [y/N] ").strip().lower()
+                approved = answer in ("y", "yes")
+                if not approved:
+                    print("[!] replay not approved — nothing sent")
+                    return 2
+        except Exception:
+            pass  # replay_from_report below reports the real error
+    try:
+        result, path = replay_from_report(
+            args.finding_id, args.report, target_base=args.target,
+            approved=approved, on_event=print_event)
+    except (FileNotFoundError, LookupError, ValueError, OSError) as e:
+        print(f"[!] {e}", file=sys.stderr)
+        return 2
+    print(f"[*] report: {path}")
+    print(_clean(result.render()))
+    return {"still-reproducible": 0, "fixed": 1}.get(result.verdict, 2)
+
+
 def _run_schedule(argv: list[str]) -> int:
     """`zeroday schedule add|list|cancel` — 24/7 recurring hunts."""
     import argparse as _ap
@@ -444,6 +499,8 @@ def _main_impl(argv: list[str] | None = None) -> int:
         from .dashboard import main as dashboard_main
         return dashboard_main(argv[1:])
     # `zeroday watch <target> ...` runs the 24/7 autonomous watch daemon.
+    if argv and argv[0] == "replay":
+        return _run_replay(argv[1:])
     if argv and argv[0] == "schedule":
         return _run_schedule(argv[1:])
     if argv and argv[0] == "daemon":

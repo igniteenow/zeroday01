@@ -270,7 +270,11 @@ def to_markdown(findings: list[Finding], info: dict, target: str) -> str:
             lines.append("_None._\n")
         for f in group:
             lines.append(f"### [{f.severity.upper()}] {f.title}")
-            lines.append(f"- **Category:** {f.category}  \n- **Endpoint:** `{f.endpoint}`  \n- **Confidence:** {f.confidence}")
+            lines.append(f"- **ID:** `{f.stable_id}` (replay: `zeroday replay {f.stable_id}`)  \n- **Category:** {f.category}  \n- **Endpoint:** `{f.endpoint}`  \n- **Confidence:** {f.confidence}")
+            if f.evidence_quote:
+                lines.append(f"- **Evidence quote** ({'verified verbatim' if f.quote_verified else 'UNVERIFIED'}): `{f.evidence_quote[:200]}`")
+            _roles = [r for r, e in f.evidence_bundle().items() if e is not None]
+            lines.append(f"- **Evidence bundle:** {', '.join(_roles) or 'payload only'}")
             lines.append(f"- **Description:** {f.description}")
             lines.append(f"- **Remediation:** {f.remediation}")
             if f.poc and cls == "confirmed":
@@ -321,7 +325,8 @@ def to_html(findings: list[Finding], info: dict, target: str) -> str:
               <span class="sev" style="background:{color}">{html.escape(f.severity.upper())}</span>
               <span class="conf">{html.escape(f.confidence)}</span>
               <h3>{html.escape(f.title)}</h3>
-              <div class="meta">category: {html.escape(f.category)} · {html.escape(f.endpoint)}</div>
+              <div class="meta">id: <code>{html.escape(f.stable_id)}</code> · category: {html.escape(f.category)} · {html.escape(f.endpoint)}</div>
+              <p class="poc"><strong>Evidence quote</strong> ({'verified verbatim' if f.quote_verified else 'unverified'}): <code>{html.escape(f.evidence_quote[:300])}</code></p>
               <p>{html.escape(f.description)}</p>
               <p class="fix"><strong>Fix:</strong> {html.escape(f.remediation)}</p>
               <p class="poc"><strong>Reproduce:</strong> <code>{html.escape(f.poc)}</code></p>

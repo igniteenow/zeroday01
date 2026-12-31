@@ -73,6 +73,8 @@ Talk to me in plain words — I drive the whole engine from here:
   audit ./app for auth bugs           white-box SAST audit
   read ./app/auth.py                  read one file (confined, no secrets)
   findings · summarize findings       what we have so far
+  replay finding 3                    re-send finding 3's payload, verdict
+                                      still-reproducible / fixed / changed
   report                              write JSON/MD/HTML reports
   schedule <url> every 2h · jobs      24/7 recurring watch
   doctor · skills · modules · status  environment / library / state
@@ -393,6 +395,10 @@ def parse_intent(text: str, session: AgentChatSession | None = None) -> Intent:
     if re.search(r"\b(list|show)\b.*\b(source|files)\b", blow):
         return Intent("list_source", {"path": path})
 
+    m = re.search(r"\b(?:replay|re-?run|recheck)\s+(?:finding\s+)?"
+                  r"(zd-[0-9a-f]+|\d+)\b", blow)
+    if m:
+        return Intent("replay", {"selector": m.group(1)})
     if re.search(r"\b(findings?|vulnerabilities|bugs found)\b", blow) or \
             (re.search(r"\bsummar", blow) and
              re.search(r"\b(it|that|them|findings?)\b", blow)):
@@ -607,6 +613,8 @@ class AgentChat:
         if self._agent is not None:
             for f in getattr(self._agent, "findings", []) or []:
                 rows.append({
+                    "id": getattr(f, "id", None),
+                    "stable_id": getattr(f, "stable_id", ""),
                     "severity": getattr(f, "severity", "info"),
                     "title": redact(getattr(f, "title", "?")),
                     "endpoint": redact(getattr(f, "endpoint", "")),
@@ -640,9 +648,10 @@ class AgentChat:
                             ("critical", "high", "medium", "low", "info")
                             if counts.get(s))]
         for i, r in enumerate(ranked[:10], 1):
+            sid = f" `{r['stable_id']}`" if r.get("stable_id") else ""
             lines.append(f"{i}. **[{r.get('severity', 'info')}]** "
                          f"{r.get('title', '?')} — `{r.get('endpoint', '')}`"
-                         f" ({r.get('confidence', 'suspected')})")
+                         f" ({r.get('confidence', 'suspected')}){sid}")
         if len(rows) > 10:
             lines.append(f"…and {len(rows) - 10} more — say **report** for "
                          f"the full evidence-backed report.")
@@ -709,6 +718,8 @@ class AgentChat:
 
     def _execute_tool_inner(self, name: str, args: dict, on_event) -> dict:
         # Chat-level tools first.
+        if name == "replay":
+            return self._tool_replay(args, on_event)
         if name == "hunt":
             return self._tool_hunt(args, on_event)
         if name == "set_target":
@@ -762,6 +773,33 @@ class AgentChat:
             self.session.last_report = result.get("paths") or {}
             self._findings_summary()
         return result if isinstance(result, dict) else {"result": result}
+
+    def _tool_replay(self, args: dict, on_event) -> dict:
+        """Replay one finding's stored payload (evidence-bound proof)."""
+        from .replay import replay_finding, replay_from_report, resolve_finding
+        selector = str(args.get("selector") or "")
+        approved = bool(args.get("approved"))
+        findings = getattr(self._agent, "findings", None) if self._agent else None
+        if findings:
+            finding, _pos = resolve_finding(list(findings), selector)
+            if finding is None:
+                return {"error": f"no finding {selector!r} in this session "
+                                 f"({len(findings)} finding(s))"}
+            result = replay_finding(
+                finding, report_target=self.session.target,
+                approved=approved,
+                on_event=lambda ev: self._emit(on_event, ev))
+            return result.as_dict()
+        report = (self.session.last_report or {}).get("json")
+        try:
+            result, path = replay_from_report(
+                selector, report, approved=approved,
+                on_event=lambda ev: self._emit(on_event, ev))
+        except (FileNotFoundError, LookupError, ValueError, OSError) as e:
+            return {"error": str(e)}
+        out = result.as_dict()
+        out["report"] = path
+        return out
 
     def _tool_hunt(self, args: dict, on_event) -> dict:
         target = args.get("target") or self.session.target
@@ -1220,6 +1258,34 @@ class AgentChat:
             return AgentChatResult(
                 f"`{r.get('path')}`{more}\n\n```\n{preview}\n```",
                 intent="read_file", data=r)
+        if name == "replay":
+            selector = str(args.get("selector") or "")
+            # Approval gate: non-loopback replay re-sends an attack payload.
+            url = ""
+            findings = getattr(self._agent, "findings", None) \
+                if self._agent else None
+            if findings:
+                from .replay import resolve_finding
+                fnd, _ = resolve_finding(list(findings), selector)
+                url = getattr(getattr(fnd, "evidence", None), "url", "") or ""
+            url = url or self.session.target or ""
+            if url and not is_loopback_target(url):
+                gate = self._gate(
+                    "replay", f"replay finding {selector} against {url} "
+                    "(non-loopback target)",
+                    {"selector": selector},
+                    {"kind": "tool", "name": "replay",
+                     "args": {"selector": selector, "approved": True}})
+                if gate is not None:
+                    return gate
+            r = self._execute_tool("replay", {"selector": selector,
+                                              "approved": True}, on_event)
+            if r.get("error") and not r.get("verdict"):
+                return AgentChatResult(f"⚠ {r['error']}", intent="replay",
+                                       ok=False, data=r)
+            return AgentChatResult(self._render_tool_result("replay", r),
+                                   intent="replay",
+                                   ok=r.get("verdict") != "error", data=r)
         if name == "findings":
             rows = self._findings_summary()
             return AgentChatResult(self._summarize_findings(rows),
@@ -1360,6 +1426,17 @@ class AgentChat:
     def _render_tool_result(self, name: str, r: dict) -> str:
         if r.get("error"):
             return f"⚠ {r['error']}"
+        if name == "replay":
+            if r.get("error") and not r.get("verdict"):
+                return f"⚠ {r['error']}"
+            lines = [f"Replay **{r.get('finding_id')}** — {r.get('title')}",
+                     f"verdict: **{r.get('verdict')}** "
+                     f"(status {r.get('stored_status')} -> "
+                     f"{r.get('new_status')})"]
+            if r.get("error"):
+                lines.append(f"error: {r['error']}")
+            lines += [f"- {d}" for d in (r.get("diff") or [])[:6]]
+            return "\n".join(lines)
         if name == "hunt":
             paths = r.get("paths") or {}
             tail = ("\n\nReports: " + ", ".join(

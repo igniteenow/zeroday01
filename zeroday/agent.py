@@ -30,7 +30,8 @@ from .attack import AttackContext, AttackEngine
 from .browser import Browser
 from .engine import DecisionEngine, Hypothesis, ReasoningEngine
 from .enumeration import COMMON_PATHS, enumerate_endpoints
-from .findings import Finding, build_poc, sort_findings
+from .findings import (Finding, attach_evidence_bundle, build_poc,
+                       redact_headers, redact_text, redact_url, sort_findings)
 from .http_client import HttpClient
 from .knowledge import KnowledgeStore, normalize_endpoint
 from .learning import GENERIC_SIG, LearningEngine, stack_signature
@@ -496,7 +497,8 @@ class PentestAgent:
             # jar: recon-phase auth must survive into workers, while worker
             # side effects stay isolated.
             client = HttpClient(self.target, rate_limit=self.rate_limit,
-                                timeout=self.timeout, verify_tls=self.verify_tls)
+                                timeout=self.timeout, verify_tls=self.verify_tls,
+                                scope=self.scope)
             try:
                 import copy as _copy
                 client.session.cookies.update(_copy.deepcopy(
@@ -896,6 +898,26 @@ class PentestAgent:
         if self.browser is not None:
             self.browser.close()
         self.findings = sort_findings(self._dedupe(self.findings))
+        # Evidence-bound findings: bind payload/baseline/negative-control
+        # request+response from the wire transcript and verify the verbatim
+        # quote BEFORE the gate classifies — a quote mismatch downgrades.
+        for f in self.findings:
+            try:
+                attach_evidence_bundle(f, self.client.transcript)
+            except Exception:
+                pass  # evidence binding must never fail a report
+        self.info["evidence"] = {
+            "confirmed_with_quote": sum(
+                1 for f in self.findings
+                if f.confidence == "confirmed" and f.quote_verified),
+            "with_baseline": sum(1 for f in self.findings
+                                 if f.baseline_evidence is not None),
+            "with_negative_control": sum(
+                1 for f in self.findings
+                if f.negative_control_evidence is not None),
+            "quote_mismatches": sum(1 for f in self.findings
+                                    if "quote-mismatch" in (f.tags or [])),
+        }
         # Coverage ledger: the report must be able to show what ran and what
         # was skipped (and why) — 'no gaps' is a claim we have to prove.
         from .validation import calibrate_all, counts as _gate_counts
@@ -916,6 +938,8 @@ class PentestAgent:
         for f in self.findings:
             if not f.poc:
                 f.poc = build_poc(f.evidence, f.endpoint)
+            else:
+                f.poc = redact_text(f.poc)
 
         # Reproduce-before-report: re-issue confirmed findings and downgrade any
         # that no longer demonstrate their effect (opt-in, bounded).
@@ -951,7 +975,16 @@ class PentestAgent:
         paths["html"] = base + ".html"
         with open(base + ".transcript.jsonl", "w", encoding="utf-8") as f:
             for rec in self.client.transcript:
-                f.write(json.dumps(asdict(rec), default=str) + "\n")
+                row = asdict(rec)
+                row["url"] = redact_url(row.get("url"))
+                row["request_headers"] = redact_headers(
+                    row.get("request_headers"))
+                row["response_headers"] = redact_headers(
+                    row.get("response_headers"))
+                from .findings import redact_body as _rb
+                row["request_body"] = _rb(row.get("request_body"))
+                row["response_body"] = redact_text(row.get("response_body"))
+                f.write(json.dumps(row, default=str) + "\n")
         paths["transcript"] = base + ".transcript.jsonl"
         # ARTEX-style at-a-glance dashboard: filterable, evidence-hashed,
         # sanitized (no key material, no raw transcript). Always emitted.
@@ -1171,12 +1204,17 @@ class PentestAgent:
     def _found(self, findings):
         from .validation import calibrate
         for f in findings or []:
+            try:
+                attach_evidence_bundle(f, self.client.transcript)
+            except Exception:
+                pass
             calibrate(f)
             self._emit({"type": "finding",
                         "severity": getattr(f, "severity", "info"),
                         "title": getattr(f, "title", "?"),
                         "endpoint": getattr(f, "endpoint", ""),
                         "classification": getattr(f, "classification", "lead"),
+                        "stable_id": getattr(f, "stable_id", ""),
                         "confidence": getattr(f, "confidence", "suspected")})
 
     def _phase(self, key: str, label: str) -> None:

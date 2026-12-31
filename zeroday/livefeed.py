@@ -65,9 +65,10 @@ def format_plain(event: dict) -> str:
                  "hardening": "HARDENING"}.get(cls, "LEAD (unverified)")
         icon = SEV_ICON.get(sev, "⚪") if cls == "confirmed" else (
             "🟡" if cls == "lead" else "⚪")
+        sid = f" [{event['stable_id']}]" if event.get("stable_id") else ""
         return (f"{icon} {label}: "
                 f"{event.get('title', '?')} — {event.get('endpoint', '')} "
-                f"({conf})")
+                f"({conf}){sid}")
     if kind == "approval":
         return f"⚠ Approval needed: {event.get('text', '')} — reply yes/no"
     if kind in ("tool", "module", "step"):
@@ -89,6 +90,8 @@ def format_plain(event: dict) -> str:
         if state == "waiting":
             return f"💭 {name}…"
         return f"▸ {name} — {state}" + (f" · {detail}" if detail else "")
+    if kind in ("replay", "canary", "oast"):
+        return str(event.get("text") or kind)
     if kind == "tally":
         return f"📊 {event.get('text', '')}"
     return str(event.get("text") or event.get("name") or kind)

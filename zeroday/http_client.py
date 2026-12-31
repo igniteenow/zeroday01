@@ -8,10 +8,11 @@ agent never silently leaves the authorized scope.
 
 from __future__ import annotations
 
+import json as _json
 import time
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
 
 import requests
 import urllib3
@@ -43,6 +44,51 @@ class Record:
     response_headers: dict[str, str] = field(default_factory=dict)
     response_body: str = ""
     error: str | None = None
+
+
+def _serialize_body(data: Any = None, json: Any = None,
+                    files: Any = None) -> str | None:
+    """The exact request body as sent, for evidence capture/replay.
+
+    Multipart uploads are described, not stored verbatim (boundary bytes
+    are not replayable from a report); the description says so honestly.
+    """
+    if json is not None:
+        try:
+            return _json.dumps(json)
+        except (TypeError, ValueError):
+            return str(json)
+    if data is not None:
+        if isinstance(data, (bytes, bytearray)):
+            return bytes(data).decode("utf-8", "replace")
+        if isinstance(data, dict):
+            return urlencode(data, doseq=True)
+        return str(data)
+    if files:
+        parts = []
+        items = files.items() if isinstance(files, dict) else files
+        for item in items:
+            try:
+                field_name, spec = item
+                if isinstance(spec, (tuple, list)):
+                    fname = spec[0] if spec else ""
+                    content = spec[1] if len(spec) > 1 else ""
+                    if isinstance(content, (bytes, bytearray)):
+                        content = bytes(content).decode("utf-8", "replace")
+                    parts.append(f"{field_name}=@{fname}: {str(content)[:2000]}")
+                else:
+                    parts.append(f"{field_name}={str(spec)[:2000]}")
+            except Exception:
+                parts.append(str(item)[:200])
+        return "<multipart: " + "; ".join(parts) + ">"
+    return None
+
+
+def _url_with_params(url: str, params: dict[str, Any] | None) -> str:
+    if not params:
+        return url
+    sep = "&" if urlsplit(url).query else "?"
+    return url + sep + urlencode(params, doseq=True)
 
 
 class HttpClient:
@@ -160,11 +206,17 @@ class HttpClient:
         if not url.startswith(("http://", "https://")):
             url = urljoin(self.base_url + "/", url.lstrip("/"))
         merged = {**DEFAULT_HEADERS, **(headers or {})}
+        # Evidence capture: the transcript records the FINAL url (params
+        # included) and the exact body, so a finding can bind to the wire
+        # request and `zeroday replay` can re-send it byte-for-byte.
+        final_url = _url_with_params(url, params)
+        body_text = _serialize_body(data=data, json=json, files=files)
         if self.scope is not None:
             allowed, _ips, reason = self.scope.egress_resolved_allowed(url)
             if not allowed:
-                self._record(method, url, merged, None,
-                             error=f"scope egress refused: {reason}")
+                self._record(method, final_url, merged, None,
+                             error=f"scope egress refused: {reason}",
+                             body=body_text)
                 return None
         self._throttle()
         try:
@@ -181,9 +233,10 @@ class HttpClient:
                 allow_redirects=allow_redirects,
             )
         except requests.RequestException as e:
-            self._record(method, url, merged, None, error=str(e))
+            self._record(method, final_url, merged, None, error=str(e),
+                         body=body_text)
             return None
-        self._record(method, url, merged, resp)
+        self._record(method, final_url, merged, resp, body=body_text)
 
         # Stateful auth-retry (opt-in): if the first attempt was rejected, we
         # hold a session, and we did not already send its auth, retry once with
@@ -207,9 +260,10 @@ class HttpClient:
                         allow_redirects=allow_redirects,
                     )
                 except requests.RequestException as e:
-                    self._record(method, url, merged2, None, error=str(e))
+                    self._record(method, final_url, merged2, None,
+                                 error=str(e), body=body_text)
                     return None
-                self._record(method, url, merged2, resp)
+                self._record(method, final_url, merged2, resp, body=body_text)
         return resp
 
     def authed_get(self, url: str, **kw: Any) -> requests.Response | None:

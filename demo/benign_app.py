@@ -18,7 +18,7 @@ import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 5002
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 5002
 
 INDEX = """<!doctype html><html><head><title>Benign Corp</title></head><body>
 <h1>Benign Corp</h1>
