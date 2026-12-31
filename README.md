@@ -17,6 +17,206 @@ demonstrates the flaw — or, for blind/SSRF classes, when an out-of-band canary
 proves it — otherwise it is labeled "suspected". Untested bug classes are
 reported as **UNKNOWN, never as safe**.
 
+## Baby steps — first time? Start here 👣
+
+You talk to zeroday in a chat box, like a person. It greets you, asks what
+you're hunting today, chats normally when you don't feel like hunting, and
+the moment you say *"let's hunt this target"* it hunts — recon, attack,
+findings streaming live, confirmed bugs exploited to proof. Follow these
+steps exactly; nothing else is required.
+
+### Step 1 — Get the code
+
+You need **Python 3.10 or newer** and **git**. Then, in any terminal
+(Kali, Linux, macOS, or Windows PowerShell):
+
+```bash
+git clone https://github.com/igniteenow/zeroday.git
+cd zeroday
+```
+
+### Step 2 — Install (one command)
+
+```bash
+# Kali / Linux / macOS:
+./install.sh
+
+# Windows (PowerShell):
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+This creates a `.venv` folder, installs zeroday into it, and verifies the
+install. It is safe to re-run any time.
+
+### Step 3 — Verify it works
+
+```bash
+# Kali / Linux / macOS:
+.venv/bin/zeroday doctor
+
+# Windows (PowerShell):
+.venv\Scripts\zeroday.exe doctor
+```
+
+`doctor` prints your Python version, which external tools it found, and
+whether an LLM brain is configured. "disabled — no key" is **fine** —
+see Step 4.
+
+> **Tip:** on Linux/macOS the installer also links `zeroday` into
+> `~/.local/bin`, so after installing you can usually just type `zeroday`
+> from any folder. If your shell says `command not found`, either use the
+> full path `.venv/bin/zeroday` from inside the `zeroday` folder, or add
+> `export PATH="$HOME/.local/bin:$PATH"` to your `~/.bashrc` / `~/.zshrc`
+> and open a new terminal. On Windows, use `.venv\Scripts\zeroday.exe`
+> from inside the folder (or activate the venv first:
+> `.venv\Scripts\Activate.ps1`, then plain `zeroday` works).
+
+### Step 4 — (Optional) Give it a brain — bring your own key
+
+**No key is required.** With no LLM configured, zeroday runs in
+deterministic mode: the greeting, every hunt/read/report command below,
+and the full engine still work. A key adds free-form conversation and an
+LLM that picks its own next tools.
+
+Easiest way — run the setup wizard and answer its questions
+(name, persona, provider, model, API key). Your key is saved to
+`~/.zeroday/config.json` with private permissions:
+
+```bash
+zeroday setup        # or: .venv/bin/zeroday setup
+```
+
+Or set environment variables instead (these always win over the config
+file). Pick **one** provider:
+
+```bash
+# DeepSeek
+export PENTEST_LLM_PROVIDER=deepseek
+export DEEPSEEK_API_KEY="your-key-here"
+
+# Kimi / Moonshot
+export PENTEST_LLM_PROVIDER=kimi
+export MOONSHOT_API_KEY="your-key-here"     # KIMI_API_KEY also works
+
+# OpenAI
+export PENTEST_LLM_PROVIDER=openai
+export OPENAI_API_KEY="your-key-here"
+
+# Ollama (local model, no key needed — have Ollama running first)
+export PENTEST_LLM_PROVIDER=ollama
+
+# Any other OpenAI-compatible endpoint
+export PENTEST_LLM_API_KEY="your-key-here"
+export PENTEST_LLM_BASE_URL="https://your-endpoint.example/v1"
+export PENTEST_LLM_MODEL="your-model-name"
+```
+
+On Windows PowerShell, use `$env:DEEPSEEK_API_KEY="your-key-here"` style
+instead of `export`. Never paste your key into the chat box — zeroday
+reads it from setup/environment only. Run `zeroday doctor` again to
+confirm the brain shows as configured (values are never printed).
+
+### Step 5 — Start the agent and just talk
+
+```bash
+zeroday              # or: .venv/bin/zeroday   (Windows: .venv\Scripts\zeroday.exe)
+```
+
+The chat box opens and greets you: *"Hey — I'm zeroday, healthy and
+ready. How can I help you? What are we hunting today?"* Type like you'd
+talk to a person and
+press **Enter** to send (**Ctrl+J** = new line, **Ctrl+C** = quit,
+**Ctrl+L** = clear chat, **Tab** = show/hide the Activity panel):
+
+```
+❯ hey, how are you?
+❯ no, I'm not in the mood to hunt. let's talk
+❯ what can you do?
+❯ help
+```
+
+### Step 6 — Your first hunt (safe, local, 2 terminals)
+
+zeroday ships an intentionally-vulnerable demo app so you can see a full
+hunt without touching anyone else's system. **Only ever hunt targets you
+own or have explicit permission to test.**
+
+**Terminal 1** — start the demo target (leave it running):
+
+```bash
+cd zeroday
+.venv/bin/python demo/app.py 5001     # Windows: .venv\Scripts\python.exe demo\app.py 5001
+```
+
+**Terminal 2** — start zeroday and tell it to hunt:
+
+```bash
+cd zeroday
+zeroday
+```
+
+Then in the chat box:
+
+```
+❯ hey, now let's start hunting on http://127.0.0.1:5001
+```
+
+Watch the Activity panel: recon → enumeration → attack waves → findings
+appear live, each confirmed finding pushed to demonstrated impact.
+When it finishes, keep talking in the same chat:
+
+```
+❯ summarize findings
+❯ now attack injection
+❯ report
+```
+
+Reports (JSON + Markdown + HTML) are written under `./reports/agent-chat/`
+in the folder you launched from. Press **Ctrl+C** in Terminal 1 to stop
+the demo app when done.
+
+### Step 7 — Point it at code and other work
+
+Same chat box, plain English:
+
+```
+❯ read the source in ./demo
+❯ audit ./demo
+❯ read ./demo/app.py
+❯ read that file
+❯ recon http://127.0.0.1:5001
+❯ schedule http://127.0.0.1:5001 every 2h
+❯ jobs
+❯ doctor
+❯ skills
+❯ stop
+```
+
+`stop` cancels a running task. For a real target you are authorized to
+test: `❯ let's hunt https://your-authorized-target.example`.
+
+### Approval prompts — why it sometimes asks yes/no
+
+Before running a shell command, creating a tool, or hunting a
+**non-local** target, zeroday pauses and asks for approval in the chat.
+Reply `yes` to proceed or `no` to skip. This is on purpose — you stay in
+control. (Localhost hunts like the demo don't ask.) Advanced users can
+disable it with `zeroday agent-chat --no-approval`.
+
+### Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| `zeroday: command not found` | You're outside the venv/PATH. From the repo folder use `.venv/bin/zeroday` (Windows: `.venv\Scripts\zeroday.exe`), or activate the venv: `source .venv/bin/activate` (Windows: `.venv\Scripts\Activate.ps1`), then `zeroday`. On Linux/macOS also check `~/.local/bin` is on your PATH (Step 3 tip). |
+| `Python 3.10+ not found` during install | Install Python 3.10+ from https://python.org (Windows: tick "Add to PATH"), open a new terminal, re-run the installer. |
+| It says no API key / deterministic mode | That's normal and fully functional. Add a brain any time with `zeroday setup` or the env vars in Step 4, then restart zeroday. |
+| Chat answers feel limited without a key | Free-form conversation needs an LLM (Step 4). All hunt/read/report commands work without one. |
+| Hunt of a real site asks for approval | Expected — reply `yes` only if you own the target or have explicit permission to test it. |
+| Demo hunt finds nothing / connection refused | The demo app isn't running. Start it in Terminal 1 (Step 6) and check it says it's serving on port 5001, then hunt again. |
+| Something looks broken | Run `zeroday doctor` and read its output; re-running `./install.sh` is safe and fixes most install issues. |
+
+That's it — you're deployed. The rest of this README is the deep dive.
+
 ## Quickstart (5 minutes, zero config)
 
 ```bash
@@ -273,6 +473,52 @@ scope, and — if the model still refuses — **falls back to deterministic
 execution** so the authorised scan completes anyway. A transport/API failure
 mid-loop triggers the same fallback. The result report records whether a
 fallback occurred (`fell_back`, `refusals`).
+
+## Agent chat — talk to the whole engine (Hermes/Robo-style)
+
+Bare `zeroday` opens the deck, and the deck is now a **unified agent chat**:
+one conversation connected to every module — recon, enumeration, attack
+classes/modules, source reading, SAST audit, skills, scheduler, doctor,
+findings and reports. Talk in plain words; follow-ups use session state:
+
+```
+❯ hey, hunt http://127.0.0.1:5001
+❯ now attack injection
+❯ summarize findings
+❯ read the source in ./app and find auth bugs
+❯ audit ./app
+❯ read ./app/auth.py        →  then: read that file
+❯ schedule http://127.0.0.1:3000 every 2h
+❯ doctor · skills · modules · status · stop
+```
+
+Explicit entries:
+
+```bash
+zeroday agent-chat [target] [--source DIR] [--session ID]
+zeroday chat [target] [--source DIR]     # same agent chat
+zeroday chat --pure                      # original tool-less conversation
+zeroday agent-chat --message "doctor"    # one headless turn (scripting)
+```
+
+With an LLM configured (BYOK — see *LLM reasoning layer* below) free-form
+requests run a bounded tool-calling loop over the existing tool registry;
+tool output is redacted and wrapped as untrusted data, so target content
+can never widen scope or grant itself permission. With **no LLM**, a
+deterministic intent router understands the same plain English — no fake
+answers, unknown requests get the capability list.
+
+**Approval model (default on):** `run_command`, `create_tool` and starting
+a hunt on a **non-loopback** target pause for operator approval in chat
+(reply `yes`/`no`). Loopback hunts and read-only work run immediately.
+Disable with `--no-approval` or `ZERODAY_AGENT_CHAT_APPROVAL=off`. The
+scope gate stays enforced either way; source reading is confined to the
+operator-named root with the secret-file denylist (`.env`, keys,
+credentials refused); API keys/cookies/Authorization headers are redacted
+from chat, Activity and session files. Sessions persist (target, source
+root, last findings/report, redacted history) under
+`~/.zeroday/sessions/<id>.json` and resume with `--session <id>`.
+`stop` cancels a running task cooperatively between tool calls/phases.
 
 ## Dashboard (ARTEX-style, self-contained)
 

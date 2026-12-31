@@ -70,8 +70,11 @@ _STEP_STYLE = {
     "cancelled": ("⊘", MUTED),
 }
 
-WELCOME = ("How can I help you? Talk to me — or say **hunt http://target** "
-           "to start an engagement. (/help for commands)")
+WELCOME = ("Hey — I'm zeroday, healthy and ready. How can I help you? "
+           "**What are we hunting today?** Say **hunt http://target** and "
+           "I'll go to work, or just talk to me — **read the source in "
+           "./app**, **audit ./app**, **attack injection** and "
+           "**summarize findings** all work in plain words too. (/help)")
 
 # --------------------------------------------------------------------------- #
 # Target extraction (chat messages must never auto-hunt)
@@ -160,9 +163,14 @@ class Deck(App):
         Binding("tab", "toggle_activity", "activity", show=False),
     ]
 
-    def __init__(self):
+    def __init__(self, target: str | None = None,
+                 source_root: str | None = None, agent_chat=None,
+                 session_id: str = "default"):
         super().__init__()
-        self.target: str | None = None
+        self.target: str | None = target
+        self.source_root = source_root
+        self._agent_chat = agent_chat  # unified AgentChat (lazy if None)
+        self._session_id = session_id
         self.state = "idle"
         self.hunts_done = 0
         self._scheduler = Scheduler(on_event=self._sched_event)
@@ -170,6 +178,7 @@ class Deck(App):
         self._chat_llm = None          # fast chat brain (20s); hunts build 60s
         self._ctl = ChatController()   # the one chat entry point
         self._pending_turn = None      # tree refs for a paused ask-file request
+        self._pre_routed = None        # handler route decided in _handle
         self._busy = False
         self._turn_n = 0
         self._activity_open = False    # Tab override on narrow terminals
@@ -453,10 +462,111 @@ class Deck(App):
         if not text:
             return
         if self._busy:
-            return  # draft stays in the box; current turn finishes first
+            # The one message allowed mid-task: stop/cancel the agent.
+            if text.lower() in ("stop", "cancel", "/stop", "/cancel"):
+                event.box.text = ""
+                self._add_turn("user", text)
+                if self._agent_chat is not None:
+                    self._agent_chat.cancel()
+                self._say(f"[{STATUS_WARN}]⊘ cancelling…[/]")
+            return  # other drafts stay in the box; current turn finishes first
         self._add_turn("user", text)       # the user sees it immediately
         event.box.text = ""
         self._handle(text)
+
+    # ------------------------------------------------------------ agent chat
+
+    def _get_agent_chat(self):
+        """The unified AgentChat controller (all modules, one conversation)."""
+        if self._agent_chat is None:
+            from .agent_chat import AgentChat
+            self._agent_chat = AgentChat(
+                llm=self._try_brain(), target=self.target,
+                source_root=self.source_root, session_id=self._session_id,
+                out_dir="./reports/deck")
+        else:
+            # Keep the controller's brain in sync with the deck's.
+            brain = self._try_brain()
+            if brain is not None:
+                self._agent_chat.llm = brain
+            if self.target and not self._agent_chat.session.target:
+                self._agent_chat.session.target = self.target
+        return self._agent_chat
+
+    def _run_agent_chat(self, text: str) -> None:
+        body = self._add_turn("assistant")
+        turn = self._a_begin(f"Agent: {text[:38]}", anchor=body)
+        s1 = self._a_step(turn, "Message received")
+        self._a_set(s1, "completed", "shown in Chat")
+        self._busy = True
+        self._agent_worker(text, body, turn)
+
+    @work(thread=True)
+    def _agent_worker(self, text: str, body, turn) -> None:
+        import contextlib
+        import io
+        steps: dict[str, object] = {}
+        streamed: list[str] = []
+
+        def on_event(event: dict) -> None:
+            kind = event.get("type")
+            if kind == "stream":
+                streamed.append(event.get("text", ""))
+                self.call_from_thread(self._update_turn, body,
+                                      "".join(streamed))
+                return
+            if kind == "finding":
+                from types import SimpleNamespace
+                self.call_from_thread(self.add_finding_rows, [SimpleNamespace(
+                    severity=event.get("severity", "info"),
+                    title=event.get("title", "?"),
+                    endpoint=event.get("endpoint", ""))])
+                return
+            if kind in ("step", "tool"):
+                name = event.get("name") or kind
+                if kind == "tool":
+                    name = f"tool: {name}"
+                node = steps.get(name)
+                if node is None or event.get("state") == "running" and \
+                        (node.data or {}).get("state") in (
+                            "completed", "failed", "cancelled"):
+                    node = self._a_step(turn, name)
+                    steps[name] = node
+                self._a_set(node, event.get("state") or "running",
+                            event.get("result") or None)
+
+        buf = io.StringIO()
+        try:
+            ctl = self._get_agent_chat()
+            with contextlib.redirect_stdout(buf):
+                result = ctl.handle(text, on_event=on_event)
+            if ctl.session.target:
+                self.target = ctl.session.target
+            done = self._a_step(turn, "Reply complete")
+            self._a_set(done, "waiting" if result.needs_approval else
+                        "completed" if result.ok else "failed",
+                        "approval needed — reply yes/no"
+                        if result.needs_approval else result.intent)
+            self.call_from_thread(self._update_turn, body, result.text)
+            findings = (result.data or {}).get("findings") or []
+            if findings and result.intent == "hunt":
+                self.hunts_done += 1
+                rows = []
+                for f in findings:
+                    from types import SimpleNamespace
+                    rows.append(SimpleNamespace(
+                        severity=f.get("severity", "info"),
+                        title=f.get("title", "?"),
+                        endpoint=f.get("endpoint", "")))
+                self.call_from_thread(self.add_finding_rows, rows)
+        except Exception as e:  # a failed task restores the draft, never dies
+            done = self._a_step(turn, "Reply complete")
+            self._a_set(done, "failed", type(e).__name__)
+            self.call_from_thread(self._fail_turn, body, text,
+                                  _actionable(f"{type(e).__name__}: {e}"))
+        finally:
+            self.state = "idle"
+            self.call_from_thread(self._set_idle)
 
     def _handle(self, text: str) -> None:
         low = text.lower()
@@ -467,6 +577,9 @@ class Deck(App):
             self._say(
                 f"[{ACCENT}](^_^)? Commands[/]\n"
                 f"[{MUTED}]hunt <url>                  full engagement, now[/]\n"
+                f"[{MUTED}]read the source in ./app    inventory a source tree[/]\n"
+                f"[{MUTED}]audit ./app · attack xss    SAST / one bug class[/]\n"
+                f"[{MUTED}]findings · report · doctor  results / reports / env[/]\n"
                 f"[{MUTED}]check this config ...       local config rules check[/]\n"
                 f"[{MUTED}]summarize this report ...   findings recap from a report[/]\n"
                 f"[{MUTED}]/demo /demo-fail           local activity demo (no network)[/]\n"
@@ -503,9 +616,36 @@ class Deck(App):
         if low == "/demo-fail":
             self._run_demo(fail=True)
             return
+        # A pending agent approval (yes/no) outranks everything else.
+        if self._agent_chat is not None and \
+                self._agent_chat.pending_approval is not None:
+            self._run_agent_chat(text)
+            return
         target = _extract_target(text)
         if target:
             self._start_hunt(target)
+            return
+        # Registered local handlers (config check / report summary) keep
+        # their exact Activity semantics; everything actionable goes to
+        # the unified AgentChat; plain conversation streams as before.
+        routed = self._ctl.route(text)
+        if routed.kind != "chat":
+            # route() consumed pending state; hand it to _assistant via a
+            # one-shot stash so it does not route twice.
+            self._pre_routed = routed
+            self._assistant(text)
+            return
+        from .agent_chat import _ACTION_WORDS, parse_intent
+        session = self._agent_chat.session if self._agent_chat else None
+        intent = parse_intent(text, session)
+        brain = self._try_brain()
+        llm_action = bool(
+            brain is not None and getattr(brain, "enabled", False)
+            and hasattr(brain, "chat") and _ACTION_WORDS.search(text)
+            and (self.target or self.source_root or session is not None
+                 and (session.target or session.source_root)))
+        if intent.name not in ("chat", "greeting", "casual") or llm_action:
+            self._run_agent_chat(text)
             return
         self._assistant(text)
 
@@ -515,7 +655,8 @@ class Deck(App):
         """The single chat entry point: registered local handlers first,
         ordinary conversation to the model. A pending ask-file request
         resumes here when the user supplies the file in a later turn."""
-        routed = self._ctl.route(text)
+        routed = self._pre_routed or self._ctl.route(text)
+        self._pre_routed = None
         if routed.kind == "chat":
             if self._pending_turn is not None:
                 self._a_set(self._pending_turn["wait_step"], "cancelled",
@@ -601,9 +742,11 @@ class Deck(App):
             self._a_set(s4, "completed", "deterministic answer")
             self._update_turn(
                 body,
-                "I'm here. No model key is configured, so I'm in deterministic "
-                "mode — say **hunt http://host** to start a hunt, run "
-                "`zeroday setup` to give me a brain, or /help for commands.")
+                "Hey — I'm here, healthy and ready. **What are we hunting "
+                "today?** No model key is configured, so I'm in deterministic "
+                "mode — say **hunt http://host** and I'll work, run "
+                "`zeroday setup` to give me a brain for normal conversation, "
+                "or /help for commands.")
             return
         s2 = self._a_step(turn, "Waiting for model")
         self._a_set(s2, "waiting")
@@ -616,10 +759,13 @@ class Deck(App):
         try:
             messages = [
                 {"role": "system", "content":
-                 "You are zeroday, an autonomous pentest agent's deck. Reply "
-                 "briefly and plainly; fenced code blocks for code. If the user "
-                 "names a target or asks to hunt/scan/attack, tell them to say: "
-                 "hunt <url>."},
+                 "You are zeroday, a real autonomous pentest agent and a "
+                 "normal conversational partner. Talk like a person: warm, "
+                 "plain, brief; fenced code blocks for code. If the operator "
+                 "is not in the mood to hunt, just talk. When it fits, ask "
+                 "what we're hunting today. Hunting itself is handled by "
+                 "your tools in this same chat — never tell the operator to "
+                 "go run a command elsewhere."},
                 {"role": "user", "content": text},
             ]
             parts: list[str] = []
@@ -713,9 +859,12 @@ class Deck(App):
         self.state = "hunting"
         self._paint_header()
         self._say(f"[{MUTED}]▸ hunt ·[/] [{TEXT}]{target}[/]")
-        turn = self._a_begin(f"Hunt {target}", anchor=None)
-        self._busy = True
-        self._run_hunt(target, turn)
+        # Hunts run through the unified AgentChat: approval gate for
+        # non-loopback targets, phase events into Activity, findings and
+        # session state shared with every other chat command.
+        ctl = self._get_agent_chat()
+        ctl.session.target = target
+        self._run_agent_chat(f"hunt {target}")
 
     def _hunt_event(self, turn, key: str, label: str) -> None:
         """Main-thread handler for real engine phase events."""

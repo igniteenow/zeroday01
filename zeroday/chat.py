@@ -263,6 +263,49 @@ class ChatApp(App):
         self.query_one("#composer", ChatBox).focus()
 
 
-def main(argv: list[str] | None = None) -> int:  # pragma: no cover - entry point
-    ChatApp().run()
+def main(argv: list[str] | None = None) -> int:
+    """`zeroday chat` — agent chat by default, pure conversation with --pure.
+
+    Agent mode opens the operations deck wired to the unified AgentChat
+    controller (every module reachable in plain words, approval-gated).
+    ``--pure`` preserves the original tool-less conversation surface above.
+    Optional positional target / ``--source DIR`` pin the session context.
+    """
+    argv = list(argv or [])
+    if "--pure" in argv:
+        ChatApp().run()  # pragma: no cover - interactive entry point
+        return 0
+    target = None
+    source = None
+    session_id = "default"
+    rest: list[str] = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--agent":
+            i += 1
+        elif a == "--source" and i + 1 < len(argv):
+            source = argv[i + 1]
+            i += 2
+        elif a == "--session" and i + 1 < len(argv):
+            session_id = argv[i + 1]
+            i += 2
+        elif a.startswith("--source="):
+            source = a.split("=", 1)[1]
+            i += 1
+        elif a.startswith("--session="):
+            session_id = a.split("=", 1)[1]
+            i += 1
+        else:
+            rest.append(a)
+            i += 1
+    if rest:
+        target = rest[0]
+        if "://" not in target:
+            target = "http://" + target
+    from .config import apply_llm_config, load_config
+    apply_llm_config(load_config())
+    from .tui import Deck
+    Deck(target=target, source_root=source,
+         session_id=session_id).run()  # pragma: no cover - interactive
     return 0

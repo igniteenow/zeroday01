@@ -271,6 +271,78 @@ def _run_audit(args) -> int:
     return 0
 
 
+def _run_agent_chat(argv: list[str]) -> int:
+    """`zeroday agent-chat` — TUI by default, one-shot with --message."""
+    target = None
+    source = None
+    session_id = "default"
+    message = None
+    require_approval = True
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--source" and i + 1 < len(argv):
+            source, i = argv[i + 1], i + 2
+        elif a.startswith("--source="):
+            source, i = a.split("=", 1)[1], i + 1
+        elif a == "--session" and i + 1 < len(argv):
+            session_id, i = argv[i + 1], i + 2
+        elif a.startswith("--session="):
+            session_id, i = a.split("=", 1)[1], i + 1
+        elif a == "--message" and i + 1 < len(argv):
+            message, i = argv[i + 1], i + 2
+        elif a.startswith("--message="):
+            message, i = a.split("=", 1)[1], i + 1
+        elif a == "--no-approval":
+            require_approval, i = False, i + 1
+        elif a in ("-h", "--help"):
+            print("usage: zeroday agent-chat [target] [--source DIR] "
+                  "[--session ID] [--no-approval] [--message \"...\"]")
+            return 0
+        elif not a.startswith("-") and target is None:
+            target, i = a, i + 1
+        else:
+            print(f"error: unknown agent-chat argument {a!r}",
+                  file=sys.stderr)
+            return 2
+    if target and "://" not in target:
+        target = "http://" + target
+    from .config import apply_llm_config, load_config
+    apply_llm_config(load_config())
+    if message is None:
+        from .agent_chat import AgentChat
+        from .llm import LLM, configured_router
+        from .tui import Deck
+        llm = LLM(timeout=60.0)
+        router = configured_router(llm, timeout=60.0)
+        brain = router if len(router.engines) > 1 else llm
+        ctl = AgentChat(llm=brain, target=target, source_root=source,
+                        session_id=session_id,
+                        require_approval=require_approval,
+                        out_dir="./reports/deck")
+        Deck(target=target, source_root=source, agent_chat=ctl,
+             session_id=session_id).run()
+        return 0
+    from .agent_chat import AgentChat
+    from .llm import LLM, configured_router
+    llm = LLM(timeout=60.0)
+    router = configured_router(llm, timeout=60.0)
+    brain = router if len(router.engines) > 1 else llm
+    ctl = AgentChat(llm=brain, target=target, source_root=source,
+                    session_id=session_id,
+                    require_approval=require_approval)
+    result = ctl.handle(message)
+    print(_clean(result.text))
+    if result.needs_approval and sys.stdin.isatty():
+        try:
+            answer = input("Approve? [y/N] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        result = ctl.handle("yes" if answer in ("y", "yes") else "no")
+        print(_clean(result.text))
+    return 0 if result.ok else 1
+
+
 def _main_impl(argv: list[str] | None = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
@@ -281,10 +353,16 @@ def _main_impl(argv: list[str] | None = None) -> int:
         from .config import run_first_run_wizard
         run_first_run_wizard()
         return 0
-    # `zeroday chat` — pure conversation surface (no tools, no agent runtime).
+    # `zeroday chat` — unified agent chat (deck + AgentChat controller);
+    # `zeroday chat --pure` keeps the original tool-less conversation.
     if argv and argv[0] == "chat":
         from .chat import main as chat_main
         return chat_main(argv[1:])
+    # `zeroday agent-chat [target] [--source DIR] [--session ID]
+    #   [--no-approval] [--message "..."]` — same controller, explicit name;
+    # --message runs one turn headlessly (scripting/tests) and prints it.
+    if argv and argv[0] == "agent-chat":
+        return _run_agent_chat(argv[1:])
     # `zeroday shell <target>` is an alias for `--interactive <target>`.
     if argv and argv[0] == "shell":
         argv = ["--interactive"] + argv[1:]
