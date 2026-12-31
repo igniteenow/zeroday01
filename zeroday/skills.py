@@ -63,6 +63,48 @@ class Skill:
     use_count: int = 0
     last_used: float = 0.0
     created_at: float = field(default_factory=time.time)
+    # Structured registry fields (frontmatter). A skill is not just prose:
+    # ``triggers`` are surface patterns the decision phase matches against
+    # the observed target (``path:/login``, ``param:^q$``, ``tech:jwt``,
+    # ``auth:authenticated``, ``header:set-cookie``, ``module:jwt``, or a
+    # plain regex over all of it); ``modules`` are the attack modules the
+    # procedure drives; ``tools`` the external tooling it may use;
+    # ``success_criteria`` the observable proof bar; ``requires``/``grants``
+    # the capability names the ledger's unlocked-chain computation uses.
+    triggers: list[str] = field(default_factory=list)
+    modules: list[str] = field(default_factory=list)
+    tools: list[str] = field(default_factory=list)
+    success_criteria: list[str] = field(default_factory=list)
+    requires: list[str] = field(default_factory=list)
+    grants: list[str] = field(default_factory=list)
+    # Persisted outcome stats (usage sidecar): runs/successes/findings.
+    runs: int = 0
+    successes: int = 0
+    outcome_findings: int = 0
+    last_outcome: str = ""
+
+    @property
+    def procedure_steps(self) -> list[str]:
+        """Numbered/bulleted steps from the body's Procedure section."""
+        steps, in_proc = [], False
+        for line in (self.body or "").splitlines():
+            if re.match(r"##\s+", line):
+                in_proc = "procedure" in line.lower() or \
+                    "how it was found" in line.lower()
+                continue
+            if in_proc:
+                m = re.match(r"\s*(?:\d+\.|[-*])\s+(.*)", line)
+                if m:
+                    steps.append(re.sub(r"\*\*", "", m.group(1)).strip())
+        return steps
+
+    def stats(self) -> dict:
+        return {"use_count": self.use_count, "runs": self.runs,
+                "successes": self.successes,
+                "findings": self.outcome_findings,
+                "last_outcome": self.last_outcome,
+                "success_rate": (round(self.successes / self.runs, 3)
+                                 if self.runs else None)}
 
     # ------------------------------------------------------------------ text
 
@@ -76,6 +118,11 @@ class Skill:
             "category": self.category,
             "tags": self.tags,
         }
+        for key in ("triggers", "modules", "tools", "success_criteria",
+                    "requires", "grants"):
+            value = getattr(self, key)
+            if value:
+                meta[key] = value
         if yaml is not None:
             front = yaml.safe_dump(meta, sort_keys=False, default_flow_style=False).strip()
         else:  # pragma: no cover - fallback only
@@ -97,6 +144,48 @@ class Skill:
         ).split()
         hits = sum(1 for t in q_tokens if t in haystack)
         return hits / len(q_tokens)
+
+
+def surface_haystacks(*, endpoints=None, surface=None,
+                      info: dict | None = None, plan_modules=None,
+                      authenticated: bool = False) -> dict[str, str]:
+    """Observed-surface text per trigger kind (path/param/tech/header/
+    module/auth). Only what enumeration/recon actually saw — selection
+    never invents surface."""
+    info = info or {}
+    paths = [str(p) for p in (endpoints or info.get("endpoints") or [])]
+    params: list[str] = []
+    for row in surface or info.get("surface") or []:
+        if isinstance(row, dict):
+            if row.get("path"):
+                paths.append(str(row["path"]))
+            params.extend(str(p) for p in (row.get("params") or []))
+    tech = [str(t) for t in (info.get("tech") or [])]
+    tech += [str(w) for w in (info.get("waf") or [])]
+    headers = info.get("headers") or {}
+    header_text = " ".join(
+        f"{k}: {v}" for k, v in headers.items()) \
+        if isinstance(headers, dict) else str(headers)
+    return {
+        "path": "\n".join(paths),
+        "param": "\n".join(params),
+        "tech": "\n".join(tech),
+        "header": header_text,
+        "module": "\n".join(str(m) for m in (plan_modules or [])),
+        "auth": "authenticated" if authenticated else "anonymous",
+    }
+
+
+def _trigger_matches(trigger: str, haystacks: dict[str, str]) -> bool:
+    kind, sep, pattern = str(trigger).partition(":")
+    if sep and kind in haystacks:
+        text = haystacks[kind]
+    else:
+        pattern, text = str(trigger), "\n".join(haystacks.values())
+    try:
+        return bool(re.search(pattern, text, re.I | re.M))
+    except re.error:
+        return pattern.lower() in text.lower()
 
 
 class SkillLibrary:
@@ -142,6 +231,10 @@ class SkillLibrary:
             s.use_count = int(u.get("use_count", 0))
             s.last_used = float(u.get("last_used", 0.0))
             s.created_at = float(u.get("created_at", s.created_at))
+            s.runs = int(u.get("runs", 0))
+            s.successes = int(u.get("successes", 0))
+            s.outcome_findings = int(u.get("outcome_findings", 0))
+            s.last_outcome = str(u.get("last_outcome", ""))
 
     def _load_file(self, p: Path) -> Skill | None:
         try:
@@ -167,19 +260,28 @@ class SkillLibrary:
                 if line.strip():
                     desc = line.strip().lstrip("# ").strip()
                     break
-        tags = meta.get("tags") or []
-        if isinstance(tags, str):
-            tags = [tags]
+        def _str_list(key: str) -> list[str]:
+            value = meta.get(key) or []
+            if isinstance(value, str):
+                value = [value]
+            return [str(v) for v in value] if isinstance(value, list) else []
+
         return Skill(
             name=name,
             description=desc,
             body=body,
-            tags=[str(t) for t in tags],
+            tags=_str_list("tags"),
             category=str(meta.get("category") or "general"),
             author=str(meta.get("author") or "zeroday"),
             created_by=str(meta.get("created_by") or "user"),
             version=str(meta.get("version") or "1.0.0"),
             path=str(p),
+            triggers=_str_list("triggers"),
+            modules=_str_list("modules"),
+            tools=_str_list("tools"),
+            success_criteria=_str_list("success_criteria"),
+            requires=_str_list("requires"),
+            grants=_str_list("grants"),
         )
 
     # ------------------------------------------------------------------ API
@@ -215,6 +317,58 @@ class SkillLibrary:
         u.setdefault("created_at", time.time())
         u["state"] = "active"
         self._flush_usage()
+
+    def record_outcome(self, name: str, outcome: str,
+                       findings: int = 0) -> dict:
+        """Persist one hunt outcome for a skill (success = a confirmed
+        finding attributed to the skill's modules). Stats survive across
+        runs in the usage sidecar and feed selection ranking."""
+        u = self._usage.setdefault(name, {})
+        u["runs"] = int(u.get("runs", 0)) + 1
+        if outcome == "success":
+            u["successes"] = int(u.get("successes", 0)) + 1
+        u["outcome_findings"] = int(u.get("outcome_findings", 0)) \
+            + int(findings)
+        u["last_outcome"] = outcome
+        u["last_used"] = time.time()
+        u.setdefault("created_at", time.time())
+        u["state"] = "active"
+        self._flush_usage()
+        skill = self._skills.get(name)
+        if skill is not None:
+            skill.runs = u["runs"]
+            skill.successes = int(u.get("successes", 0))
+            skill.outcome_findings = u["outcome_findings"]
+            skill.last_outcome = outcome
+            return skill.stats()
+        return {"runs": u["runs"], "successes": int(u.get("successes", 0))}
+
+    def select_for_surface(self, *, endpoints=None, surface=None,
+                           info: dict | None = None,
+                           plan_modules=None, authenticated: bool = False,
+                           top_n: int = 8) -> list[dict]:
+        """Select skills whose triggers match the observed surface.
+
+        Returns ``[{skill, matched_triggers, score}]`` ranked by matched
+        trigger count, then historical success rate, then name — fully
+        deterministic. A skill with no trigger match is never selected
+        on module overlap alone: selection is surface-driven, and the
+        matched triggers are the auditable reason shown in the feed.
+        """
+        haystacks = surface_haystacks(
+            endpoints=endpoints, surface=surface, info=info,
+            plan_modules=plan_modules, authenticated=authenticated)
+        selected = []
+        for skill in self._skills.values():
+            matched = [t for t in skill.triggers
+                       if _trigger_matches(t, haystacks)]
+            if not matched:
+                continue
+            rate = (skill.successes / skill.runs) if skill.runs else 0.0
+            selected.append({"skill": skill, "matched_triggers": matched,
+                             "score": len(matched) + rate})
+        selected.sort(key=lambda r: (-r["score"], r["skill"].name))
+        return selected[:top_n]
 
     def search(self, query: str, top_n: int = 5) -> list[Skill]:
         """Return the top-N skills most relevant to `query`."""

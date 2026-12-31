@@ -5,7 +5,24 @@ version: 1.0.0
 author: zeroday
 created_by: builtin
 category: injection
-tags: [sqli, blind, fingerprint, false-positive]
+tags:
+- sqli
+- blind
+- fingerprint
+- false-positive
+triggers:
+- param:^(q|query|search|id|name|filter)$
+- path:/search|/products?|/users?
+modules:
+- blind_sqli
+- sqli
+tools: []
+success_criteria:
+- DBMS fingerprinted from an error signature before any timing canary
+- two consistent engine-correct delays (absolute + delta)
+requires: []
+grants:
+- db-read
 ---
 
 # Blind SQLi — fingerprint first

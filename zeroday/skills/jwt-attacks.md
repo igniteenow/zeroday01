@@ -5,7 +5,29 @@ version: 1.0.0
 author: zeroday
 created_by: builtin
 category: authentication
-tags: [jwt, authentication, authz, forge]
+tags:
+- jwt
+- authentication
+- authz
+- forge
+triggers:
+- path:/login|/auth|/token
+- header:authorization|set-cookie.*token
+- tech:jwt
+modules:
+- jwt
+- cloud_admin_jwt
+tools:
+- jwt_tool
+success_criteria:
+- forged token accepted on a protected endpoint (2xx + real data)
+- baseline with no/invalid token was non-2xx or empty
+requires:
+- jwt-token
+grants:
+- auth-bypass
+- admin-access
+- authenticated-session
 ---
 
 # JWT attacks

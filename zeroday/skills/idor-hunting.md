@@ -5,7 +5,25 @@ version: 1.0.0
 author: zeroday
 created_by: builtin
 category: access-control
-tags: [idor, authorization, access-control, enumeration]
+tags:
+- idor
+- authorization
+- access-control
+- enumeration
+triggers:
+- path:/(basket|orders?|cards?|address|users?|profile|wallet|invoices?)/
+- auth:authenticated
+modules:
+- idor
+- idor_auth
+tools: []
+success_criteria:
+- authenticated response returns another user's owner id
+- unauthenticated baseline does not return the same data
+requires:
+- authenticated-session
+grants:
+- cross-user-data
 ---
 
 # IDOR hunting

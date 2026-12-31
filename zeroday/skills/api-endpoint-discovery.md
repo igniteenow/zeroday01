@@ -5,7 +5,28 @@ version: 1.0.0
 author: zeroday
 created_by: builtin
 category: recon
-tags: [api, enumeration, js, wayback, spa]
+tags:
+- api
+- enumeration
+- js
+- wayback
+- spa
+triggers:
+- path:/api|\.js($|\?)|/graphql
+- tech:spa|react|angular|vue
+modules:
+- hidden_routes
+- endpoint_behavior
+- graphql
+tools:
+- wayback-cdx
+- gau
+success_criteria:
+- a discovered path returns a body distinct from the SPA shell
+- discovered paths enter the input surface before attack
+requires: []
+grants:
+- api-surface
 ---
 
 # API endpoint discovery

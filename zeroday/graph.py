@@ -435,6 +435,32 @@ class DualGraph:
             or getattr(finding, "confidence", ""),
             dedupe_key=f"finding:{host}:{stable}" if stable else None)
 
+    def search_exploration(self, query: str, limit: int = 50) -> list[dict]:
+        """Cross-worker trace search over exploration records (goals,
+        intents, facts, findings, coverage): what sibling workers and
+        prior hunts already did, source-tagged for the unified search."""
+        like = f"%{query}%"
+        rows = self._conn.execute(
+            "SELECT hunt_id, kind, anchor, title, detail, status, updated_at"
+            " FROM exploration WHERE title LIKE ? OR detail LIKE ?"
+            " OR anchor LIKE ? ORDER BY updated_at DESC LIMIT ?",
+            (like, like, like, int(limit))).fetchall()
+        out = []
+        for r in rows:
+            try:
+                detail = json.loads(r["detail"] or "{}")
+            except ValueError:
+                detail = {}
+            out.append({
+                "source": "graph", "kind": r["kind"],
+                "worker": detail.get("module") or "",
+                "host": "", "endpoint": detail.get("endpoint") or "",
+                "text": _scrub_text(
+                    r["title"] + (f" [{r['status']}]" if r["status"] else "")),
+                "ts": r["updated_at"], "hunt_id": r["hunt_id"],
+            })
+        return out
+
     # ------------------------------------------------------------ coverage
 
     def record_coverage(self, target: str, endpoint_ref: str, module: str,
