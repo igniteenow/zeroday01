@@ -23,7 +23,8 @@ import re
 import time
 from urllib.parse import urlencode
 
-from ..attack import AttackContext, AttackModule, register
+from ..attack import (AttackContext, AttackModule,
+                      prioritized_sinks, register)
 from ..findings import Evidence, Finding
 from ..http_client import HttpClient
 
@@ -205,7 +206,9 @@ class BlindCommandInjection(AttackModule):
         saved_rate = ctx.client.rate_limit
         ctx.client.rate_limit = 0.0
         try:
-            for sink in ctx.surface:
+            for sink in prioritized_sinks(
+                    ctx.surface, cap=20,
+                    hint=re.compile(r"ping|exec|cmd|host|diagnostic|tool", re.I)):
                 # Command sinks: params commonly fed to shell/exec.
                 params = [p for p in (sink.get("params") or [])
                           if re.search(r"cmd|host|ip|ping|exec|target|domain|file|path", p, re.I)]
@@ -217,7 +220,9 @@ class BlindCommandInjection(AttackModule):
                     for engine, payload in BLIND_CMD_PAYLOADS:
                         url = f"{base}{sink['path']}?{urlencode({param: payload})}"
                         e1 = _timed(ctx.client, url)
-                        e2 = _timed(ctx.client, url)
+                        # Repeat only when the first sample is slow:
+                        # a fast first sample already refutes sleep.
+                        e2 = _timed(ctx.client, url) if e1 >= 2.5 else e1
                         slow = min(e1, e2)
                         if slow >= 2.5 and (slow - baseline) >= 2.0:
                             # Negative control: same payload shape with
@@ -271,7 +276,7 @@ class BlindCommandInjection(AttackModule):
 
 def _timed(client: HttpClient, url: str) -> float:
     t0 = time.monotonic()
-    client.get(url)
+    client.get(url, headers={"Cache-Control": "no-cache"})
     return time.monotonic() - t0
 
 
@@ -297,7 +302,7 @@ class XPathInjection(AttackModule):
     def run(self, ctx: AttackContext) -> list[Finding]:
         findings: list[Finding] = []
         base = _base(ctx.client)
-        for sink in ctx.surface:
+        for sink in prioritized_sinks(ctx.surface, cap=20):
             # XPath sinks usually take an XML-id-like param.
             params = [p for p in (sink.get("params") or [])
                       if re.search(r"user|name|id|node|query|xpath|path", p, re.I)][:2] or \
@@ -504,7 +509,7 @@ class LDAPInjection(AttackModule):
     def run(self, ctx: AttackContext) -> list[Finding]:
         findings: list[Finding] = []
         base = _base(ctx.client)
-        for sink in ctx.surface:
+        for sink in prioritized_sinks(ctx.surface, cap=20):
             params = [p for p in (sink.get("params") or [])
                       if re.search(r"user|name|dn|filter|search|query|group", p, re.I)][:2] or \
                      list(sink.get("params") or [])[:1]

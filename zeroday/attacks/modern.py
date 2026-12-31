@@ -77,7 +77,7 @@ DB_ERROR_SIGNATURES = [
 
 def _timed_get(client: HttpClient, url: str) -> float:
     t0 = time.monotonic()
-    client.get(url)
+    client.get(url, headers={"Cache-Control": "no-cache"})
     return time.monotonic() - t0
 
 
@@ -189,7 +189,13 @@ class BlindSQLi(AttackModule):
                     if (sink["path"], param) in seen:
                         continue
                     seen.add((sink["path"], param))
-                    hit = self._timing_hit(ctx, base, sink["path"], param, engines)
+                    # Hint sinks get every engine; the long tail only
+                    # the fingerprinted one (wrong-engine sleeps are
+                    # pure request cost).
+                    sink_engines = engines if SQL_PATH_HINTS.search(
+                        sink["path"]) else engines[:1]
+                    hit = self._timing_hit(ctx, base, sink["path"], param,
+                                           sink_engines)
                     if hit is None and SQL_PATH_HINTS.search(sink["path"]):
                         hit = self._boolean_hit(ctx, base, sink["path"], param)
                     if hit is not None:

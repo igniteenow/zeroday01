@@ -403,9 +403,14 @@ def run_benchmark(*, workers: int = 4, benign_only: bool = False,
             emit(f"[benchmark] Juice Shop hunt: {juice_url}…")
             juice = hunt("juice", workers)
             jcounts = _counts(juice["findings"])
+            _info = juice.get("info") or {}
             entry = {**jcounts, "url": juice_url,
                      "seconds": juice["seconds"],
                      "requests": juice["requests"],
+                     "probe_cache": _info.get("probe_cache"),
+                     "module_durations_s": dict(list(
+                         (_info.get("module_durations_s") or {}).items()
+                     )[:15]),
                      "confirmed_titles": [
                          str(_finding_field(f, "title"))
                          for f in juice["findings"]
@@ -567,6 +572,19 @@ def render_markdown(results: dict) -> str:
             f"{juice.get('leads')} leads / {juice.get('hardening')} "
             f"hardening · {juice.get('seconds')}s, "
             f"{juice.get('requests')} requests")
+        if juice.get("probe_cache"):
+            pc = juice["probe_cache"]
+            lines.append(
+                f"- Probe cache: {pc.get('hits', 0)} duplicate GETs "
+                f"served from cache, {pc.get('coalesced', 0)} "
+                f"coalesced in flight, {pc.get('misses', 0)} wire "
+                f"GETs, {pc.get('invalidations', 0)} write "
+                "invalidations")
+        if juice.get("module_durations_s"):
+            top = ", ".join(
+                f"{k} {v}s" for k, v in
+                list(juice["module_durations_s"].items())[:8])
+            lines.append(f"- Slowest modules (wall, summed runs): {top}")
         card = juice.get("scorecard")
         if card:
             lines.append(

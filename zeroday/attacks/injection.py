@@ -11,7 +11,8 @@ import json
 import re
 from urllib.parse import urlencode
 
-from ..attack import AttackContext, AttackModule, register
+from ..attack import (AttackContext, AttackModule,
+                      prioritized_sinks, register)
 from ..findings import Evidence, Finding
 from ..http_client import HttpClient
 
@@ -58,8 +59,10 @@ class NoSQLInjection(AttackModule):
     def run(self, ctx: AttackContext) -> list[Finding]:
         findings: list[Finding] = []
         base = _base(ctx.client)
-        for sink in ctx.surface:
-            params = list(sink["params"]) or ["q", "id", "user"]
+        for sink in prioritized_sinks(
+                ctx.surface,
+                hint=re.compile(r"order|review|product|search|track|user", re.I)):
+            params = (list(sink["params"]) or ["q", "id", "user"])[:3]
             for param in params:
                 # Negative control: error strings already present for a benign
                 # value are page furniture, not injection proof.
@@ -116,8 +119,10 @@ class SSTI(AttackModule):
     def run(self, ctx: AttackContext) -> list[Finding]:
         findings: list[Finding] = []
         base = _base(ctx.client)
-        for sink in ctx.surface:
-            params = list(sink["params"]) or ["q", "name", "template", "msg"]
+        for sink in prioritized_sinks(
+                ctx.surface,
+                hint=re.compile(r"profile|template|page|name|msg|render", re.I)):
+            params = (list(sink["params"]) or ["q", "name", "template", "msg"])[:3]
             for param in params:
                 for payload, marker, engine in SSTI_PAYLOADS:
                     url = f"{base}{sink['path']}?{urlencode({param: payload})}"

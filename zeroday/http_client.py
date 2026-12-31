@@ -393,7 +393,9 @@ class HttpClient:
         if method.upper() not in ("GET", "HEAD", "OPTIONS"):
             self.probe_cache.invalidate()
         elif not retry_auth and data is None and json is None \
-                and files is None and not allow_redirects:
+                and files is None and not allow_redirects \
+                and "no-cache" not in (merged.get("Cache-Control") or "") \
+                and "no-store" not in (merged.get("Cache-Control") or ""):
             cache_key = self._cache_key(final_url, merged)
             if cache_key is not None:
                 for _ in range(3):

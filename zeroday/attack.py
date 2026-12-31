@@ -38,6 +38,25 @@ OWASP_TOP10 = {
 }
 
 
+import re as _re
+
+_STATIC_ASSET = _re.compile(
+    r"\.(?:json|js|css|png|jpe?g|svg|ico|xml|txt|md|pdf|map|woff2?|"
+    r"gif|webp|mp4|mp3)$", _re.I)
+
+
+def prioritized_sinks(surface, hint=None, cap: int = 24):
+    """Surface sinks ordered for injection probing: hint-matching
+    paths first, static assets dropped (they cannot evaluate input),
+    capped so one module cannot spend the whole hunt re-probing the
+    long tail. Small surfaces pass through untouched."""
+    sinks = [s for s in (surface or [])
+             if s.get("path") and not _STATIC_ASSET.search(s["path"])]
+    if hint is not None:
+        sinks.sort(key=lambda s: 0 if hint.search(s["path"]) else 1)
+    return sinks[:cap]
+
+
 @dataclass
 class AttackContext:
     """Everything an attack module needs to run and capture evidence."""
