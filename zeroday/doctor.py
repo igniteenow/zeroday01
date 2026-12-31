@@ -293,6 +293,23 @@ def format_text(report: dict) -> str:
     lines.append("  sandbox    shell/tool creation: env scrubbed of keys, "
                  "cwd jail, clamped timeout, approval hook "
                  "(limits in SECURITY.md)")
+    try:
+        from .intercept import InterceptRules
+        from .skills import SkillLibrary
+        _rules = InterceptRules.load()
+        lines.append(
+            f"  skills     {len(SkillLibrary().names())} in registry "
+            f"(surface-trigger selected; chat: skills)")
+        lines.append(
+            f"  intercept  argv allow/deny/ask rules: "
+            f"{len(_rules.rules)} user rule(s), default {_rules.default}"
+            + (" — CONFIG INVALID, fail-closed" if _rules.error else "")
+            + " (zeroday intercept rules)")
+        lines.append("  ledger     capability/trace ledger at "
+                     "~/.zeroday/ledger.db (zeroday capabilities / "
+                     "trace search <query>)")
+    except Exception:
+        pass
     lines.append("  governor   workers 4 default · ~6.7 req/s per host "
                  "(--rate 0.15) + burst/jitter + 429/503 backoff · "
                  "budgets --max-requests/--max-time/--max-tokens")

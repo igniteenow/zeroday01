@@ -1192,6 +1192,117 @@ def _run_graph_cmd(argv: list[str], kind: str) -> int:
     return 0
 
 
+def _run_trace(argv: list[str]) -> int:
+    """`zeroday trace search <query> [--json]` — search past hunt
+    transcripts/graph facts/knowledge across all three memories."""
+    import argparse as _ap
+    ap = _ap.ArgumentParser(prog="zeroday trace")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("search", help="search prior worker/hunt traces")
+    s.add_argument("query", nargs="+")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--ledger-db", metavar="PATH")
+    s.add_argument("--graph-db", metavar="PATH")
+    s.add_argument("--knowledge-db", metavar="PATH")
+    args = ap.parse_args(argv)
+    from .ledger import render_traces, search_all_traces
+    query = " ".join(args.query)
+    hits = search_all_traces(query, ledger_db=args.ledger_db,
+                             graph_db=args.graph_db,
+                             knowledge_db=args.knowledge_db)
+    print(json.dumps(hits, indent=2, default=str) if args.json
+          else render_traces(hits, query))
+    return 0
+
+
+def _run_capabilities(argv: list[str]) -> int:
+    """`zeroday capabilities [target] [--json]` / `zeroday ledger` —
+    the persisted per-module/per-skill capability+coverage ledger,
+    verified grants, and unlocked chains."""
+    import argparse as _ap
+    ap = _ap.ArgumentParser(prog="zeroday capabilities")
+    ap.add_argument("target", nargs="?",
+                    help="target URL/host to filter by (default: all)")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--ledger-db", metavar="PATH")
+    args = ap.parse_args(argv)
+    from .ledger import (CapabilityLedger, render_capabilities,
+                         unlocked_chains)
+    from .skills import SkillLibrary
+    target = _validate_target(args.target) if args.target else None
+    led = CapabilityLedger(args.ledger_db)
+    try:
+        cap = led.capabilities(target)
+    finally:
+        led.close()
+    chains = unlocked_chains(cap.get("grants") or [], SkillLibrary().list())
+    if args.json:
+        print(json.dumps({"capabilities": cap,
+                          "unlocked_chains": chains},
+                         indent=2, default=str))
+    else:
+        print(render_capabilities(cap, chains))
+    return 0
+
+
+def _run_intercept(argv: list[str]) -> int:
+    """`zeroday intercept rules` / `zeroday intercept check <command>` —
+    argv allow/deny/ask rule engine (config: $ZERODAY_INTERCEPT_RULES
+    or ~/.zeroday/intercept_rules.json, fail-closed)."""
+    import argparse as _ap
+    ap = _ap.ArgumentParser(prog="zeroday intercept")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("rules", help="show rules + recent decisions")
+    r.add_argument("--rules", metavar="PATH", help="rules config path")
+    r.add_argument("--ledger-db", metavar="PATH")
+    c = sub.add_parser("check", help="evaluate one command (no execution)")
+    c.add_argument("--rules", metavar="PATH", help="rules config path")
+    c.add_argument("--target", metavar="URL",
+                   help="scope target for out-of-scope fetch checks")
+    # The command itself may contain flags (``rm -rf /``) — argparse
+    # would eat them as options, so check parses its tail manually:
+    # --rules/--target pairs are lifted out, the rest is the command.
+    if argv and argv[0] == "check":
+        rest, opts = list(argv[1:]), {}
+        command_parts = []
+        i = 0
+        while i < len(rest):
+            if rest[i] in ("--rules", "--target") and i + 1 < len(rest):
+                opts[rest[i][2:]] = rest[i + 1]
+                i += 2
+            else:
+                command_parts.append(rest[i])
+                i += 1
+        if not command_parts:
+            ap.error("intercept check needs a command")
+        from .intercept import InterceptRules
+        rules = InterceptRules.load(opts.get("rules"))
+        scope = None
+        if opts.get("target"):
+            from .scope import Scope
+            scope = Scope.from_target(_validate_target(opts["target"]))
+        decision = rules.evaluate(" ".join(command_parts), scope=scope)
+        print(json.dumps(decision.as_dict(), indent=2))
+        return 0 if decision.action == "allow" else 1
+    args = ap.parse_args(argv)
+    from .intercept import InterceptRules
+    rules = InterceptRules.load(getattr(args, "rules", None))
+    if args.cmd == "rules":
+        recent = []
+        try:
+            from .ledger import CapabilityLedger
+            led = CapabilityLedger(args.ledger_db)
+            try:
+                recent = led.intercept_decisions(limit=10)
+            finally:
+                led.close()
+        except Exception:
+            pass
+        print(rules.render(recent))
+        return 0
+    return 2
+
+
 def _run_schedule(argv: list[str]) -> int:
     """`zeroday schedule add|list|cancel` — 24/7 recurring hunts/retests."""
     import argparse as _ap
@@ -1350,6 +1461,12 @@ def _main_impl(argv: list[str] | None = None) -> int:
         return _run_authz_matrix(argv[1:])
     if argv and argv[0] in ("coverage", "graph"):
         return _run_graph_cmd(argv[1:], argv[0])
+    if argv and argv[0] == "trace":
+        return _run_trace(argv[1:])
+    if argv and argv[0] in ("capabilities", "ledger"):
+        return _run_capabilities(argv[1:])
+    if argv and argv[0] == "intercept":
+        return _run_intercept(argv[1:])
     if argv and argv[0] == "schedule":
         return _run_schedule(argv[1:])
     if argv and argv[0] == "daemon":
@@ -1378,7 +1495,13 @@ def _main_impl(argv: list[str] | None = None) -> int:
     if args.list_skills:
         print(f"[*] {len(skills.names())} skill(s) available:")
         for s in skills.list():
+            stats = s.stats()
             print(f"  {s.name:<32} [{s.created_by}] {s.description}")
+            if s.triggers:
+                print(f"  {'':<32} triggers: {', '.join(s.triggers)}"
+                      f" · modules: {', '.join(s.modules)}"
+                      + (f" · runs {stats['runs']}/success "
+                         f"{stats['successes']}" if stats["runs"] else ""))
         return 0
 
     if args.audit_only:

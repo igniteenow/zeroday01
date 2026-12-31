@@ -141,6 +141,9 @@ class PentestAgent:
         max_tokens: int | None = None,
         budget=None,
         governor=None,
+        ledger_db: str | None = None,
+        enable_ledger: bool = True,
+        max_frontier_rounds: int = 10,
     ) -> None:
         self.target = target
         self.rate_limit = rate_limit
@@ -274,6 +277,28 @@ class PentestAgent:
                 self.graph = None
                 self.hunt_id = None
         self.research: ResearchEngine | None = None
+        # Capability ledger + trace store (persisted; best-effort like the
+        # graph — a ledger failure never fails a hunt).
+        self.ledger = None
+        if enable_ledger:
+            try:
+                from .ledger import CapabilityLedger
+                self.ledger = CapabilityLedger(ledger_db)
+            except Exception:
+                self.ledger = None
+        # Coverage-frontier termination state: cells are
+        # (endpoint path × risk module × authenticated?) with states
+        # untested|tested|resolved|stalled. The hunt may not terminate
+        # while untested cells remain and budget allows dispatch.
+        self.max_frontier_rounds = max(1, int(max_frontier_rounds))
+        self._frontier_cells: dict[tuple, str] = {}
+        self._frontier_modules: list[str] = []
+        self._known_paths: set[str] = set()
+        self._selected_skills: list[dict] = []
+        self._skill_outcomes_recorded = False
+        # Cross-worker trace consult: identical module+surface+auth
+        # dispatches within one hunt are not repeated.
+        self._dispatched_signatures: set[tuple] = set()
         self._stack_sig = GENERIC_SIG
         self.info: dict = {
             "tech": [],
@@ -323,6 +348,187 @@ class PentestAgent:
                             f"endpoint×module cells)"
                             + (f" · {label}" if label else ""),
                     "pct": cov["pct"]})
+
+    # ------------------------------------------------- ledger / frontier
+
+    def _ledger_write(self, fn) -> None:
+        ledger = getattr(self, "ledger", None)
+        if ledger is None:
+            return
+        try:
+            fn(ledger)
+        except Exception:
+            pass
+
+    def _trace(self, worker: str, kind: str, text: str,
+               endpoint: str = "") -> None:
+        self._ledger_write(lambda led: led.record_trace(
+            worker=worker, kind=kind, text=text, target=self.target,
+            hunt_id=self.hunt_id, endpoint=endpoint))
+
+    def _auth_flag(self) -> bool:
+        return bool(getattr(getattr(self, "session", None),
+                            "authenticated", False))
+
+    def _frontier_seed(self, paths, modules) -> int:
+        """Add untested cells for (path × risk module × actor). Returns
+        how many new cells were created."""
+        from .graph import normalize_path
+        auth = self._auth_flag()
+        added = 0
+        for module in modules or []:
+            if module not in self._frontier_modules:
+                self._frontier_modules.append(module)
+        for raw in paths or []:
+            path = normalize_path(raw)
+            self._known_paths.add(path)
+            for module in self._frontier_modules:
+                key = (path, module, auth)
+                if key not in self._frontier_cells:
+                    self._frontier_cells[key] = "untested"
+                    added += 1
+        return added
+
+    def frontier_snapshot(self) -> dict:
+        cells = getattr(self, "_frontier_cells", {}) or {}
+        counts: dict[str, int] = {}
+        for state in cells.values():
+            counts[state] = counts.get(state, 0) + 1
+        return {
+            "cells_total": len(cells),
+            "untested": counts.get("untested", 0),
+            "tested": counts.get("tested", 0),
+            "resolved": counts.get("resolved", 0),
+            "stalled": counts.get("stalled", 0),
+            "known_paths": len(getattr(self, "_known_paths", set()) or set()),
+            "risk_modules": list(getattr(self, "_frontier_modules", []) or []),
+            "untested_sample": [
+                {"path": p, "module": m, "authenticated": a}
+                for (p, m, a), s in sorted(cells.items())
+                if s == "untested"][:20],
+        }
+
+    def _emit_frontier(self, label: str = "") -> None:
+        snap = self.frontier_snapshot()
+        self._emit({"type": "frontier",
+                    "text": f"🧭 frontier {snap['untested']} untested cell(s) "
+                            f"of {snap['cells_total']} "
+                            f"({snap['known_paths']} path(s) × "
+                            f"{len(snap['risk_modules'])} risk module(s))"
+                            + (f" · {label}" if label else ""),
+                    "frontier": snap})
+
+    def _discover_new_paths(self, extra_findings=None) -> list[str]:
+        """Surface discovered during a wave: finding endpoints and
+        endpoints modules added to info. Credible discovery only —
+        probed-and-404 paths from the transcript are not surface."""
+        from .graph import normalize_path
+        info = getattr(self, "info", None) or {}
+        candidates = [str(p) for p in (info.get("endpoints") or [])]
+        candidates += [str(getattr(f, "endpoint", "") or "")
+                       for f in list(getattr(self, "findings", []) or [])
+                       + list(extra_findings or [])]
+        new = []
+        for raw in candidates:
+            if not raw:
+                continue
+            # Only in-scope paths join the frontier.
+            if "://" in raw:
+                host = urlsplit(raw).hostname or ""
+                if host and host != (urlsplit(self.target).hostname or ""):
+                    continue
+            path = normalize_path(raw)
+            if path not in self._known_paths and \
+                    not re.search(r"\.(js|css|png|jpe?g|gif|svg|ico|woff2?)$",
+                                  path):
+                new.append(path)
+        new = sorted(set(new))[:25]
+        if new:
+            for path in new:
+                if path not in (info.get("endpoints") or []):
+                    info.setdefault("endpoints", []).append(path)
+                surface = info.setdefault("surface", [])
+                if not any(isinstance(r, dict) and r.get("path") == path
+                           for r in surface):
+                    surface.append({"method": "GET", "path": path,
+                                    "params": []})
+            added = self._frontier_seed(new, self._frontier_modules)
+            self._decide(
+                f"frontier: {len(new)} late-discovered path(s) "
+                f"({', '.join(new[:5])}) added {added} untested cell(s) — "
+                f"termination vetoed until dispatched or budget spent")
+            self._trace("frontier", "frontier",
+                        f"late-discovered paths {new} added {added} cells")
+            self._emit_frontier("late discovery")
+        return new
+
+    def frontier_phase(self, modules: list[str] | None = None) -> dict:
+        """Coverage-frontier termination gate.
+
+        Dispatches untested (path × risk-module) cells — grouped by
+        module over exactly its untested paths — until the frontier is
+        empty, the round cap is hit, or the budget stops the hunt
+        (BudgetExceeded propagates to the wrap-up). New surface
+        discovered by a frontier wave extends the frontier and the loop
+        continues: the hunt ends because the frontier is empty, not
+        because a wave happened to add no findings.
+        """
+        if modules:
+            self._frontier_seed(sorted(self._known_paths), modules)
+        rounds = 0
+        while rounds < self.max_frontier_rounds:
+            self._discover_new_paths()
+            untested: dict[str, list[str]] = {}
+            for (path, module, _auth), state in \
+                    sorted(self._frontier_cells.items()):
+                if state == "untested":
+                    untested.setdefault(module, []).append(path)
+            if not untested:
+                break
+            self._raise_if_budget_exhausted()
+            rounds += 1
+            total = sum(len(v) for v in untested.values())
+            self._phase("frontier",
+                        f"Frontier round {rounds}: dispatching {total} "
+                        f"untested cell(s) across {len(untested)} module(s)")
+            self._emit_frontier(f"round {rounds}")
+            for module in sorted(untested):
+                paths = sorted(set(untested[module]))
+                surface = [{"method": "GET", "path": p, "params": []}
+                           for p in paths]
+                # Preserve known params for these paths where we have them.
+                known = {r.get("path"): r for r in
+                         (self.info.get("surface") or [])
+                         if isinstance(r, dict)}
+                surface = [known.get(p, s) for p, s in zip(paths, surface)]
+                result = self._run_modules(
+                    [module], self._make_ctx(surface=surface,
+                                             endpoints=paths),
+                    label="frontier")
+                existing = {(f.title, f.endpoint) for f in self.findings}
+                self.findings.extend(
+                    f for f in result
+                    if (f.title, f.endpoint) not in existing)
+                self._raise_if_budget_exhausted()
+        snap = self.frontier_snapshot()
+        snap["rounds"] = rounds
+        if snap["untested"] == 0:
+            self._decide("frontier empty — termination justified "
+                         f"({snap['cells_total']} cell(s) resolved)")
+            self._trace("frontier", "frontier",
+                        f"frontier empty after {rounds} round(s); "
+                        f"{snap['cells_total']} cells resolved")
+        else:
+            self._decide(
+                f"frontier NOT empty: {snap['untested']} untested cell(s) "
+                f"remain after {rounds} round(s) — untested surface is "
+                f"UNKNOWN, never safe")
+            self._trace("frontier", "frontier",
+                        f"frontier veto unresolved: {snap['untested']} "
+                        f"untested cells after {rounds} rounds")
+        self._emit_frontier("termination check")
+        self.info["frontier"] = snap
+        return snap
 
     def _governor_event(self, event: dict) -> None:
         self._emit(event)
@@ -401,6 +607,13 @@ class PentestAgent:
                     print(f"    [pivot] wave {wave}: no new findings — converged")
                     break
 
+            # Coverage-frontier termination veto: pivot convergence does
+            # NOT end the hunt while untested surface×risk cells remain
+            # (including paths discovered late by the waves). Dispatch
+            # until the frontier is empty or the budget is spent.
+            self._raise_if_budget_exhausted()
+            self.frontier_phase()
+
             # Never assume safe: when waves confirm nothing, research deeper
             # instead of writing a clean bill. Also research uncharted techniques
             # for confirmed findings before chaining them.
@@ -419,6 +632,13 @@ class PentestAgent:
             # SSTI, prove the session theft behind the XSS. A scanner reports the
             # door is unlocked; a pentester walks through it.
             self.exploit_phase()
+
+            # Chaining/exploitation can reveal new surface too — the
+            # frontier gets the last word before the report.
+            if self.frontier_snapshot()["untested"] or \
+                    self._discover_new_paths():
+                self._raise_if_budget_exhausted()
+                self.frontier_phase()
 
         except BudgetExceeded as e:
             # Graceful wrap-up: stop dispatching, keep every finding so
@@ -740,6 +960,29 @@ class PentestAgent:
             plan = [s for s in plan if s.module in allowed]
             print(f"    [focus] deep-targeting '{self.focus}': "
                   f"{len(plan)} module(s) in scope")
+        # Skills engine (decision phase): select skills by observed
+        # surface triggers, boost their modules in the plan, and record
+        # the selection (feed + ledger + trace + graph) with the matched
+        # triggers as the auditable reason. Outcomes are recorded at
+        # finalize against the modules each skill drove.
+        plan = self._apply_skills(plan)
+        # Cross-worker trace consult: what prior hunts/workers already
+        # did on this host, before a single probe is repeated.
+        self._consult_prior_traces()
+        # Seed the coverage frontier: enumerated surface × risk modules
+        # (hypothesis/always-on plan steps + selected-skill modules).
+        risk_modules = [s.module for s in plan if s.priority > 0.5]
+        for row in self._selected_skills:
+            for module in row["skill"].modules:
+                if module not in risk_modules and \
+                        any(s.module == module for s in plan):
+                    risk_modules.append(module)
+        from .graph import endpoint_paths as _ep_paths
+        seeded = self._frontier_seed(
+            _ep_paths(self.info.get("endpoints"),
+                      self.info.get("surface")), risk_modules)
+        if seeded:
+            self._emit_frontier("seeded at plan")
         self._decide(f"attack plan: {len(plan)} module(s) in order — " +
                      ", ".join(s.module for s in plan[:10]) +
                      ("…" if len(plan) > 10 else ""))
@@ -758,6 +1001,120 @@ class PentestAgent:
                     dedupe_key=f"intent:{self.hunt_id}:{module}")
         self._graph_write(_intents)
         return plan
+
+    def _apply_skills(self, plan):
+        """Select skills by observed surface; boost their modules.
+
+        Genuine wiring, not decoration: a selected skill's modules move
+        up the plan (priority +0.75, stable re-sort), the feed names the
+        skill + matched triggers, and the selection is persisted to the
+        capability ledger, trace store, knowledge store and dual graph.
+        Skill outcomes (success = confirmed finding from its modules)
+        are recorded at finalize and persist as success stats.
+        """
+        try:
+            selected = self.skills.select_for_surface(
+                endpoints=self.info.get("endpoints"),
+                surface=self.info.get("surface"), info=self.info,
+                plan_modules=[s.module for s in plan],
+                authenticated=self._auth_flag())
+        except Exception:
+            selected = []
+        self._selected_skills = selected
+        if not selected:
+            self.info["skills_used"] = []
+            return plan
+        boost: dict[str, list[str]] = {}
+        for row in selected:
+            for module in row["skill"].modules:
+                boost.setdefault(module, []).append(row["skill"].name)
+        for step in plan:
+            if step.module in boost:
+                step.priority = round(step.priority + 0.75, 3)
+                step.rationale += (
+                    f" [skill: {', '.join(boost[step.module])}]")
+        plan = sorted(plan, key=lambda s: -s.priority)
+        self.info["skills_used"] = []
+        for row in selected:
+            skill = row["skill"]
+            matched = row["matched_triggers"]
+            self.skills.record_use(skill.name)
+            entry = {
+                "name": skill.name, "category": skill.category,
+                "matched_triggers": matched, "modules": skill.modules,
+                "tools": skill.tools,
+                "success_criteria": skill.success_criteria,
+                "procedure_steps": skill.procedure_steps,
+                "stats_before": skill.stats(),
+            }
+            self.info["skills_used"].append(entry)
+            self._emit({"type": "skill", "name": skill.name,
+                        "text": f"🧩 skill used: {skill.name} "
+                                f"(trigger: {', '.join(matched)}) → "
+                                f"modules {', '.join(skill.modules)}"})
+            self._decide(f"skill {skill.name} selected by surface "
+                         f"trigger(s) {', '.join(matched)}; boosting "
+                         f"{', '.join(skill.modules)}")
+            self._ledger_write(lambda led, _s=skill, _m=matched:
+                               led.record_capability(
+                                   kind="skill", name=_s.name,
+                                   outcome="selected", target=self.target,
+                                   hunt_id=self.hunt_id,
+                                   capability=_s.category,
+                                   detail={"matched_triggers": _m,
+                                           "modules": _s.modules}))
+            self._trace(skill.name, "skill",
+                        f"skill {skill.name} selected "
+                        f"(triggers {matched}) modules {skill.modules}")
+            self._graph_write(lambda g, _s=skill, _m=matched:
+                              g.record_fact(
+                                  f"skill used: {_s.name}",
+                                  anchor=f"host:{urlsplit(self.target).hostname or ''}",
+                                  hunt_id=self.hunt_id,
+                                  detail={"skill": _s.name,
+                                          "matched_triggers": _m,
+                                          "modules": _s.modules},
+                                  dedupe_key=f"fact:skill:{self.hunt_id}:{_s.name}"))
+            try:
+                self.knowledge.record_technique(
+                    f"skill:{skill.name}", description=skill.description,
+                    tags=skill.tags)
+            except Exception:
+                pass
+        return plan
+
+    def _consult_prior_traces(self) -> None:
+        """Search prior worker/hunt traces for this host before probing.
+
+        Hits land in info["prior_traces"] and the feed; dispatch-level
+        dedupe (identical module+surface+auth) and frontier untested-only
+        dispatch are where the consult changes behavior.
+        """
+        host = urlsplit(self.target).hostname or ""
+        if not host:
+            return
+        try:
+            from .ledger import search_all_traces
+            hits = search_all_traces(
+                host,
+                ledger_db=str(self.ledger.path) if self.ledger else None,
+                graph_db=str(self.graph.path) if self.graph else None,
+                knowledge_db=str(self.knowledge.path)
+                if getattr(self.knowledge, "path", None) else None,
+                limit=20)
+        except Exception:
+            hits = []
+        # Exclude this hunt's own just-recorded traces.
+        hits = [h for h in hits if h.get("hunt_id") != self.hunt_id]
+        self.info["prior_traces"] = hits[:10]
+        if hits:
+            self._decide(
+                f"prior traces: {len(hits)} hit(s) for {host} from "
+                f"sibling workers/prior hunts — identical dispatches "
+                f"will not be repeated")
+            self._emit({"type": "trace",
+                        "text": f"🕘 prior traces consulted: {len(hits)} "
+                                f"hit(s) for {host}"})
 
     def attack_phase(self, plan) -> None:
         """Execute the attack plan (wave 1)."""
@@ -1141,6 +1498,46 @@ class PentestAgent:
                     detail={"module": _name, "findings": len(_findings)},
                     dedupe_key=f"intent:{self.hunt_id}:{_name}")
             self._graph_write(_coverage)
+            # Capability ledger + trace + frontier resolution: what this
+            # worker tried, where, and what it proved — persisted, so
+            # sibling workers and later hunts can search it.
+            _confirmed = sum(1 for f in findings
+                             if getattr(f, "confidence", "") == "confirmed")
+            _outcome = ("stalled" if err and not findings else
+                        "confirmed" if _confirmed else
+                        "finding" if findings else "tested")
+            from .attack import get_module as _get_mod
+            _mod = _get_mod(name)
+            _capability = ",".join(getattr(_mod, "owasp", []) or []) or \
+                getattr(_mod, "category", "")
+            _ledger_paths = _mpaths or [""]
+            def _ledger_rows(led, _name=name, _paths=list(_ledger_paths),
+                             _outcome=_outcome, _n=len(findings),
+                             _c=_confirmed, _cap=_capability):
+                for _p in _paths:
+                    led.record_capability(
+                        kind="module", name=_name, outcome=_outcome,
+                        target=self.target, hunt_id=self.hunt_id,
+                        capability=_cap, endpoint=_p,
+                        findings=_n, confirmed=_c,
+                        detail={"label": label})
+            self._ledger_write(_ledger_rows)
+            self._trace(name, "module",
+                        f"{name} {_outcome}: {len(findings)} finding(s), "
+                        f"{_confirmed} confirmed, paths "
+                        f"{', '.join(_mpaths[:6]) or 'none requested'}"
+                        + (f", error {err}" if err else ""))
+            # Frontier cells: requested paths are tested; dispatched
+            # paths the module chose not to probe are resolved (the
+            # module had its chance — that is not "untested"); an
+            # errored module stalls its cells, never silently tests.
+            _auth = self._auth_flag()
+            for _p in _universe:
+                _key = (_p, name, _auth)
+                if _key in self._frontier_cells:
+                    self._frontier_cells[_key] = (
+                        "stalled" if _status == "stalled" else
+                        "tested" if _p in _mpaths else "resolved")
             state["calls"] += 1
             if state["calls"] % 10 == 0:
                 self._emit_budget(f"after {state['calls']} module(s)")
@@ -1172,8 +1569,42 @@ class PentestAgent:
         for name in names:
             if name in skipped_resume:
                 _skip_resume(name)
-            else:
-                runnable.append(name)
+                continue
+            # Cross-worker trace consult at dispatch: an identical
+            # module+surface+actor dispatch already ran this hunt —
+            # repeating it would re-send the same probes for no new
+            # information. Frontier dispatches carry only untested
+            # paths, so their signatures differ by construction.
+            _mctx = ctx_by_module.get(name) or ctx
+            _sig_paths = tuple(endpoint_paths(
+                getattr(_mctx, "endpoints", None),
+                getattr(_mctx, "surface", None))) if _mctx else ()
+            signature = (name, _sig_paths, self._auth_flag())
+            if _sig_paths and signature in self._dispatched_signatures:
+                rec = self._module_ledger.setdefault(
+                    name, {"runs": 0, "findings": 0})
+                rec["skipped_duplicate"] = \
+                    rec.get("skipped_duplicate", 0) + 1
+                self._emit({"type": "module", "name": name,
+                            "state": "skipped",
+                            "index": names.index(name) + 1,
+                            "total": total,
+                            "detail": "prior trace: identical dispatch "
+                                      "already ran this hunt"})
+                self._trace(name, "decision",
+                            f"{name} dispatch skipped: identical "
+                            f"module+surface+actor already ran "
+                            f"({len(_sig_paths)} path(s))")
+                self._ledger_write(lambda led, _n=name: led.record_capability(
+                    kind="module", name=_n, outcome="skipped",
+                    target=self.target, hunt_id=self.hunt_id,
+                    detail={"reason": "identical dispatch already ran",
+                            "label": label}))
+                # The earlier dispatch already resolved these cells.
+                continue
+            if _sig_paths:
+                self._dispatched_signatures.add(signature)
+            runnable.append(name)
 
         workers = max(1, int(getattr(self, "workers", 1) or 1))
         # Timing/browser/raw-socket modules are serialized even in
@@ -1320,6 +1751,12 @@ class PentestAgent:
                   f"{len(result)} finding(s) stand")
             self._emit_budget("wave stopped")
         self._emit_coverage(f"after {label} wave")
+        # Late surface discovery extends the frontier (termination
+        # veto); the feed always shows the remaining frontier size.
+        if label != "frontier":
+            self._discover_new_paths(result)
+        if getattr(self, "_frontier_cells", None):
+            self._emit_frontier(f"after {label} wave")
         return result
 
 
@@ -1477,6 +1914,7 @@ class PentestAgent:
             "stalled_cells": sum(1 for c in frontier.values() if c["state"] == "stalled"),
             "endpoints_enumerated": len(self.info.get("endpoints") or []),
             "surface_inputs": len(self.info.get("surface") or []),
+            "surface_frontier": self.frontier_snapshot(),
         }
 
     def _finalize(self) -> dict:
@@ -1566,6 +2004,17 @@ class PentestAgent:
         # Persist to the durable knowledge store (cross-run memory) and, when
         # enabled, auto-create skills from the most valuable new techniques.
         self._learn()
+        # Capability ledger + frontier + unlocked chains for the report.
+        self.info["frontier"] = self.frontier_snapshot()
+        if self.ledger is not None:
+            try:
+                from .ledger import unlocked_chains
+                cap = self.ledger.capabilities(self.target)
+                self.info["capabilities"] = cap
+                self.info["unlocked_chains"] = unlocked_chains(
+                    cap.get("grants") or [], self.skills.list())
+            except Exception:
+                pass
 
         # Learning + research transparency: the report shows what the agent
         # knew coming in, what it looked up, and what it learned this run.
@@ -1657,6 +2106,79 @@ class PentestAgent:
                 self.info["learning_recorded"] = rows
             except Exception:
                 pass
+
+        # Skill outcomes: success only when a CONFIRMED finding is
+        # attributed to the skill's modules (module:<name> tag). Stats
+        # persist in the skill usage sidecar; the outcome + any verified
+        # grants land in the capability ledger, graph and trace store.
+        # Unverified outcomes grant nothing and start no chain.
+        if not self._skill_outcomes_recorded:
+            self._skill_outcomes_recorded = True
+            for row in getattr(self, "_selected_skills", []) or []:
+                skill = row["skill"]
+                attributed = [
+                    f for f in self.findings
+                    if any(f"module:{m}" in (f.tags or [])
+                           for m in skill.modules)]
+                confirmed = [f for f in attributed
+                             if f.confidence == "confirmed"]
+                ran = any(self._module_ledger.get(m, {}).get("runs")
+                          for m in skill.modules)
+                outcome = ("success" if confirmed else
+                           "lead" if attributed else
+                           "no_finding" if ran else "not_run")
+                try:
+                    stats = self.skills.record_outcome(
+                        skill.name, outcome, findings=len(attributed))
+                except Exception:
+                    stats = {}
+                for entry in self.info.get("skills_used") or []:
+                    if entry.get("name") == skill.name:
+                        entry["outcome"] = outcome
+                        entry["attributed_findings"] = len(attributed)
+                        entry["confirmed_findings"] = len(confirmed)
+                        entry["stats"] = stats
+                self._emit({"type": "skill", "name": skill.name,
+                            "text": f"🧩 skill {skill.name} outcome: "
+                                    f"{outcome} ({len(confirmed)} "
+                                    f"confirmed / {len(attributed)} "
+                                    f"attributed finding(s))"})
+                self._ledger_write(
+                    lambda led, _s=skill, _o=outcome, _a=attributed,
+                    _c=confirmed: led.record_capability(
+                        kind="skill", name=_s.name, outcome=_o,
+                        target=self.target, hunt_id=self.hunt_id,
+                        capability=_s.category, findings=len(_a),
+                        confirmed=len(_c),
+                        detail={"modules": _s.modules}))
+                if outcome == "success":
+                    for grant in skill.grants:
+                        self._ledger_write(
+                            lambda led, _g=grant, _s=skill:
+                            led.record_grant(
+                                capability=_g, source=_s.name,
+                                target=self.target, hunt_id=self.hunt_id,
+                                verified=True))
+                elif attributed:
+                    for grant in skill.grants:
+                        self._ledger_write(
+                            lambda led, _g=grant, _s=skill:
+                            led.record_grant(
+                                capability=_g, source=_s.name,
+                                target=self.target, hunt_id=self.hunt_id,
+                                verified=False))
+                self._trace(skill.name, "skill",
+                            f"skill {skill.name} outcome {outcome}: "
+                            f"{len(confirmed)} confirmed, "
+                            f"{len(attributed)} attributed")
+                self._graph_write(lambda g, _s=skill, _o=outcome:
+                                  g.record_fact(
+                                      f"skill outcome: {_s.name} {_o}",
+                                      anchor=f"host:{urlsplit(self.target).hostname or ''}",
+                                      hunt_id=self.hunt_id,
+                                      detail={"skill": _s.name,
+                                              "outcome": _o},
+                                      dedupe_key=f"fact:skill-outcome:{self.hunt_id}:{_s.name}"))
 
         if not self.auto_skill:
             return

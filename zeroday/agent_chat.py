@@ -97,6 +97,14 @@ Talk to me in plain words — I drive the whole engine from here:
   set budget max-requests 500         caps: max-time 10m, max-tokens
                                       20000, workers 4, rate 10/s
   doctor · skills · modules · status  environment / library / state
+  skills [query]                      20 builtin skills: triggers,
+                                      modules, success stats
+  intercept rules                     argv allow/deny/ask rules +
+                                      recent decisions
+  capabilities · ledger               per-module/skill ledger: tried
+                                      where, outcome, grants, chains
+  trace search <query>                search prior worker/hunt traces
+                                      (ledger + graph + knowledge)
   set target <url> · set source <dir> pin the session context
   stop                                cancel the running task
 
@@ -372,6 +380,20 @@ def parse_intent(text: str, session: AgentChatSession | None = None) -> Intent:
         return Intent("doctor")
     if low in ("skills", "/skills", "list skills", "show skills"):
         return Intent("skills")
+    m = re.match(r"(?:skills?|/skills)\s+(.+)$", blow)
+    if m:
+        return Intent("skills", {"query": m.group(1).strip()})
+    if low in ("intercept rules", "/intercept", "intercept",
+               "show intercept rules", "command rules"):
+        return Intent("intercept_rules")
+    if low in ("capabilities", "/capabilities", "ledger", "/ledger",
+               "capability ledger", "show ledger", "show capabilities"):
+        return Intent("capabilities",
+                      {"target": extract_url(body)})
+    m = re.match(r"(?:trace\s+search|search\s+traces?|traces?)\s+(.+)$",
+                 blow)
+    if m:
+        return Intent("trace_search", {"query": m.group(1).strip()})
     if low in ("modules", "/modules", "list modules", "attack modules",
                "what modules"):
         return Intent("modules")
@@ -1990,14 +2012,72 @@ class AgentChat:
         if name == "skills":
             from .skills import SkillLibrary
             lib = SkillLibrary()
-            rows = lib.list()
+            query = (args.get("query") or "").strip()
+            rows = lib.search(query, top_n=10) if query else lib.list()
             if not rows:
-                return AgentChatResult("No skills in the library yet.",
-                                       intent="skills")
-            return AgentChatResult("\n".join(
-                f"- **{s.name}** [{s.created_by}] {s.description}"
-                for s in rows[:40]), intent="skills",
-                data={"count": len(rows)})
+                return AgentChatResult(
+                    f"No skills match {query!r}." if query else
+                    "No skills in the library yet.", intent="skills")
+            lines = [f"{len(lib.names())} skill(s) in the registry"
+                     + (f"; top matches for {query!r}:" if query else ":")]
+            for s in rows[:40]:
+                stats = s.stats()
+                lines.append(
+                    f"- **{s.name}** [{s.created_by}/{s.category}] "
+                    f"{s.description}")
+                if s.triggers:
+                    lines.append(
+                        f"  triggers: {', '.join(s.triggers)} · "
+                        f"modules: {', '.join(s.modules)}")
+                if stats["runs"]:
+                    lines.append(
+                        f"  runs {stats['runs']} · successes "
+                        f"{stats['successes']} · last "
+                        f"{stats['last_outcome'] or '—'}")
+            return AgentChatResult("\n".join(lines), intent="skills",
+                                   data={"count": len(lib.names()),
+                                         "shown": [s.name for s in rows]})
+        if name == "intercept_rules":
+            from .intercept import InterceptRules
+            rules = InterceptRules.load()
+            recent = []
+            try:
+                from .ledger import CapabilityLedger
+                led = CapabilityLedger()
+                try:
+                    recent = led.intercept_decisions(limit=10)
+                finally:
+                    led.close()
+            except Exception:
+                pass
+            return AgentChatResult(rules.render(recent),
+                                   intent="intercept_rules",
+                                   data={"default": rules.default,
+                                         "rules": len(rules.rules),
+                                         "error": rules.error})
+        if name == "capabilities":
+            from .ledger import (CapabilityLedger, render_capabilities,
+                                 unlocked_chains)
+            from .skills import SkillLibrary
+            target = args.get("target") or self.session.target
+            led = CapabilityLedger()
+            try:
+                cap = led.capabilities(target)
+            finally:
+                led.close()
+            chains = unlocked_chains(cap.get("grants") or [],
+                                     SkillLibrary().list())
+            return AgentChatResult(render_capabilities(cap, chains),
+                                   intent="capabilities",
+                                   data={"capabilities": cap,
+                                         "unlocked_chains": chains})
+        if name == "trace_search":
+            from .ledger import render_traces, search_all_traces
+            query = (args.get("query") or "").strip()
+            hits = search_all_traces(query)
+            return AgentChatResult(render_traces(hits, query),
+                                   intent="trace_search",
+                                   data={"query": query, "hits": hits})
         if name == "modules":
             from .attack import module_names
             from .taxonomy import TAXONOMY

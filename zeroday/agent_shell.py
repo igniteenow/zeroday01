@@ -513,9 +513,19 @@ class ToolExecutor:
     """Dispatches tool calls to a ``PentestAgent``, tracking what has run."""
 
     def __init__(self, agent: PentestAgent, command_timeout: int = 120,
-                 approve=None) -> None:
+                 approve=None, intercept_rules=None) -> None:
         self.agent = agent
         self.command_timeout = command_timeout
+        # Argv intercept rules (allow/deny/ask, fail-closed config):
+        # evaluated and recorded for every shell/tool command before
+        # anything spawns. ``intercept_rules`` may be an InterceptRules
+        # instance or a config path; default loads the operator config.
+        if intercept_rules is None or isinstance(intercept_rules, (str, os.PathLike)):
+            from .intercept import InterceptRules
+            self.intercept = InterceptRules.load(intercept_rules)
+        else:
+            self.intercept = intercept_rules
+        self.intercept_decisions: list[dict] = []
         # Sandbox approval hook for run_command/create_tool (see
         # zeroday.sandbox). The chat layer gates these tools with an
         # operator yes/no before dispatch; the autonomous loop can pass
@@ -567,6 +577,55 @@ class ToolExecutor:
         if any(fnmatch.fnmatch(base, pat) for pat in _SECRET_FILE_PATTERNS):
             return None, f"{path!r} matches the secret-file denylist"
         return candidate, None
+
+    def _intercept_check(self, command: str):
+        """Evaluate + record an intercept decision. Returns the Decision.
+
+        Recording is unconditional (report info + capability ledger) —
+        an auditable decision trail is the point of the rule engine,
+        including for commands another gate ends up blocking.
+        """
+        decision = self.intercept.evaluate(command, scope=self._scope)
+        row = {"command": command, **decision.as_dict()}
+        self.intercept_decisions.append(row)
+        self.agent.info.setdefault("intercept_decisions", []).append(row)
+        ledger = getattr(self.agent, "ledger", None)
+        if ledger is not None:
+            try:
+                ledger.record_intercept(
+                    command=command, action=decision.action,
+                    rule_id=decision.rule_id, reason=decision.reason,
+                    target=self.agent.target,
+                    hunt_id=getattr(self.agent, "hunt_id", None))
+            except Exception:
+                pass
+        return decision
+
+    def _intercept_block(self, decision) -> dict | None:
+        """Block dict when the decision forbids running, else None.
+
+        ``deny`` always blocks. ``ask`` blocks unless an approval hook
+        is configured (the sandbox then consults it with the exact
+        command); an ask with nobody to ask is not a silent allow.
+        """
+        if decision.action == "deny":
+            block = {"kind": "intercept",
+                     "detail": f"{decision.rule_id}: {decision.reason}"}
+            self.agent.info.setdefault("command_blocks", []).append(block)
+            return {"blocked": True,
+                    "error": f"intercept rule denied: {decision.reason} "
+                             f"[{decision.rule_id}]",
+                    "intercept": decision.as_dict()}
+        if decision.action == "ask" and self._approve is None:
+            block = {"kind": "intercept",
+                     "detail": f"{decision.rule_id}: {decision.reason}"}
+            self.agent.info.setdefault("command_blocks", []).append(block)
+            return {"blocked": True,
+                    "error": f"intercept rule requires approval: "
+                             f"{decision.reason} [{decision.rule_id}] — "
+                             f"no approval hook configured",
+                    "intercept": decision.as_dict()}
+        return None
 
     def _blocked(self, kind: str, detail: str) -> dict:
         """Record + return a scope-gate block (visible in the report)."""
@@ -735,6 +794,12 @@ class ToolExecutor:
             f.write(code)
         self.agent.info.setdefault("created_tools", []).append(script_path)
         argv = [sys.executable, script_path] + [str(a) for a in (args.get("args") or [])]
+        # Intercept rules apply to tool creation too (argv + args; the
+        # script body itself is governed by sandbox + approval).
+        decision = self._intercept_check(" ".join(argv))
+        blocked = self._intercept_block(decision)
+        if blocked:
+            return blocked
         # Sandboxed: env scrubbed of keys, cwd jailed to the tools dir,
         # timeout clamped, approval hook consulted (zeroday.sandbox).
         from .sandbox import run_sandboxed
@@ -1010,6 +1075,10 @@ class ToolExecutor:
             return {"error": "empty command"}
         from .sandbox import clamp_timeout
         timeout = clamp_timeout(args.get("timeout") or self.command_timeout)
+        # Argv intercept rules: evaluated + recorded first (auditable
+        # decision trail); enforcement after the scope/destructive
+        # gates so their specific refusals keep their messages.
+        decision = self._intercept_check(command)
         # Scope gate on the actual command: any URL/host/IP it touches must be
         # in scope. This fires BEFORE the process exists.
         ok, offenders = self._scope.check_command(command)
@@ -1033,8 +1102,14 @@ class ToolExecutor:
             self.agent.info.setdefault("command_blocks", []).append(block)
             return {"blocked": True,
                     "error": f"obfuscated execution refused: {obfuscated}"}
+        # Intercept enforcement: deny always blocks; ask blocks without
+        # an approval hook (with one, the sandbox consults it below).
+        blocked = self._intercept_block(decision)
+        if blocked:
+            return blocked
         # Record the command for attribution/audit.
-        self.command_history.append({"command": command, "timeout": timeout})
+        self.command_history.append({"command": command, "timeout": timeout,
+                                     "intercept": decision.as_dict()})
         self.agent.info.setdefault("commands", []).append(command)
         # Sandboxed: env scrubbed of operator keys, cwd jailed to the
         # engagement output dir, timeout clamped + process-group kill,
