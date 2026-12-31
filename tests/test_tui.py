@@ -104,7 +104,7 @@ def test_deck_boots_three_areas_focused():
             footer = str(app.query_one("#footer").render())
             assert "enter send" in footer and "tab queue" in footer
             assert "F2 activity" in footer and "ctrl+c" in footer
-            assert "approvals" in footer and "ctx" in footer
+            assert "approvals" in footer and "ctrl+c stop" in footer
     _run(go())
 
 
@@ -315,7 +315,8 @@ def test_tree_entry_links_to_chat_turn():
 
 def test_ctrl_c_is_the_quit_binding():
     keys = {b.key: b.action for b in tui.Deck.BINDINGS}
-    assert keys.get("ctrl+c") == "quit"
+    # Interrupt first, quit second (Ahmi): never kill mid-hunt.
+    assert keys.get("ctrl+c") == "interrupt_or_quit"
     assert "ctrl+q" not in keys
     assert keys.get("tab") == "tab_key"        # queue mid-turn
     assert keys.get("f2") == "toggle_activity"  # Activity hidden default

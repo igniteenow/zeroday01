@@ -285,7 +285,7 @@ async def _test_tui_startup_panel_no_activity(tmp_path, monkeypatch):
         await pilot.pause()
         assert app.query_one("#activity", Tree).display is True
         footer = str(app.query_one("#footer").render())
-        assert "approvals" in footer and "ctx" in footer
+        assert "ctrl+c stop" in footer  # calm footer, no ctx wall
 
 
 def test_tui_interrupt_and_queue(tmp_path, monkeypatch):

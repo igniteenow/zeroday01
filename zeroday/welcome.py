@@ -101,18 +101,12 @@ def _kv(label: str, value: str) -> str:
 
 
 _MARK = [
-    "        ▄██████▄        ",
-    "      ██▀      ▀██      ",
-    "     ██   ▄▄▄▄   ██     ",
-    "    ██   █    █   ██    ",
-    "    ██   █ ▄▄ █   ██    ",
-    "     ██  █    █  ██     ",
-    "      ██▄ ▀▀▀▀ ▄██      ",
-    "        ▀██████▀        ",
-    "     ════╪════╪════     ",
-    "        zeroday         ",
-    "   autonomous pentest   ",
-    "        ◆ ◆ ◆           ",
+    "   ▄██████▄   ",
+    "  ██▀    ▀██  ",
+    "  ██  ▄▄  ██  ",
+    "  ██▄    ▄██  ",
+    "   ▀██████▀   ",
+    "    zeroday   ",
 ]
 
 
@@ -150,7 +144,7 @@ def welcome_markup(info: dict, width: int = 120) -> str:
     skills = info.get("skills") or []
     by_cat = info.get("skills_by_category") or {}
     box_w = max(60, min(width - 2, 152))
-    mark_w = 26 if box_w >= 100 else 0
+    mark_w = 16 if box_w >= 100 else 0
     right_w = box_w - mark_w - 7   # borders + padding + divider
     right: list[str] = []
     right.append(f"[bold {TEXT}]{_esc(info['model'])}[/]"
@@ -164,32 +158,16 @@ def welcome_markup(info: dict, width: int = 120) -> str:
                  f"[{MUTED}] · session {_esc(str(info['session']))}"
                  f" · {info.get('workspace', '')}[/]")
     right.append("")
-    right.append(f"[bold {ACCENT}]Available Tools[/]"
-                 f"[{MUTED}] ({len(tools)})[/]")
-    for chunk in _wrap_words([f"{t}," for t in tools], right_w):
-        right.append(f"[{MUTED}]{_esc(chunk.rstrip(','))}[/]")
-    right.append(f"[bold {ACCENT}]Available Skills[/]"
-                 f"[{MUTED}] ({len(skills)})[/]")
-    shown_cats = 0
-    for cat in sorted(by_cat):
-        names = by_cat[cat]
-        head = ", ".join(names[:4])
-        more = f" +{len(names) - 4} more" if len(names) > 4 else ""
-        line = f"{cat}: {head + more}"
-        if len(line) > right_w:
-            line = line[:right_w - 1] + "…"
-        right.append(f"[{_LABEL}]{_esc(cat)}:[/] "
-                     f"[{MUTED}]{_esc(line[len(cat) + 2:])}[/]")
-        shown_cats += 1
-        if shown_cats >= 8:
-            rest = sum(len(v) for k, v in by_cat.items()
-                       if k not in sorted(by_cat)[:8])
-            if rest:
-                right.append(f"[{MUTED}]… +{rest} more skills[/]")
-            break
-    if not by_cat and skills:
-        for chunk in _wrap_words([f"{t}," for t in skills], right_w)[:3]:
-            right.append(f"[{MUTED}]{_esc(chunk.rstrip(','))}[/]")
+    # Calm startup (Ahmi: interface overwhelms): counts + a taste,
+    # never the full 68-tool / 22-skill wall. /help lists commands.
+    taste = ", ".join(tools[:6])
+    more_t = f" +{len(tools) - 6} more" if len(tools) > 6 else ""
+    right.append(f"[bold {ACCENT}]Available Tools[/][{MUTED}] ({len(tools)}) "
+                 f"{_esc(taste + more_t)}[/]")
+    cats = ", ".join(sorted(by_cat)[:6]) if by_cat else ""
+    more_s = f" +{len(skills)} skills" if skills else ""
+    right.append(f"[bold {ACCENT}]Available Skills[/][{MUTED}] ({len(skills)}) "
+                 f"{_esc(cats)}{more_s}[/]")
     right.append(f"[{MUTED}]{len(tools)} tools · {len(skills)} skills · "
                  f"46 attack modules · scheduler daemon "
                  f"{info.get('daemon', 'off')} · {info.get('jobs', 0)} "

@@ -157,7 +157,7 @@ class Deck(ScrollFollow, App):
     CSS = THEME_CSS
     TITLE = "zeroday"
     BINDINGS = [
-        Binding("ctrl+c", "quit", "quit", show=False),
+        Binding("ctrl+c", "interrupt_or_quit", "stop/quit", show=False),
         Binding("ctrl+l", "clear_chat", "clear", show=False),
         Binding("tab", "tab_key", "queue/activity", show=False),
         Binding("f2", "toggle_activity", "activity", show=False),
@@ -262,6 +262,42 @@ class Deck(ScrollFollow, App):
         except Exception:
             pass
 
+    def action_interrupt_or_quit(self) -> None:
+        """Ctrl+C, Hermes semantics: interrupt work first, quit second.
+
+        Mid-turn/hunt: cancel cooperatively, drop queue+redirect,
+        return to prompt when the worker lands. Second press while
+        cancelling exits. Pending approval: deny (never quit past a
+        dangerous prompt). Idle: first press hints, second within
+        2.5s quits — a stray Ctrl+C never kills the session.
+        """
+        now = time.monotonic()
+        pending = (self._agent_chat.pending_approval
+                   if self._agent_chat is not None else None)
+        if pending is not None and not self._busy:
+            self._add_turn("user", "n")
+            self._say(f"[{STATUS_WARN}]⊘ approval denied (Ctrl+C)[/]")
+            self._run_agent_chat("4")
+            return
+        if self._busy:
+            if self._cancelling:
+                self.exit()
+                return
+            self._cancelling = True
+            self._queued.clear()
+            self._redirect = None
+            if self._agent_chat is not None:
+                self._agent_chat.cancel()
+            self._say(f"[{STATUS_WARN}]⊘ stopping… (Ctrl+C again to "
+                      f"quit)[/]")
+            self._paint_footer()
+            return
+        if now - self._ctrl_c_at <= 2.5:
+            self.exit()
+            return
+        self._ctrl_c_at = now
+        self._say(f"[{MUTED}]Press Ctrl+C again to quit.[/]")
+
     def action_escape_key(self) -> None:
         if self._agent_chat is not None and \
                 self._agent_chat.pending_approval is not None \
@@ -333,6 +369,8 @@ class Deck(ScrollFollow, App):
         self._pending_turn = None      # tree refs for a paused ask-file request
         self._pre_routed = None        # handler route decided in _handle
         self._busy = False
+        self._ctrl_c_at = 0.0   # idle double-press-to-quit window
+        self._cancelling = False  # first Ctrl+C mid-turn already sent
         self._turn_n = 0
         self._activity_open = False    # hidden by default (F2 shows)
         self._wide = True
@@ -562,10 +600,8 @@ class Deck(ScrollFollow, App):
             queued = (f" · {len(self._queued)} queued"
                       if self._queued else "")
             text = (f"[{ACCENT}]{verb}…{elapsed}[/] [{MUTED}]· "
-                    f"{self._brain_label()} · ctx [{bar}] {pct}% · "
-                    f"~{tokens:,} tok · {_esc(self._cwd_branch())}"
-                    f"{queued} | enter interrupt · tab queue · "
-                    f"ctrl+c stop[/]")
+                    f"{self._brain_label()}{queued} | enter interrupt · "
+                    f"tab queue · ctrl+c stop[/]")
         else:
             state = "hunting" if self.state == "hunting" else "ready"
             stats_seg = ""
@@ -589,13 +625,12 @@ class Deck(ScrollFollow, App):
                     stats_seg = " · " + " · ".join(bits)
             except Exception:
                 stats_seg = ""
+            # Calm footer: state, brain, approvals, keys. Context/
+            # token/cwd detail lives in Activity + /status.
             text = (f"[{STATUS_GOOD}]● {state}[/] [{MUTED}]· "
-                    f"{self._brain_label()} · ctx [{bar}] {pct}% · "
-                    f"~{tokens:,} tok · {_esc(self._cwd_branch())} · "
-                    f"◆ approvals — {self._approvals_label()}"
-                    f"{stats_seg} | "
-                    f"enter send · tab queue · F2 activity · "
-                    f"ctrl+c stop · /help[/]")
+                    f"{self._brain_label()} · ◆ approvals {self._approvals_label()}"
+                    f"{stats_seg} | enter send · tab queue · "
+                    f"F2 activity · ctrl+c stop · /help[/]")
         if not self._follow_tail and self._new_steps:
             text += (f"  [{STATUS_WARN}]▼ {self._new_steps} new step(s) "
                      f"below — PgDn/End to follow[/]")
@@ -1287,6 +1322,7 @@ class Deck(ScrollFollow, App):
 
     def _set_idle(self) -> None:
         self._busy = False
+        self._cancelling = False
         self.state = "idle"
         self._paint_header()
         self._paint_footer()

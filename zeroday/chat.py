@@ -586,13 +586,33 @@ class ChatApp(ScrollFollow, App):
 
     CSS = CSS
     TITLE = "zeroday chat"
-    BINDINGS = [Binding("ctrl+c", "quit", "quit", show=False)]
+    BINDINGS = [Binding("ctrl+c", "interrupt_or_quit", "stop/quit",
+                        show=False)]
 
     def __init__(self, brain=None) -> None:
         super().__init__()
         self._brain = brain       # injected in tests; built from config otherwise
         self._busy = False
+        self._ctrl_c_at = 0.0
+        self._stream_cancel = False
         self._turn_n = 0
+
+    def action_interrupt_or_quit(self) -> None:
+        """Ctrl+C: stop the stream first; idle double-press quits."""
+        import time as _time
+        if self._busy:
+            if self._stream_cancel:
+                self.exit()
+                return
+            self._stream_cancel = True
+            self._system_row("⊘ stopping… (Ctrl+C again to quit)")
+            return
+        now = _time.monotonic()
+        if now - self._ctrl_c_at <= 2.5:
+            self.exit()
+            return
+        self._ctrl_c_at = now
+        self._system_row("Press Ctrl+C again to quit.")
 
     # ------------------------------------------------------------ layout
 
@@ -603,7 +623,7 @@ class ChatApp(ScrollFollow, App):
         with Container(id="composer-wrap"):
             yield ChatBox()
         yield Static("Enter send · Ctrl+J newline · wheel/PgUp/PgDn scroll"
-                     " · Ctrl+C quit", id="hintline")
+                     " · Ctrl+C stop · Ctrl+C×2 quit", id="hintline")
 
     def on_mount(self) -> None:
         disable_hover_tracking(self)  # hover must never type numbers
@@ -740,8 +760,12 @@ class ChatApp(ScrollFollow, App):
             messages = [{"role": "system", "content": _SYSTEM},
                         {"role": "user", "content": text}]
             parts: list[str] = []
+            self._stream_cancel = False
             for delta in brain.stream_chat(messages, temperature=0.3,
                                            max_tokens=800):
+                if self._stream_cancel:
+                    parts.append("\n⊘ stopped (Ctrl+C)")
+                    break
                 parts.append(delta)
                 self.call_from_thread(self._update_turn, body, "".join(parts))
             final = "".join(parts).strip()
@@ -759,6 +783,7 @@ class ChatApp(ScrollFollow, App):
 
     def _set_idle(self) -> None:
         self._busy = False
+        self._stream_cancel = False
         self.query_one("#composer", ChatBox).focus()
 
 

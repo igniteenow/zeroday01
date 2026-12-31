@@ -358,6 +358,10 @@ class CalmFeed:
         self._leads = 0
         self._hardening = 0
         self._compact: list[dict] = []   # buffered one-line actions
+        self._brain_notes = 0            # grouped brain transcript lines
+        self._brain_last = ""
+        self._narr_in_phase = 0          # narration cap per phase
+        self._narr_suppressed = 0
 
     # -- spinner ---------------------------------------------------------- #
     def current_activity(self) -> str:
@@ -433,9 +437,25 @@ class CalmFeed:
         self._skills = self._decisions = 0
         self._last_decision = ""
 
+    def _flush_brain(self, out: list[dict]) -> None:
+        if self._brain_notes:
+            latest = f" Latest: {_clip(self._brain_last, 140)}" \
+                if self._brain_last else ""
+            self._say(out, f"🧠 Brain: {self._brain_notes} observation(s) "
+                           f"grouped (full notebook in Activity/report)."
+                           f"{latest}", kind="summary", dedupe=False)
+            self._brain_notes = 0
+            self._brain_last = ""
+        if self._narr_suppressed:
+            self._say(out, f"💭 +{self._narr_suppressed} more narration "
+                           f"line(s) grouped — detail in Activity.",
+                      kind="summary", dedupe=False)
+            self._narr_suppressed = 0
+
     def flush(self) -> list[dict]:
         """End-of-turn / end-of-hunt: grouped noise + work summary."""
         out: list[dict] = []
+        self._flush_brain(out)
         self._flush_compact(out)
         self._flush_groups(out)
         self._flush_work_summary(out)
@@ -528,6 +548,8 @@ class CalmFeed:
         if kind == "stream":
             return out
         if kind == "phase":
+            self._flush_brain(out)
+            self._narr_in_phase = 0
             self._flush_compact(out)
             self._flush_groups(out)
             self._flush_work_summary(out)
@@ -642,8 +664,10 @@ class CalmFeed:
             elif self._current and str(event.get("tool") or "") \
                     in self._current[0]:
                 self._current = None
-            if text:
-                self._say(out, text, kind="toolchain", dedupe=False)
+            # Heartbeats update the spinner only — a chat line every
+            # 10s per tool is exactly the flood Ahmi rejected.
+            if text and status not in ("heartbeat",):
+                self._say(out, text, kind="toolchain")
             return out
         if kind == "agent":
             # Five named specialists: one line per agent start/finish.
@@ -671,16 +695,29 @@ class CalmFeed:
             self._emit(out, event)
             return out
         if kind == "tally":
+            self._flush_brain(out)
             self._flush_groups(out)
             self._flush_work_summary(out)
             self._say(out, _clip(event.get("text") or ""),
                       kind="tally", dedupe=False)
             return out
         if kind in ("narration", "grouped", "summary"):
-            self._flush_compact(out)
-            # Narration paragraphs are colleague voice: keep them
-            # whole (no 300-char clip mangling the paragraph).
             text = str(event.get("text") or "").strip()
+            if event.get("agent") == "brain":
+                # Brain transcript: dozens of hypothesis/poke lines.
+                # Group them; the notebook/report keeps every word.
+                if text:
+                    self._brain_notes += 1
+                    self._brain_last = text
+                return out
+            self._flush_compact(out)
+            # Narration paragraphs are colleague voice, capped per
+            # phase so a chatty engine cannot flood the screen.
+            if kind == "narration":
+                if self._narr_in_phase >= 6:
+                    self._narr_suppressed += 1
+                    return out
+                self._narr_in_phase += 1
             if text and text not in self._seen_lines:
                 self._seen_lines.add(text)
                 self._emit(out, {"type": kind, "text": text})
