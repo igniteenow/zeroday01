@@ -39,17 +39,17 @@ TAXONOMY: dict[str, tuple[str, list[str]]] = {
     ]),
     "access_control": ("Broken Access Control (IDOR/admin/CORS/CSRF/redirect)", [
         "idor", "idor_auth", "admin_access", "cors", "csrf",
-        "open_redirect", "client_redirect", "mass_assignment",
+        "open_redirect", "client_redirect", "mass_assignment", "csrf_profile_proof",
         "redirect_allowlist", "feedback_forgery", "endpoint_behavior",
         "hidden_seasonal_product", "data_export_theft",
     ]),
     "file_access": ("File Access & Upload (traversal/upload RCE)", [
         "path_traversal", "file_upload_rce", "upload_abuse",
-        "forbidden_file_retrieval", "decode_and_follow", "zip_slip", "zip_slip_legal",
+        "forbidden_file_retrieval", "decode_and_follow", "zip_slip", "zip_slip_legal", "nested_rot13",
     ]),
     "auth": ("Authentication (default creds/weak policy/JWT/session)", [
         "default_credentials", "broken_authentication", "registration_abuse", "password_reset", "jwt",
-        "session_security", "captcha_bypass", "registration_abuse_extra",
+        "session_security", "captcha_bypass", "captcha_reuse", "registration_abuse_extra",
         "credential_lore", "security_question_reset", "lore_reset_extended",
         "password_change_no_current", "oauth_derived_password",
         "source_informed_logins", "twofactor_theft", "nft_unlock", "cloud_admin_jwt",
@@ -57,6 +57,7 @@ TAXONOMY: dict[str, tuple[str, list[str]]] = {
     "crypto": ("Cryptography (TLS/secrets exposure)", [
         "tls_config", "client_secrets", "js_secret_scan", "log_credential_harvest",
         "weak_crypto_informer", "iac_key_extraction", "padding_oracle",
+        "jsonp_email_leak", "leaked_api_key_disclosure",
     ]),
     "misconfiguration": ("Security Misconfiguration (headers/methods/errors/host/WAF)", [
         "security_headers", "cookie_flags", "http_methods",

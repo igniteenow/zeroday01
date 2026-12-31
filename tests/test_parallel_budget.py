@@ -166,15 +166,17 @@ def test_http_client_budget_stop_and_governor_central():
         gov = NoiseGovernor(50.0, burst=5, jitter=0.0, backoff_base=0.05)
         client = HttpClient(base, rate_limit=0.02, governor=gov,
                             budget=budget)
-        assert client.get(base + "/").status_code == 429
+        # Distinct paths: identical GETs are probe-cache hits and
+        # correctly consume no wire budget.
+        assert client.get(base + "/a").status_code == 429
         # 429 penalty (Retry-After 0.2) delays the next request even
         # though the token bucket has headroom.
-        assert client.get(base + "/").status_code == 200
+        assert client.get(base + "/b").status_code == 200
         assert hits["times"][1] - hits["times"][0] >= 0.18
         assert gov.snapshot()["backoffs"] == 1
-        assert client.get(base + "/").status_code == 200
+        assert client.get(base + "/c").status_code == 200
         with pytest.raises(BudgetExceeded):
-            client.get(base + "/")
+            client.get(base + "/d")
         assert hits["n"] == 3  # budget stop: nothing more hit the wire
         assert budget.requests == 3
     finally:
