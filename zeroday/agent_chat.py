@@ -29,8 +29,9 @@ Safety model (production defaults):
 
 * The scope gate in ``ToolExecutor``/``PentestAgent`` stays enforced on
   every request/command — chat adds no bypass.
-* **Approval gate**: ``run_command``, ``create_tool`` and starting a hunt
-  on a non-loopback target require explicit operator approval in chat
+* **Approval gate**: ``run_command``, ``create_tool``, starting a hunt
+  on a non-loopback target, killing a planner intent and adding/removing
+  a live proxy intercept rule require explicit operator approval in chat
   (reply ``yes``/``no``), or an ``approve`` callback, or
   ``require_approval=False`` / ``ZERODAY_AGENT_CHAT_APPROVAL=off``.
 * Source reading is confined to the operator-named source root and the
@@ -85,6 +86,15 @@ Talk to me in plain words — I drive the whole engine from here:
                                       cross-identity exposure
   coverage · graph                    dual-graph coverage % / asset +
                                       exploration summary
+  export graph [as dot] [to <file>]   export dual graph JSON/DOT
+                                      (coverage-shaded, redacted)
+  planner list                        queued planner intents (steerable)
+  steer intent 3 priority 90          reprioritize / annotate an intent
+  pause/resume intent 3               hold / release a planner intent
+  kill intent 3                       cancel an intent (asks approval)
+  proxy rules                         live proxy intercept rules
+  add/remove proxy rule <id> ...      edit live rules (asks approval)
+  proxy verify [sha|exchange|file]    verify evidence blobs offline
   traffic                             recorded proxy/HAR/browser traffic
   repeater · replay exchange 3        list traffic / edit+resend one
                                       captured exchange, diffed
@@ -201,7 +211,8 @@ class AgentChatSession:
 
 @dataclass
 class ApprovalRequest:
-    action: str          # hunt | run_command | create_tool
+    action: str          # hunt | run_command | create_tool |
+    # planner_kill | proxy_rule_add/remove | graph_export | ...
     detail: str          # human-readable, redacted
     args: dict = field(default_factory=dict)
 
@@ -347,6 +358,134 @@ def parse_intent(text: str, session: AgentChatSession | None = None) -> Intent:
         return Intent("status")
     if low in ("jobs", "/jobs", "scheduled jobs", "show jobs", "list jobs"):
         return Intent("jobs")
+
+    # Planner steering / graph export / proxy rules+verify. These must
+    # win over cancel_job ("cancel intent 3", "remove proxy rule x"),
+    # resume-hunt ("resume intent 3") and the traffic/replay patterns.
+    m = re.match(r"(?:planner\s+)?(kill|cancel|pause|resume)\s+"
+                 r"(?:planner\s+)?intent\s+#?(\d+)\b(.*)$", body,
+                 re.IGNORECASE)
+    if m:
+        verb = "kill" if m.group(1).lower() in ("kill", "cancel") \
+            else m.group(1).lower()
+        args = {"intent_id": int(m.group(2))}
+        rest = m.group(3).strip(" .!?")
+        rm = re.search(r"(?:because|reason\s*[:=]?)\s+(.+)$", rest,
+                       re.IGNORECASE)
+        if verb == "kill" and (rm or rest):
+            args["reason"] = (rm.group(1) if rm else rest).strip()
+        return Intent(f"planner_{verb}", args)
+    m = re.match(r"(?:planner\s+)?steer\s+(?:planner\s+)?"
+                 r"(?:intent\s+)?#?(\d+)\b(.*)$", body, re.IGNORECASE)
+    if m:
+        rest = m.group(2).strip()
+        args = {"intent_id": int(m.group(1))}
+        pm = re.search(r"(?:--)?priority\s*=?\s*(\d+)", rest, re.IGNORECASE)
+        if pm:
+            args["priority"] = int(pm.group(1))
+            rest = (rest[:pm.start()] + " " + rest[pm.end():]).strip()
+        em = re.search(r"(?:--)?endpoint\s+(/\S+)", rest, re.IGNORECASE)
+        if em:
+            args["endpoint"] = _clean_token(em.group(1))
+            rest = (rest[:em.start()] + " " + rest[em.end():]).strip()
+        nm = re.search(r"(?:--note|note)\s*[:=]?\s+(.+)$", rest,
+                       re.IGNORECASE)
+        note = nm.group(1) if nm else rest
+        note = re.sub(r"^(?:to|for)\s+", "", note.strip(" ,.!?"),
+                      flags=re.IGNORECASE)
+        if note and note.lower() != "please":
+            args["note"] = note
+        return Intent("planner_steer", args)
+    if re.match(r"(?:list\s+|show\s+)?planner(?:\s+(?:list|intents?|"
+                r"todos?|queue))?\b", blow) or \
+            low in ("intents", "list intents", "show intents",
+                    "/planner") or \
+            re.search(r"\b(?:list|show)\b.*\bplanner intents?\b", blow):
+        args = {}
+        hm = re.search(r"\bhunt\s+([\w][\w\-]*)", blow)
+        if hm and hm.group(1) not in ("list", "intents", "intent"):
+            args["hunt"] = hm.group(1)
+        for state in ("pending", "running", "done", "blocked",
+                      "failed", "paused", "cancelled"):
+            if re.search(rf"\b{state}\b", blow):
+                args["state"] = state
+                break
+        lm = re.search(r"\b(?:limit|top)\s+(\d+)", blow)
+        if lm:
+            args["limit"] = int(lm.group(1))
+        return Intent("planner_list", args)
+    if re.search(r"\bexport\b.*\bgraph\b|\bgraph\b.*\bexport\b", blow):
+        out = extract_path(body)
+        if out and not (re.search(r"\.(?:json|dot|gv)$", out)
+                        or "/" in out):
+            out = None
+        fmt = "dot" if re.search(r"\b(?:dot|graphviz)\b", blow) or \
+            (out or "").endswith((".dot", ".gv")) else "json"
+        return Intent("graph_export",
+                      {"format": fmt, "out": out,
+                       "target": extract_url(body)})
+    if re.search(r"\bproxy\s+verify\b|\bverify\b.*\b(?:evidence|blob|"
+                 r"exchange)\b|\bcheck\b.*\bevidence\b", blow):
+        selector = None
+        sm = re.search(r"\b[0-9a-f]{64}\b|\btx-[0-9a-f]+\b", blow)
+        if sm:
+            selector = sm.group(0)
+        else:
+            em = re.search(r"\bexchange\s+#?(\d+)\b", blow) or \
+                re.search(r"\bverify\s+(?:evidence\s+)?#?(\d+)\b", blow)
+            if em:
+                selector = em.group(1)
+            else:
+                path = extract_path(body)
+                if path and ("/" in path or "." in Path(path).name):
+                    selector = path
+        return Intent("proxy_verify", {"selector": selector})
+    m = re.match(r"(?:remove|delete)\s+(?:proxy\s+)?(?:intercept\s+)?"
+                 r"rule\s+(\S+)", body, re.IGNORECASE) or \
+        re.match(r"proxy\s+rules?\s+(?:remove|delete)\s+(\S+)", body,
+                 re.IGNORECASE)
+    if m:
+        return Intent("proxy_rules",
+                      {"action": "remove",
+                       "rule_id": _clean_token(m.group(1))})
+    m = re.match(r"(?:add\s+(?:a\s+)?proxy\s+(?:intercept\s+)?rule|"
+                 r"proxy\s+rules?\s+add)\b(.*)$", body, re.IGNORECASE)
+    if m:
+        rest = m.group(1).strip()
+        if "{" in rest:      # full rule as JSON, like the CLI
+            try:
+                rule = json.loads(rest[rest.index("{"):])
+            except ValueError:
+                rule = None
+            if isinstance(rule, dict):
+                return Intent("proxy_rules",
+                              {"action": "add", "rule": rule})
+            return Intent("proxy_rules",
+                          {"action": "add", "rule": None,
+                           "error": "rule JSON is invalid"})
+        # Simple form: add proxy rule <id> [drop|forward|modify]
+        # [/path] [status N] — anything richer goes through JSON/CLI.
+        tokens = rest.split()
+        rule = {}
+        if tokens:
+            rule["id"] = _clean_token(tokens[0])
+        for tok in tokens[1:]:
+            low_tok = tok.lower().strip(".,;")
+            if low_tok in ("drop", "forward", "modify"):
+                rule["action"] = low_tok
+            elif tok.startswith("/"):
+                rule.setdefault("match", {})["path"] = _clean_token(tok)
+        dm = re.search(r"\b(?:drop\s+)?status\s+(\d{3})\b", rest,
+                       re.IGNORECASE)
+        if dm:
+            rule["drop_status"] = int(dm.group(1))
+            rule.setdefault("action", "drop")
+        return Intent("proxy_rules", {"action": "add", "rule": rule})
+    if low in ("proxy rules", "proxy intercept rules", "/proxy-rules") \
+            or re.match(r"(?:list|show)\s+(?:the\s+)?proxy\s+"
+                        r"(?:intercept\s+)?rules?\b", blow):
+        return Intent("proxy_rules", {"action": "list"})
+
     m = re.match(r"(?:cancel|remove|delete|unschedule)\s+(?:job\s+)?(\S+)", blow)
     if m:
         return Intent("cancel_job", {"job_id": m.group(1)})
@@ -577,6 +716,109 @@ _SECRET_GLOBS = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx",
 
 class _Cancelled(Exception):
     pass
+
+
+# --------------------------------------------------------------------------- #
+# Planner / proxy-rules helpers (mirror zeroday.cli; keep paths in sync)
+# --------------------------------------------------------------------------- #
+
+# parse_intercept_rule(s) raises TypeError/AttributeError as well as
+# ValueError on malformed shapes — all are clean refusals here.
+_RULE_ERRORS = (OSError, ValueError, TypeError, AttributeError)
+
+
+def _proxy_rules_path(explicit: str | None = None) -> Path:
+    """Shared live-rules file a running `zeroday proxy` watches.
+    Keep in sync with cli._proxy_rules_path."""
+    env = os.environ.get("ZERODAY_PROXY_RULES")
+    return Path(explicit or env
+                or Path.home() / ".zeroday" / "proxy_rules.json"
+                ).expanduser()
+
+
+def _load_proxy_rules(path: Path) -> list[dict]:
+    """Validated rules ([] if absent); invalid file raises (fail-closed)."""
+    from .proxy import load_intercept_rules_file
+    if not path.exists():
+        return []
+    return [r.as_dict() for r in load_intercept_rules_file(path)]
+
+
+def _write_proxy_rules(path: Path, rules: list[dict]) -> list[dict]:
+    """Validate the whole set, atomically replace (0600: header values)."""
+    from .proxy import parse_intercept_rules
+    normalized = [r.as_dict()
+                  for r in parse_intercept_rules({"rules": rules})]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps({"rules": normalized}, indent=2) + "\n",
+                   encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    tmp.replace(path)
+    return normalized
+
+
+def _proxy_rule_line(rule: dict) -> str:
+    # Header NAMES only, never values (rules can carry credentials).
+    match = rule.get("match") or {}
+    bits = [f"`{rule.get('id')}` [{rule.get('action', 'forward')}]"]
+    for key in ("host", "path", "scheme"):
+        if match.get(key):
+            bits.append(f"{key}={match[key]}")
+    if match.get("methods"):
+        bits.append("methods=" + ",".join(match["methods"]))
+    if match.get("headers"):
+        bits.append("headers=" + ",".join(match["headers"]))
+    for key in ("priority", "delay_ms", "response_delay_ms",
+                "drop_status"):
+        if rule.get(key):
+            bits.append(f"{key}={rule[key]}")
+    if rule.get("modify_request"):
+        bits.append("modify_request")
+    if rule.get("modify_response"):
+        bits.append("modify_response")
+    if not rule.get("enabled", True):
+        bits.append("(disabled)")
+    return redact(" ".join(bits))
+
+
+def _planner_hunt_ids(store) -> list[str]:
+    """Hunt ids in the planner store, most recently updated first
+    (TodoStore is per-hunt and exposes no hunt index)."""
+    import sqlite3
+    from urllib.request import pathname2url
+    conn = sqlite3.connect(
+        f"file:{pathname2url(str(store.path))}?mode=ro", uri=True)
+    try:
+        rows = conn.execute(
+            "SELECT hunt_id FROM planner_intents GROUP BY hunt_id"
+            " ORDER BY MAX(updated_at) DESC").fetchall()
+    finally:
+        conn.close()
+    return [r[0] for r in rows]
+
+
+def _planner_intent_dict(intent) -> dict:
+    return {**intent.as_dict(), "hunt_id": intent.hunt_id,
+            "host": intent.host}
+
+
+def _planner_intent_line(intent) -> str:
+    bits = [f"#{intent.id} [{intent.state}] {intent.kind}",
+            intent.endpoint, f"prio={intent.priority}"]
+    if intent.title:
+        bits.append(f"— {intent.title}")
+    bits.append(f"(hunt {intent.hunt_id}, attempts "
+                f"{intent.attempts}/{intent.max_attempts}"
+                + (", mutating" if intent.mutation else "") + ")")
+    if intent.steer_note:
+        bits.append(f"note: {intent.steer_note}")
+    if intent.block_reason:
+        bits.append(f"blocked: {intent.block_reason}")
+    return redact(" ".join(bits))
 
 
 class AgentChat:
@@ -942,6 +1184,15 @@ class AgentChat:
                     "identities": [i.as_dict() for i in rows]}
         if name == "identity_diff":
             return self._tool_identity_diff(args, on_event)
+        if name in ("planner_list", "planner_steer", "planner_kill",
+                    "planner_pause", "planner_resume"):
+            return self._tool_planner(name, args)
+        if name == "graph_export":
+            return self._tool_graph_export(args)
+        if name == "proxy_rules":
+            return self._tool_proxy_rules(args)
+        if name == "proxy_verify":
+            return self._tool_proxy_verify(args)
         if name in ("coverage", "graph"):
             from .graph import DualGraph, render_coverage, render_graph
             target = args.get("target") or self.session.target
@@ -1129,6 +1380,285 @@ class AgentChat:
         if result.error:
             out["error"] = result.error
         return out
+
+    # ---------------------------------------------- planner / graph / proxy
+
+    def _tool_planner(self, name: str, args: dict) -> dict:
+        """Planner TodoStore steering from chat. Sends no traffic and
+        cannot widen scope; kill is terminal and approval-gated (the
+        gate runs in dispatch / the LLM loop, and is re-checked here)."""
+        from .planner import STATES, TodoStore
+        store = TodoStore(args.get("planner_db"))
+        try:
+            if name == "planner_list":
+                state = args.get("state")
+                if state and state not in STATES:
+                    return {"error": f"unknown planner state {state!r} "
+                                     f"(one of {', '.join(STATES)})"}
+                hunts = [args["hunt"]] if args.get("hunt") \
+                    else _planner_hunt_ids(store)
+                rows = []
+                for hunt in hunts:
+                    rows += store.list_intents(
+                        hunt, state=state, kind=args.get("kind"))
+                rows.sort(key=lambda i: (-i.priority, i.id))
+                try:
+                    limit = max(1, int(args.get("limit") or 50))
+                except (TypeError, ValueError):
+                    limit = 50
+                rows = rows[:limit]
+                if not rows:
+                    text = ("No planner intents"
+                            + (f" for hunt {args['hunt']}"
+                               if args.get("hunt") else "")
+                            + f" in `{store.path}`. Intents appear when "
+                              "a hunt confirms findings (SQLi→schema, "
+                              "auth→identity-diff, new endpoint→"
+                              "frontier).")
+                else:
+                    lines = [f"**{len(rows)} planner intent(s)** "
+                             "(steer/pause/resume/kill by #id):"]
+                    lines += [f"- {_planner_intent_line(i)}"
+                              for i in rows]
+                    text = "\n".join(lines)
+                return {"text": text, "planner_db": str(store.path),
+                        "hunts": hunts,
+                        "intents": [_planner_intent_dict(i)
+                                    for i in rows]}
+            try:
+                intent_id = int(args.get("intent_id"))
+            except (TypeError, ValueError):
+                return {"error": "which intent? Say **planner list**, "
+                                 "then e.g. **steer intent 3 "
+                                 "priority 90** / **kill intent 3**."}
+            before = store.get(intent_id)
+            if before is None:
+                return {"error": f"no planner intent #{intent_id} in "
+                                 f"{store.path} — say **planner list**"}
+            if name == "planner_steer":
+                priority = args.get("priority")
+                if priority is not None:
+                    try:
+                        priority = int(priority)
+                    except (TypeError, ValueError):
+                        return {"error": "priority must be a number "
+                                         "0..100"}
+                    if not 0 <= priority <= 100:
+                        return {"error": "priority must be 0..100"}
+                note = args.get("note") or None
+                endpoint = args.get("endpoint") or None
+                if priority is None and note is None and not endpoint:
+                    return {"error": "steer how? e.g. **steer intent "
+                                     f"{intent_id} priority 90**, "
+                                     f"**steer intent {intent_id} "
+                                     "focus on login**, or **steer "
+                                     f"intent {intent_id} endpoint "
+                                     "/api/users**"}
+                intent, verb = store.steer(
+                    intent_id, priority=priority, note=note,
+                    endpoint=endpoint), "Steered"
+            elif name == "planner_kill":
+                if self.require_approval and not args.get("approved"):
+                    return {"error": "killing a planner intent needs "
+                                     "operator approval — nothing "
+                                     "changed"}
+                intent, verb = store.cancel(
+                    intent_id,
+                    reason=str(args.get("reason")
+                               or "cancelled by operator")), "Killed"
+            elif name == "planner_pause":
+                intent, verb = store.pause(intent_id), "Paused"
+            else:  # planner_resume
+                intent, verb = store.resume(intent_id), "Resumed"
+            if intent is None:
+                return {"error": f"intent #{before.id} is "
+                                 f"[{before.state}] — that does not "
+                                 "apply (terminal intents cannot be "
+                                 "steered/killed; pause needs "
+                                 "pending/running; resume needs "
+                                 "paused/blocked)"}
+            return {"text": f"{verb} {_planner_intent_line(intent)}",
+                    "intent": _planner_intent_dict(intent)}
+        finally:
+            store.close()
+
+    def _tool_graph_export(self, args: dict) -> dict:
+        """Export the dual graph (JSON/DOT, redacted by the graph
+        layer) to a file; default under the chat out_dir. An explicit
+        out path from the model is approval-gated upstream."""
+        from .graph import DualGraph
+        from .graph_export import write_export
+        fmt = str(args.get("format") or "json").lower()
+        if fmt not in ("json", "dot"):
+            return {"error": f"unknown export format {fmt!r} "
+                             "(json|dot)"}
+        out = args.get("out")
+        if out and self.require_approval and not args.get("approved"):
+            return {"error": "writing a graph export to an explicit "
+                             "path needs operator approval — nothing "
+                             "written"}
+        target = args.get("target") or self.session.target
+        dest = Path(out).expanduser() if out else \
+            Path(self.out_dir) / f"graph.{fmt}"
+        graph = DualGraph(args.get("graph_db"))
+        try:
+            try:
+                written = write_export(graph, dest, fmt=fmt,
+                                       target=target,
+                                       hunt_id=args.get("hunt"))
+            except _RULE_ERRORS as e:
+                return {"error": f"graph export: {e}"}
+            summary = graph.export_graph(target,
+                                         args.get("hunt"))["summary"]
+        finally:
+            graph.close()
+        return {"text": f"Graph exported ({fmt}) → `{written}` — "
+                        f"**{summary['nodes']} nodes, "
+                        f"{summary['edges']} edges**"
+                        + (f" for {target}" if target else "")
+                        + " (secrets redacted"
+                        + (", coverage-shaded" if fmt == "dot" else "")
+                        + ").",
+                "path": str(written), "format": fmt,
+                "summary": summary}
+
+    def _tool_proxy_rules(self, args: dict) -> dict:
+        """Live proxy intercept rules (shared file a running proxy
+        watches). List is read-only; add/remove change live traffic
+        handling and are approval-gated (re-checked here). Rules only
+        apply after the proxy's scope gate."""
+        from .proxy import parse_intercept_rule
+        action = str(args.get("action") or "list").lower()
+        path = _proxy_rules_path(args.get("rules"))
+        try:
+            rules = _load_proxy_rules(path)
+        except _RULE_ERRORS as e:
+            return {"error": f"proxy rules file {path} is invalid "
+                             f"({e}) — refusing to touch it (fix or "
+                             "delete it first)"}
+        if action == "list":
+            if not rules:
+                text = (f"No proxy intercept rules in `{path}`. Add "
+                        "one: **add proxy rule block-admin drop "
+                        "/admin/*** (asks approval), or use "
+                        "`zeroday proxy rules add` for full rules.")
+            else:
+                lines = [f"**{len(rules)} live proxy rule(s)** in "
+                         f"`{path}` (a running proxy reloads this "
+                         "file live; in-scope traffic only):"]
+                lines += [f"- {_proxy_rule_line(r)}" for r in rules]
+                text = "\n".join(lines)
+            return {"text": text, "path": str(path), "rules": rules}
+        if action not in ("add", "remove"):
+            return {"error": f"unknown proxy rules action {action!r} "
+                             "(list|add|remove)"}
+        if self.require_approval and not args.get("approved"):
+            return {"error": f"{action}ing a live proxy rule needs "
+                             "operator approval — nothing changed"}
+        if action == "remove":
+            rule_id = str(args.get("rule_id") or "")
+            if not any(r.get("id") == rule_id for r in rules):
+                return {"error": f"no proxy rule {rule_id!r} in "
+                                 f"{path} — say **proxy rules**"}
+            try:
+                kept = _write_proxy_rules(
+                    path, [r for r in rules if r.get("id") != rule_id])
+            except _RULE_ERRORS as e:
+                return {"error": f"proxy rules: {e}"}
+            return {"text": f"Removed proxy rule `{rule_id}` "
+                            f"({len(kept)} left in `{path}`; a "
+                            "running proxy picks it up live).",
+                    "path": str(path), "rules": kept}
+        # add
+        if args.get("error"):
+            return {"error": str(args["error"])}
+        rule = args.get("rule")
+        if not isinstance(rule, dict) or not rule:
+            return {"error": "add which rule? e.g. **add proxy rule "
+                             "block-admin drop /admin/*** or a full "
+                             "JSON rule"}
+        try:
+            parsed = parse_intercept_rule(rule, len(rules)).as_dict()
+        except _RULE_ERRORS as e:
+            return {"error": f"invalid proxy rule: {e}"}
+        if any(r.get("id") == parsed["id"] for r in rules):
+            return {"error": f"duplicate proxy rule id "
+                             f"{parsed['id']!r} (remove it first)"}
+        try:
+            written = _write_proxy_rules(path, [*rules, parsed])
+        except _RULE_ERRORS as e:
+            return {"error": f"proxy rules: {e}"}
+        return {"text": f"Added proxy rule {_proxy_rule_line(parsed)} "
+                        f"({len(written)} rule(s) in `{path}`; a "
+                        "running proxy picks it up live, in-scope "
+                        "traffic only).",
+                "path": str(path), "rule": parsed, "rules": written}
+
+    def _tool_proxy_verify(self, args: dict) -> dict:
+        """Offline evidence verification (read-only; never heals or
+        backfills, never creates a store just to verify it)."""
+        from .traffic import (EvidenceBlobStore, TrafficStore,
+                              default_traffic_path, verify_blob_file,
+                              verify_evidence_offline)
+        db_path = Path(args["traffic_db"]).expanduser() \
+            if args.get("traffic_db") else default_traffic_path()
+        blob_root = Path(args["blob_dir"]).expanduser() \
+            if args.get("blob_dir") else Path(
+                os.environ.get("ZERODAY_TRAFFIC_BLOB_DIR")
+                or db_path.parent / "blobs").expanduser()
+        selector = str(args.get("selector") or "").strip()
+        not_found = False
+        if not selector:
+            result = verify_evidence_offline(db_path, blob_root)
+            label = f"evidence store `{db_path}`"
+            not_found = not db_path.exists()
+        elif re.fullmatch(r"[0-9a-fA-F]{64}", selector):
+            result = EvidenceBlobStore(blob_root).verify(
+                selector.lower())
+            label = f"evidence blob `{selector.lower()}`"
+            not_found = result.get("error") == "missing"
+        elif Path(selector).expanduser().is_file():
+            result = verify_blob_file(Path(selector).expanduser(),
+                                      args.get("sha"))
+            label = f"blob file `{selector}`"
+        else:
+            label = f"exchange {selector}"
+            if not db_path.exists():
+                result = {"ok": False,
+                          "errors": [f"traffic DB not found: "
+                                     f"{db_path}"]}
+                not_found = True
+            else:
+                store = TrafficStore(db_path, blob_dir=blob_root,
+                                     evidence=False)
+                try:
+                    result = store.verify_evidence(selector)
+                finally:
+                    store.close()
+                not_found = bool(result.get("errors"))
+        ok = bool(result.get("ok"))
+        if ok:
+            extra = ""
+            if "verified" in result:
+                extra = (f" ({result['verified']}/"
+                         f"{result['checked']} exchange(s) verified"
+                         + (f", {len(result.get('orphan_blobs') or [])}"
+                            " orphan blob(s)"
+                            if result.get("orphan_blobs") else "")
+                         + ")")
+            elif result.get("size") is not None:
+                extra = f" ({result['size']} bytes)"
+            text = f"✓ {label}: **OK** — hash matches{extra}."
+        else:
+            detail = result.get("error") or "; ".join(
+                f"{k}: {result[k]}" for k in
+                ("missing", "tampered", "mismatched", "errors")
+                if result.get(k))
+            text = (f"✗ {label}: **FAILED** — "
+                    f"{detail or 'hash mismatch'} (tampered or "
+                    "missing evidence is reported, never healed).")
+        return {"text": text, "ok": ok, "not_found": not_found,
+                "result": result}
 
     def _limits_text(self) -> str:
         limits = self.session.limits or {}
@@ -1379,6 +1909,51 @@ class AgentChat:
             _schema("graph", "Dual-graph summary: asset nodes/edges, "
                     "exploration records, hunts, anchored findings.",
                     {"target": {"type": "string"}}),
+            _schema("planner_list", "List queued planner intents "
+                    "(steerable hunt follow-ups) across hunts, "
+                    "highest priority first.",
+                    {"hunt": {"type": "string"},
+                     "state": {"type": "string"},
+                     "limit": {"type": "integer"}}),
+            _schema("planner_steer", "Reprioritize / annotate / "
+                    "retarget one open planner intent by id. Sends "
+                    "no traffic; cannot widen scope.",
+                    {"intent_id": {"type": "integer"},
+                     "priority": {"type": "integer"},
+                     "note": {"type": "string"},
+                     "endpoint": {"type": "string"}},
+                    ["intent_id"]),
+            _schema("planner_kill", "Cancel one planner intent by id "
+                    "(terminal; operator approval is required).",
+                    {"intent_id": {"type": "integer"},
+                     "reason": {"type": "string"}}, ["intent_id"]),
+            _schema("planner_pause", "Pause a pending/running planner "
+                    "intent by id.",
+                    {"intent_id": {"type": "integer"}}, ["intent_id"]),
+            _schema("planner_resume", "Resume a paused/blocked planner "
+                    "intent by id.",
+                    {"intent_id": {"type": "integer"}}, ["intent_id"]),
+            _schema("graph_export", "Export the dual graph to a file "
+                    "(json for tooling, dot for Graphviz, "
+                    "coverage-shaded; secrets redacted).",
+                    {"format": {"type": "string",
+                                "enum": ["json", "dot"]},
+                     "target": {"type": "string"},
+                     "out": {"type": "string"}}),
+            _schema("proxy_rules", "Live proxy intercept rules: "
+                    "action=list shows them; add/remove edit the "
+                    "shared rules file a running proxy watches "
+                    "(operator approval required; in-scope traffic "
+                    "only, host/URL can never be rewritten).",
+                    {"action": {"type": "string",
+                                "enum": ["list", "add", "remove"]},
+                     "rule": {"type": "object"},
+                     "rule_id": {"type": "string"}}),
+            _schema("proxy_verify", "Verify evidence blobs offline "
+                    "(read-only): selector is a sha256, an exchange "
+                    "number/TX-id, or a blob file; omit to verify "
+                    "the whole store.",
+                    {"selector": {"type": "string"}}),
         ]
         return build_tool_schemas() + extra
 
@@ -1544,6 +2119,73 @@ class AgentChat:
                     {"kind": "tool", "name": "identity_diff",
                      "args": {**args, "target": target,
                               "approved": True}})
+        # Planner kill + live proxy-rule changes are always gated,
+        # whatever the caller claims: an "approved" flag in model
+        # tool args is not operator approval (the resume path sets
+        # it after the operator actually approves).
+        if name == "planner_kill":
+            try:
+                from .planner import TodoStore
+                _store = TodoStore(args.get("planner_db"))
+                try:
+                    _intent = _store.get(int(args.get("intent_id")))
+                finally:
+                    _store.close()
+            except Exception:
+                return None     # let the tool surface the real error
+            if _intent is None:
+                return None     # unknown id: error, don't prompt first
+            detail = (f"kill planner intent "
+                      f"{_planner_intent_line(_intent)} (terminal)")
+            return self._gate(
+                "planner_kill", detail,
+                {"intent_id": args.get("intent_id")},
+                {"kind": "tool", "name": name,
+                 "args": {**args, "approved": True}})
+        if name == "proxy_rules" and \
+                str(args.get("action") or "list").lower() in \
+                ("add", "remove"):
+            action = str(args["action"]).lower()
+            rule = args.get("rule") if isinstance(
+                args.get("rule"), dict) else {}
+            who = args.get("rule_id") or rule.get("id") \
+                or rule.get("name") or "(new rule)"
+            # Don't prompt approval for a change that cannot apply
+            # (unknown/duplicate/invalid rule, unreadable rules file):
+            # let the tool return its precise error immediately.
+            try:
+                _existing = _load_proxy_rules(
+                    _proxy_rules_path(args.get("rules")))
+                if action == "remove" and not any(
+                        r.get("id") == who for r in _existing):
+                    return None
+                if action == "add":
+                    if args.get("error") or not rule:
+                        return None
+                    from .proxy import parse_intercept_rule
+                    _parsed = parse_intercept_rule(
+                        rule, len(_existing)).as_dict()
+                    if any(r.get("id") == _parsed["id"]
+                           for r in _existing):
+                        return None
+                    who = _parsed["id"]
+            except Exception:
+                return None
+            return self._gate(
+                f"proxy_rule_{action}",
+                f"{action} live proxy intercept rule {who!r} in "
+                f"{_proxy_rules_path(args.get('rules'))} "
+                "(applies to in-scope proxied traffic only)",
+                {"action": action, "rule_id": who},
+                {"kind": "tool", "name": name,
+                 "args": {**args, "approved": True}})
+        if name == "graph_export" and args.get("out"):
+            return self._gate(
+                "graph_export",
+                f"write graph export to {args['out']}",
+                {"out": str(args["out"])},
+                {"kind": "tool", "name": name,
+                 "args": {**args, "approved": True}})
         return None
 
     # ------------------------------------------------------------ handle
@@ -1999,6 +2641,24 @@ class AgentChat:
             return AgentChatResult(
                 self._render_tool_result("repeater", r), intent="repeater",
                 ok=bool(r.get("ok")), data=r)
+        if name in ("planner_list", "planner_steer", "planner_kill",
+                    "planner_pause", "planner_resume", "graph_export",
+                    "proxy_rules", "proxy_verify"):
+            # Kill / proxy-rule changes ask approval first. A graph
+            # export path the operator typed themselves is already
+            # their instruction (the model path still gates in
+            # _maybe_gate_tool via the LLM loop).
+            gate = None if (name == "graph_export" and args.get("out")) \
+                else self._maybe_gate_tool(name, args)
+            if gate is not None:
+                return gate
+            r = self._execute_tool(name, {**args, "approved": True},
+                                   on_event)
+            return AgentChatResult(
+                r.get("text") or f"⚠ {r.get('error', 'failed')}",
+                intent=name,
+                ok=not r.get("error") and r.get("ok", True) is not False,
+                data=r)
         if name in ("coverage", "graph"):
             r = self._execute_tool(
                 name, {"target": args.get("target") or self.session.target},
@@ -2148,7 +2808,10 @@ class AgentChat:
     def _render_tool_result(self, name: str, r: dict) -> str:
         if name in ("identity_diff", "identities", "coverage",
                     "graph", "retest", "traffic", "repeater",
-                    "browse", "browser_status") \
+                    "browse", "browser_status",
+                    "planner_list", "planner_steer", "planner_kill",
+                    "planner_pause", "planner_resume", "graph_export",
+                    "proxy_rules", "proxy_verify") \
                 and r.get("text"):
             return r["text"]
         if r.get("error"):

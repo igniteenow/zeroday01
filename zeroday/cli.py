@@ -579,6 +579,568 @@ def _run_oast(argv: list[str]) -> int:
     return 2
 
 
+def _confirm_dangerous(detail: str, yes: bool) -> bool:
+    """Approval gate for destructive/live-traffic CLI actions (planner
+    kill, proxy-rule add/remove), mirroring the replay/repeater pattern:
+    ``--yes`` approves, an interactive terminal is prompted, and a
+    non-interactive caller without ``--yes`` is refused — never a
+    silent destructive default."""
+    if yes:
+        return True
+    if sys.stdin.isatty():
+        try:
+            answer = input(f"{detail} [y/N] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        if answer in ("y", "yes"):
+            return True
+    print("[!] not approved — nothing changed (pass --yes to approve)",
+          file=sys.stderr)
+    return False
+
+
+# --------------------------------------------------------------------- #
+# Planner steer/kill surface (zeroday.planner.TodoStore)
+# --------------------------------------------------------------------- #
+
+def _planner_hunt_ids(store) -> list[str]:
+    """Hunt ids present in the planner store, most recently updated
+    first. TodoStore is per-hunt by design and exposes no hunt index,
+    so discovery is one read-only query over its own DB file."""
+    import sqlite3
+    from urllib.request import pathname2url
+    # pathname2url: a DB path containing '?'/'#'/spaces must not break
+    # (or redirect) the read-only URI.
+    conn = sqlite3.connect(
+        f"file:{pathname2url(str(store.path))}?mode=ro", uri=True)
+    try:
+        rows = conn.execute(
+            "SELECT hunt_id FROM planner_intents GROUP BY hunt_id"
+            " ORDER BY MAX(updated_at) DESC").fetchall()
+    finally:
+        conn.close()
+    return [r[0] for r in rows]
+
+
+def _intent_dict(intent) -> dict:
+    return {**intent.as_dict(), "hunt_id": intent.hunt_id,
+            "host": intent.host}
+
+
+def _intent_line(intent) -> str:
+    bits = [f"#{intent.id} [{intent.state}] {intent.kind}",
+            intent.endpoint, f"prio={intent.priority}"]
+    if intent.title:
+        bits.append(f"— {intent.title}")
+    bits.append(f"(hunt {intent.hunt_id}, attempts "
+                f"{intent.attempts}/{intent.max_attempts}"
+                + (", mutating" if intent.mutation else "") + ")")
+    if intent.steer_note:
+        bits.append(f"note: {intent.steer_note}")
+    if intent.block_reason:
+        bits.append(f"blocked: {intent.block_reason}")
+    return _clean(" ".join(bits))
+
+
+def _run_planner(argv: list[str]) -> int:
+    """`zeroday planner list|steer|kill|pause|resume` — operator
+    steering over the persistent planner TodoStore
+    (~/.zeroday/planner.db or ZERODAY_PLANNER_DB). Sends no traffic and
+    cannot widen scope: it only reprioritizes/annotates/cancels queued
+    intents, which dispatch through the usual scope-gated paths.
+    `kill` is terminal, so it is approval-gated (--yes or prompt)."""
+    import argparse as _ap
+    from .planner import STATES, TodoStore
+    ap = _ap.ArgumentParser(prog="zeroday planner")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    common = _ap.ArgumentParser(add_help=False)
+    common.add_argument("--planner-db", metavar="PATH",
+                        help="planner SQLite path (default "
+                             "~/.zeroday/planner.db or "
+                             "ZERODAY_PLANNER_DB)")
+    common.add_argument("--json", action="store_true")
+    lst = sub.add_parser("list", parents=[common],
+                         help="list intents (all hunts by default)")
+    lst.add_argument("--hunt", metavar="ID",
+                     help="only this hunt id (default: every hunt)")
+    lst.add_argument("--state", choices=STATES)
+    lst.add_argument("--kind", metavar="KIND")
+    lst.add_argument("--limit", type=int, default=100)
+    steer = sub.add_parser("steer", parents=[common],
+                           help="reprioritize / annotate / retarget "
+                                "an open intent")
+    steer.add_argument("intent_id", type=int)
+    steer.add_argument("--priority", type=int, metavar="N",
+                       help="new priority 0..100 (higher runs first)")
+    steer.add_argument("--note", metavar="TEXT")
+    steer.add_argument("--endpoint", metavar="PATH",
+                       help="retarget to this endpoint path (path only; "
+                            "query values never persist)")
+    steer.add_argument("note_words", nargs="*",
+                       help="steer note as bare words (alternative to "
+                            "--note)")
+    for verb, helptext in (
+            ("kill", "cancel an intent (terminal; approval-gated)"),
+            ("pause", "pause a pending/running intent"),
+            ("resume", "resume a paused/blocked intent")):
+        p = sub.add_parser(verb, parents=[common], help=helptext)
+        p.add_argument("intent_id", type=int)
+        if verb == "kill":
+            p.add_argument("--reason", metavar="TEXT",
+                           default="cancelled by operator")
+            p.add_argument("--yes", action="store_true",
+                           help="approve the kill without prompting")
+    # parse_known_args: argparse cannot intermix a nargs="*" positional
+    # with optionals, so `steer 1 --priority 90 focus here` would die
+    # with "unrecognized arguments". Leftover bare words are the steer
+    # note (either order); leftover flags are still a usage error.
+    args, extras = ap.parse_known_args(argv)
+    if extras:
+        if args.cmd != "steer" or any(e.startswith("-") for e in extras):
+            ap.error(f"unrecognized arguments: {' '.join(extras)}")
+        args.note_words = [*args.note_words, *extras]
+    store = TodoStore(args.planner_db)
+    try:
+        if args.cmd == "list":
+            hunts = [args.hunt] if args.hunt else _planner_hunt_ids(store)
+            rows = []
+            for hunt in hunts:
+                rows += store.list_intents(hunt, state=args.state,
+                                           kind=args.kind)
+            # Global priority order: with several hunts, truncating
+            # hunt-by-hunt would hide a high-priority intent behind a
+            # recently-touched hunt's low-priority rows.
+            rows.sort(key=lambda i: (-i.priority, i.id))
+            rows = rows[:max(1, args.limit)]
+            if args.json:
+                print(json.dumps(
+                    {"planner_db": str(store.path),
+                     "hunts": hunts,
+                     "intents": [_intent_dict(i) for i in rows]},
+                    indent=2))
+            elif not rows:
+                print("No planner intents"
+                      + (f" for hunt {args.hunt}" if args.hunt else "")
+                      + f" in {store.path}. Intents appear when a hunt "
+                        "confirms findings (SQLi→schema, auth→"
+                        "identity-diff, new endpoint→frontier).")
+            else:
+                for intent in rows:
+                    print(_intent_line(intent))
+                print(f"({len(rows)} intent(s); steer/kill/pause/resume "
+                      "by #id)")
+            return 0
+        before = store.get(args.intent_id)
+        if before is None:
+            print(f"[!] no planner intent #{args.intent_id} in "
+                  f"{store.path}", file=sys.stderr)
+            return 2
+        if args.cmd == "steer":
+            note = args.note or (" ".join(args.note_words) or None)
+            if args.priority is not None and \
+                    not 0 <= args.priority <= 100:
+                print("[!] --priority must be 0..100", file=sys.stderr)
+                return 2
+            if args.priority is None and note is None and \
+                    not args.endpoint:
+                print("usage: zeroday planner steer <id> "
+                      "[--priority N] [--note TEXT] [--endpoint PATH]",
+                      file=sys.stderr)
+                return 2
+            intent = store.steer(args.intent_id,
+                                 priority=args.priority, note=note,
+                                 endpoint=args.endpoint)
+            verb = "steered"
+        elif args.cmd == "kill":
+            if not _confirm_dangerous(
+                    f"Kill planner intent #{before.id} "
+                    f"[{before.state}] {before.kind} "
+                    f"{before.endpoint} (hunt {before.hunt_id})? "
+                    "This is terminal.", args.yes):
+                return 2
+            intent = store.cancel(args.intent_id, reason=args.reason)
+            verb = "killed"
+        elif args.cmd == "pause":
+            intent, verb = store.pause(args.intent_id), "paused"
+        else:  # resume
+            intent, verb = store.resume(args.intent_id), "resumed"
+        if intent is None:
+            print(f"[!] intent #{before.id} is [{before.state}] — "
+                  f"{args.cmd} does not apply (terminal intents cannot "
+                  "be steered/killed; pause needs pending/running; "
+                  "resume needs paused/blocked)", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(_intent_dict(intent), indent=2))
+        else:
+            print(f"[+] {verb} {_intent_line(intent)}")
+        return 0
+    finally:
+        store.close()
+
+
+# --------------------------------------------------------------------- #
+# Proxy live intercept rules + evidence verification
+# (zeroday.proxy rules file, zeroday.traffic evidence blobs)
+# --------------------------------------------------------------------- #
+
+def _proxy_rules_path(explicit: str | None = None):
+    """Shared live-rules file: a running `zeroday proxy` watches it
+    (mtime reload, last-good set kept on a bad edit) and
+    `zeroday proxy rules add|remove` edits it. Distinct from the argv
+    intercept rules (~/.zeroday/intercept_rules.json). Keep in sync
+    with agent_chat._proxy_rules_path."""
+    from pathlib import Path
+    env = os.environ.get("ZERODAY_PROXY_RULES")
+    return Path(explicit or env
+                or Path.home() / ".zeroday" / "proxy_rules.json"
+                ).expanduser()
+
+
+# parse_intercept_rule(s) is fail-closed but not exception-uniform:
+# malformed shapes ({"priority": {...}}, {"drop_headers": "x"}, ...)
+# raise TypeError/AttributeError as well as ValueError. Every rules
+# load/validate/write site catches all of them — a bad file or rule
+# must be a clean refusal, never a traceback.
+_RULE_ERRORS = (OSError, ValueError, TypeError, AttributeError)
+
+
+def _load_proxy_rules(path) -> list[dict]:
+    """Validated rules from the shared file ([] if absent). An invalid
+    file raises — fail-closed, never silently treated as no rules."""
+    from .proxy import load_intercept_rules_file
+    if not path.exists():
+        return []
+    return [r.as_dict() for r in load_intercept_rules_file(path)]
+
+
+def _write_proxy_rules(path, rules: list[dict]) -> list[dict]:
+    """Validate the whole set, then atomically replace the file
+    (0600 — rules can carry header values). Returns normalized rules."""
+    from .proxy import parse_intercept_rules
+    normalized = [r.as_dict()
+                  for r in parse_intercept_rules({"rules": rules})]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps({"rules": normalized}, indent=2) + "\n",
+                   encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    tmp.replace(path)
+    return normalized
+
+
+def _proxy_rule_line(rule: dict) -> str:
+    match = rule.get("match") or {}
+    bits = [f"{rule.get('id')} [{rule.get('action', 'forward')}]"]
+    for key in ("host", "path", "scheme"):
+        if match.get(key):
+            bits.append(f"{key}={match[key]}")
+    if match.get("methods"):
+        bits.append("methods=" + ",".join(match["methods"]))
+    if match.get("headers"):
+        bits.append("headers=" + ",".join(match["headers"]))
+    for key in ("priority", "delay_ms", "response_delay_ms",
+                "drop_status"):
+        if rule.get(key):
+            bits.append(f"{key}={rule[key]}")
+    if rule.get("modify_request"):
+        bits.append("modify_request")
+    if rule.get("modify_response"):
+        bits.append("modify_response")
+    if not rule.get("enabled", True):
+        bits.append("(disabled)")
+    return _clean(" ".join(bits))
+
+
+def _run_proxy_rules(argv: list[str]) -> int:
+    """`zeroday proxy rules list|add|remove` — edit the live intercept
+    rules file a running proxy watches. Rules only ever apply after
+    the proxy's scope gate and cannot rewrite host/URL. Add/remove
+    change live traffic handling, so they are approval-gated."""
+    import argparse as _ap
+    from .proxy import parse_intercept_rule
+    ap = _ap.ArgumentParser(prog="zeroday proxy rules")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    common = _ap.ArgumentParser(add_help=False)
+    common.add_argument("--rules", metavar="FILE",
+                        help="rules file (default "
+                             "~/.zeroday/proxy_rules.json or "
+                             "ZERODAY_PROXY_RULES)")
+    common.add_argument("--json", action="store_true")
+    sub.add_parser("list", parents=[common], help="list live rules")
+    add = sub.add_parser(
+        "add", parents=[common],
+        help="add one rule (JSON object, or flags); approval-gated")
+    add.add_argument("rule_json", nargs="?",
+                     help='full rule as JSON, e.g. \'{"id":"block-admin",'
+                          '"match":{"path":"/admin/*"},"action":"drop",'
+                          '"drop_status":403}\'')
+    add.add_argument("--id", metavar="ID")
+    add.add_argument("--action", choices=("forward", "drop", "modify"))
+    add.add_argument("--host", metavar="GLOB")
+    add.add_argument("--path", metavar="GLOB_OR_PREFIX")
+    add.add_argument("--method", action="append", default=[],
+                     metavar="VERB", help="match method (repeatable)")
+    add.add_argument("--match-header", action="append", default=[],
+                     metavar="'Name: regex'",
+                     help="match request header (repeatable; empty "
+                          "regex = presence)")
+    add.add_argument("--priority", type=int)
+    add.add_argument("--delay-ms", type=int)
+    add.add_argument("--response-delay-ms", type=int)
+    add.add_argument("--drop-status", type=int)
+    add.add_argument("--drop-body", metavar="TEXT")
+    add.add_argument("--set-request-header", action="append", default=[],
+                     metavar="'Name: value'")
+    add.add_argument("--set-response-header", action="append",
+                     default=[], metavar="'Name: value'")
+    add.add_argument("--response-status", type=int)
+    add.add_argument("--disabled", action="store_true")
+    add.add_argument("--yes", action="store_true",
+                     help="approve without prompting")
+    rem = sub.add_parser("remove", parents=[common],
+                         help="remove a rule by id; approval-gated")
+    rem.add_argument("rule_id")
+    rem.add_argument("--yes", action="store_true",
+                     help="approve without prompting")
+    args = ap.parse_args(argv)
+    path = _proxy_rules_path(args.rules)
+    try:
+        rules = _load_proxy_rules(path)
+    except _RULE_ERRORS as e:
+        print(f"[!] proxy rules file {path} is invalid ({e}) — "
+              "refusing to touch it (fix or delete it first)",
+              file=sys.stderr)
+        return 2
+    if args.cmd == "list":
+        if args.json:
+            print(json.dumps({"path": str(path), "rules": rules},
+                             indent=2))
+        elif not rules:
+            print(f"No proxy intercept rules in {path}. Add one: "
+                  "zeroday proxy rules add --id block-admin "
+                  "--path '/admin/*' --action drop --drop-status 403")
+        else:
+            for rule in rules:
+                print(_proxy_rule_line(rule))
+            print(f"({len(rules)} rule(s) in {path}; a running "
+                  "`zeroday proxy` reloads this file live)")
+        return 0
+    if args.cmd == "remove":
+        if not any(r.get("id") == args.rule_id for r in rules):
+            print(f"[!] no proxy rule {args.rule_id!r} in {path}",
+                  file=sys.stderr)
+            return 1
+        if not _confirm_dangerous(
+                f"Remove live proxy rule {args.rule_id!r} from {path}?",
+                args.yes):
+            return 2
+        try:
+            kept = _write_proxy_rules(
+                path, [r for r in rules if r.get("id") != args.rule_id])
+        except _RULE_ERRORS as e:
+            print(f"[!] proxy rules: {e}", file=sys.stderr)
+            return 2
+        print(f"[-] removed proxy rule {args.rule_id!r} "
+              f"({len(kept)} left in {path})")
+        return 0
+    # add: JSON object and/or flags (flags win on the fields they set).
+    data: dict = {}
+    if args.rule_json:
+        try:
+            data = json.loads(args.rule_json)
+        except ValueError as e:
+            print(f"[!] rule JSON is invalid: {e}", file=sys.stderr)
+            return 2
+        if not isinstance(data, dict):
+            print("[!] rule JSON must be an object", file=sys.stderr)
+            return 2
+    # Nested shapes are validated before merging flags into them:
+    # {"match": "x"} / {"match": {"headers": []}} must be a clean
+    # refusal, not a dict()/indexing crash (the parser would reject
+    # them too, but only if flag-merging lets it reach the parser).
+    for key in ("match", "modify_request", "modify_response"):
+        if data.get(key) is not None and \
+                not isinstance(data[key], dict):
+            print(f"[!] invalid proxy rule: {key} must be an object",
+                  file=sys.stderr)
+            return 2
+    match = dict(data.get("match") or {})
+    if match.get("headers") is not None and \
+            not isinstance(match["headers"], dict):
+        print("[!] invalid proxy rule: match.headers must be an object",
+              file=sys.stderr)
+        return 2
+    if args.host:
+        match["host"] = args.host
+    if args.path:
+        match["path"] = args.path
+    if args.method:
+        match["methods"] = [m.upper() for m in args.method]
+    for raw in args.match_header:
+        name, _, pattern = raw.partition(":")
+        match.setdefault("headers", {})[name.strip()] = pattern.strip()
+    if match:
+        data["match"] = match
+    for key, value in (("id", args.id), ("action", args.action),
+                       ("priority", args.priority),
+                       ("delay_ms", args.delay_ms),
+                       ("response_delay_ms", args.response_delay_ms),
+                       ("drop_status", args.drop_status),
+                       ("drop_body", args.drop_body)):
+        if value is not None:
+            data[key] = value
+    if args.disabled:
+        data["enabled"] = False
+    for flag, key in ((args.set_request_header, "modify_request"),
+                      (args.set_response_header, "modify_response")):
+        if flag:
+            headers = {}
+            for raw in flag:
+                name, sep, value = raw.partition(":")
+                if not sep:
+                    print(f"[!] header needs 'Name: value', got {raw!r}",
+                          file=sys.stderr)
+                    return 2
+                headers[name.strip()] = value.strip()
+            modify = dict(data.get(key) or {})
+            if modify.get("headers") is not None and \
+                    not isinstance(modify["headers"], dict):
+                print(f"[!] invalid proxy rule: {key}.headers must be "
+                      "an object", file=sys.stderr)
+                return 2
+            modify["headers"] = {**(modify.get("headers") or {}),
+                                 **headers}
+            data[key] = modify
+    if args.response_status is not None:
+        modify = dict(data.get("modify_response") or {})
+        modify["status"] = args.response_status
+        data["modify_response"] = modify
+        data.setdefault("action", "modify")
+    if not data.get("id") and not data.get("name"):
+        taken = {r.get("id") for r in rules}
+        n = len(rules) + 1
+        while f"rule-{n}" in taken:
+            n += 1
+        data["id"] = f"rule-{n}"
+    try:
+        parsed = parse_intercept_rule(data, len(rules)).as_dict()
+    except _RULE_ERRORS as e:
+        print(f"[!] invalid proxy rule: {e}", file=sys.stderr)
+        return 2
+    if any(r.get("id") == parsed["id"] for r in rules):
+        print(f"[!] duplicate proxy rule id {parsed['id']!r} "
+              "(remove it first)", file=sys.stderr)
+        return 2
+    if not _confirm_dangerous(
+            f"Add live proxy rule {_proxy_rule_line(parsed)} to "
+            f"{path}? It applies to in-scope proxied traffic only.",
+            args.yes):
+        return 2
+    try:
+        written = _write_proxy_rules(path, [*rules, parsed])
+    except _RULE_ERRORS as e:
+        print(f"[!] proxy rules: {e}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps({"path": str(path), "rule": parsed,
+                          "rules": written}, indent=2))
+    else:
+        print(f"[+] added proxy rule {_proxy_rule_line(parsed)} "
+              f"({len(written)} rule(s) in {path}; a running proxy "
+              "picks it up live)")
+    return 0
+
+
+def _run_proxy_verify(argv: list[str]) -> int:
+    """`zeroday proxy verify [<sha256>|<blob-file>|<exchange-id>]` —
+    offline evidence verification. A 64-hex hash checks that blob in
+    the traffic blob store; a file path checks the file against its
+    name (or --sha); an exchange number/TX-id checks that exchange
+    against its blob; no selector verifies the whole store read-only
+    (never heals/backfills). Exit: 0 ok, 1 verification failed,
+    2 usage/not-found."""
+    import argparse as _ap
+    from pathlib import Path
+    ap = _ap.ArgumentParser(prog="zeroday proxy verify")
+    ap.add_argument("selector", nargs="?",
+                    help="evidence sha256, blob file path, or exchange "
+                         "number/TX-id (default: whole store)")
+    ap.add_argument("--sha", metavar="SHA256",
+                    help="expected hash for a blob file selector")
+    ap.add_argument("--blob-dir", metavar="DIR",
+                    help="evidence blob root (default: <traffic-db "
+                         "dir>/blobs or ZERODAY_TRAFFIC_BLOB_DIR)")
+    ap.add_argument("--json", action="store_true")
+    _traffic_store_arg(ap)
+    args = ap.parse_args(argv)
+    from .traffic import (EvidenceBlobStore, TrafficStore,
+                          default_traffic_path, verify_blob_file,
+                          verify_evidence_offline)
+    db_path = Path(args.traffic_db).expanduser() if args.traffic_db \
+        else default_traffic_path()
+    blob_root = Path(args.blob_dir).expanduser() if args.blob_dir \
+        else Path(os.environ.get("ZERODAY_TRAFFIC_BLOB_DIR")
+                  or db_path.parent / "blobs").expanduser()
+    selector = (args.selector or "").strip()
+    not_found = False
+    if not selector:
+        result = verify_evidence_offline(db_path, blob_root)
+        label = f"evidence store {db_path}"
+        not_found = not db_path.exists()
+    elif re.fullmatch(r"[0-9a-fA-F]{64}", selector):
+        result = EvidenceBlobStore(blob_root).verify(selector.lower())
+        label = f"evidence blob {selector.lower()}"
+        not_found = result.get("error") == "missing"
+    elif Path(selector).expanduser().is_file():
+        result = verify_blob_file(Path(selector).expanduser(), args.sha)
+        label = f"blob file {selector}"
+    else:
+        label = f"exchange {selector}"
+        if not db_path.exists():
+            # Never create (or migrate/backfill) a store just to
+            # verify it — verification is read-only.
+            result = {"ok": False,
+                      "errors": [f"traffic DB not found: {db_path}"]}
+            not_found = True
+        else:
+            store = TrafficStore(db_path, blob_dir=blob_root,
+                                 evidence=False)
+            try:
+                result = store.verify_evidence(selector)
+            finally:
+                store.close()
+            not_found = bool(result.get("errors"))
+    ok = bool(result.get("ok"))
+    if args.json:
+        print(json.dumps(result, indent=2, default=str))
+    elif ok:
+        extra = ""
+        if "verified" in result:
+            extra = (f" ({result['verified']}/{result['checked']} "
+                     "exchange(s) verified"
+                     + (f", {len(result.get('orphan_blobs') or [])} "
+                        "orphan blob(s)" if result.get("orphan_blobs")
+                        else "") + ")")
+        elif result.get("size") is not None:
+            extra = f" ({result['size']} bytes)"
+        print(f"[+] {label}: OK — hash matches{extra}")
+    else:
+        detail = result.get("error") or "; ".join(
+            f"{k}: {result[k]}" for k in
+            ("missing", "tampered", "mismatched", "errors")
+            if result.get(k))
+        print(f"[!] {label}: FAILED — {detail or 'hash mismatch'} "
+              "(tampered or missing evidence is reported, never healed)",
+              file=sys.stderr)
+    if ok:
+        return 0
+    return 2 if not_found else 1
+
+
 def _traffic_store_arg(ap):
     ap.add_argument("--traffic-db", metavar="PATH",
                     help="traffic store SQLite path (default "
@@ -592,7 +1154,15 @@ def _run_proxy(argv: list[str]) -> int:
 
     Scope-gated forwarding, secrets redacted at capture. HTTPS is a
     CONNECT tunnel (metadata only) unless --mitm (local CA, upstream TLS
-    always verified). Ctrl+C stops."""
+    always verified). Live intercept rules come from the shared rules
+    file (default ~/.zeroday/proxy_rules.json, watched for edits;
+    manage with `zeroday proxy rules list|add|remove`; --no-rules
+    disables). `zeroday proxy verify <hash|file|exchange>` checks
+    evidence blobs offline. Ctrl+C stops."""
+    if argv and argv[0] == "rules":
+        return _run_proxy_rules(argv[1:])
+    if argv and argv[0] == "verify":
+        return _run_proxy_verify(argv[1:])
     import argparse as _ap
     from .proxy import RecordingProxy, mitm_status
     ap = _ap.ArgumentParser(prog="zeroday proxy")
@@ -615,22 +1185,42 @@ def _run_proxy(argv: list[str]) -> int:
     ap.add_argument("--upstream-ca", metavar="PEM",
                     help="CA bundle to verify upstream TLS against "
                          "(lab PKI; verification is never disabled)")
+    ap.add_argument("--rules", metavar="FILE",
+                    help="live intercept rules JSON to watch (default "
+                         "~/.zeroday/proxy_rules.json or "
+                         "ZERODAY_PROXY_RULES; created empty if absent)")
+    ap.add_argument("--no-rules", action="store_true",
+                    help="do not load/watch any intercept rules file")
     _traffic_store_arg(ap)
     args = ap.parse_args(argv)
     target = _validate_target(args.target)
+    rules_path = None
+    if not args.no_rules:
+        rules_path = _proxy_rules_path(args.rules)
+        if not rules_path.exists():
+            try:
+                _write_proxy_rules(rules_path, [])
+            except _RULE_ERRORS as e:
+                print(f"[!] proxy rules: {e}", file=sys.stderr)
+                return 2
     from .traffic import TrafficStore
     try:
         proxy = RecordingProxy(
             target, port=args.port, store=TrafficStore(args.traffic_db),
             allow_hosts=args.allow_host, mitm=args.mitm,
             ca_dir=args.ca_dir, upstream_ca=args.upstream_ca,
+            intercept_rules_file=rules_path,
             on_event=lambda line: print(f"  {_clean(line)}", flush=True))
-    except (ValueError, RuntimeError) as e:
+    except (*_RULE_ERRORS, RuntimeError) as e:
         print(f"[!] proxy: {e}", file=sys.stderr)
         return 2
     proxy.start()
     print(f"[*] recording proxy on {proxy.url} · scope {target}"
           + (f" + {args.allow_host}" if args.allow_host else ""))
+    if rules_path is not None:
+        print(f"    intercept rules: {len(proxy.list_intercept_rules())}"
+              f" live from {rules_path} (edit via `zeroday proxy rules"
+              " add|remove`; reloads live, in-scope traffic only)")
     print("    point your browser's HTTP/HTTPS proxy at it; out-of-scope "
           "requests get 403 (recorded, not forwarded).")
     if args.mitm:
@@ -1165,9 +1755,65 @@ def _run_authz_matrix(argv: list[str]) -> int:
 def _run_graph_cmd(argv: list[str], kind: str) -> int:
     """`zeroday coverage [target] [--graph-db PATH] [--json]` /
     `zeroday graph [target] [--graph-db PATH] [--json]` — read the
-    lite dual graph (asset + exploration) without hunting."""
+    lite dual graph (asset + exploration) without hunting.
+    `zeroday graph export [--format json|dot] [--out FILE]
+    [--target URL] [--hunt ID]` exports nodes/edges/coverage (JSON
+    for tooling, Graphviz DOT shaded by coverage); stdout when no
+    --out. Read-only; the export is already redacted by the graph
+    layer."""
     import argparse as _ap
     from .graph import DualGraph, render_coverage, render_graph
+    if kind == "graph" and argv and argv[0] == "export":
+        ap = _ap.ArgumentParser(prog="zeroday graph export")
+        # type=_validate_target: a malformed target is an argparse
+        # usage error (exit 2), not an ArgumentTypeError traceback.
+        ap.add_argument("target", nargs="?", type=_validate_target,
+                        help="target URL/host to filter by "
+                             "(default: all)")
+        ap.add_argument("--target", dest="target_opt", metavar="URL",
+                        type=_validate_target,
+                        help="same as the positional target")
+        ap.add_argument("--format", choices=("json", "dot"),
+                        default="json",
+                        help="json (tooling) or dot (Graphviz, "
+                             "coverage-shaded); default json")
+        ap.add_argument("--out", "-o", metavar="FILE",
+                        help="write to FILE instead of stdout")
+        ap.add_argument("--hunt", metavar="ID",
+                        help="only exploration records from this hunt")
+        ap.add_argument("--graph-db", metavar="PATH",
+                        help="dual-graph SQLite path (default "
+                             "~/.zeroday/graph.db or ZERODAY_GRAPH_DB)")
+        args = ap.parse_args(argv[1:])
+        target = args.target_opt or args.target
+        graph = DualGraph(args.graph_db)
+        try:
+            if args.out:
+                from .graph_export import write_export
+                try:
+                    written = write_export(graph, args.out,
+                                           fmt=args.format,
+                                           target=target,
+                                           hunt_id=args.hunt)
+                except (OSError, ValueError) as e:
+                    print(f"[!] graph export: {e}", file=sys.stderr)
+                    return 2
+                summary = graph.export_graph(target, args.hunt)["summary"]
+                print(f"[+] graph export ({args.format}) -> {written} "
+                      f"({summary['nodes']} nodes, {summary['edges']} "
+                      "edges; secrets redacted)")
+            else:
+                from .graph_export import export_dot, export_json
+                text = (export_dot(graph, target, args.hunt)
+                        if args.format == "dot"
+                        else export_json(graph, target, args.hunt))
+                # JSON/DOT escaping already neutralizes label text;
+                # print verbatim so the output stays pipeable.
+                sys.stdout.write(text if text.endswith("\n")
+                                 else text + "\n")
+        finally:
+            graph.close()
+        return 0
     ap = _ap.ArgumentParser(prog=f"zeroday {kind}")
     ap.add_argument("target", nargs="?",
                     help="target URL/host to filter by (default: all)")
@@ -1461,6 +2107,8 @@ def _main_impl(argv: list[str] | None = None) -> int:
         return _run_authz_matrix(argv[1:])
     if argv and argv[0] in ("coverage", "graph"):
         return _run_graph_cmd(argv[1:], argv[0])
+    if argv and argv[0] == "planner":
+        return _run_planner(argv[1:])
     if argv and argv[0] == "trace":
         return _run_trace(argv[1:])
     if argv and argv[0] in ("capabilities", "ledger"):
