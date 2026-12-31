@@ -31,7 +31,11 @@ def run(name: str) -> bool:
     base, shutdown = serve(name)
     print(f"\n{'=' * 72}\n  LAB: {name.upper():10s}  {base}\n{'=' * 72}")
     try:
-        brain = HackerBrain(HttpClient(base, rate_limit=0, timeout=5.0))
+        # Explicit opt-in: the labs are local fixtures, so state-changing
+        # pokes (coupon reuse, race, register flow) are approved here.
+        # Against a real target this defaults to deny / approval callback.
+        brain = HackerBrain(HttpClient(base, rate_limit=0, timeout=5.0),
+                            allow_state_changing=True)
         result = brain.hunt(SURFACES[name])
     finally:
         shutdown()
