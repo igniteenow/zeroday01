@@ -6,6 +6,11 @@ time; that authorization is recorded on the job and the scheduler never
 expands scope on its own. Each run is a SUBPROCESS engagement — a crashed
 hunt can never take the daemon/console down with it.
 
+Two job kinds: ``hunt`` (recurring full engagement) and ``retest``
+(recurring replay of every confirmed finding in a named hunt report —
+phase 5 regression watch; the recorded report + optional rebase origin
+are the whole scope, never widened).
+
 Schedules: interval ("30m", "every 2h", "1d") or a 5-field cron expression
 ("0 3 * * *" = daily 03:00 local). Failed runs back off exponentially
 (5m, 10m, 20m ... capped 6h). Run history (last 20) kept on the job.
@@ -134,9 +139,11 @@ def save_jobs(jobs: list[dict], path: Path | None = None) -> None:
 
 def add_job(target: str, every: str | None = None, path: Path | None = None,
             *, cron: str | None = None, authorized_by: str = "operator",
-            out_dir: str = "./reports/scheduled") -> dict | None:
-    """Record a recurring hunt; scheduling it IS the operator authorization,
-    stored on the job and never widened later."""
+            out_dir: str = "./reports/scheduled", kind: str = "hunt",
+            report: str | None = None,
+            retest_target: str | None = None) -> dict | None:
+    """Record a recurring hunt (or retest); scheduling it IS the operator
+    authorization, stored on the job and never widened later."""
     secs = parse_interval(every) if every else None
     if cron is not None and parse_cron(cron) is None:
         return None
@@ -144,7 +151,8 @@ def add_job(target: str, every: str | None = None, path: Path | None = None,
         return None
     jobs = load_jobs(path)
     now = time.time()
-    job = {"id": uuid.uuid4().hex[:8], "target": target,
+    job = {"id": uuid.uuid4().hex[:8], "kind": kind, "target": target,
+           "report": report, "retest_target": retest_target,
            "every_seconds": secs, "cron": cron, "added": now,
            "authorized_by": authorized_by, "authorized_at": now,
            "enabled": True, "last_run": 0.0, "last_status": "never",
@@ -155,6 +163,37 @@ def add_job(target: str, every: str | None = None, path: Path | None = None,
     jobs.append(job)
     save_jobs(jobs, path)
     return job
+
+
+def add_retest_job(report: str, every: str | None = None,
+                   path: Path | None = None, *, cron: str | None = None,
+                   target: str | None = None,
+                   authorized_by: str = "operator",
+                   out_dir: str = "./reports/scheduled") -> dict | None:
+    """Record a recurring retest of a hunt report's confirmed findings.
+
+    The report path is stored absolute so the daemon finds it from any
+    cwd; ``target`` (optional rebase origin) is the only origin the
+    retest may touch besides the report's own target. Scheduling is the
+    operator authorization, exactly like a hunt job.
+    """
+    if not report or not Path(report).expanduser().is_file():
+        return None
+    report_abs = str(Path(report).expanduser().resolve())
+    # Job "target" stays the effective origin for list/cancel compat;
+    # fall back to the report's recorded target when not rebasing.
+    origin = target or ""
+    if not origin:
+        try:
+            origin = str(json.loads(
+                Path(report_abs).read_text(encoding="utf-8")).get("target")
+                or "")
+        except Exception:
+            origin = ""
+    return add_job(origin or report_abs, every, path, cron=cron,
+                   authorized_by=authorized_by, out_dir=out_dir,
+                   kind="retest", report=report_abs,
+                   retest_target=target)
 
 
 def cancel_job(job_id: str, path: Path | None = None) -> dict | None:
@@ -207,6 +246,32 @@ def _schedule_next(job: dict, now: float, ok: bool) -> None:
 def run_job(job: dict, out_dir: str | None = None) -> str:
     out = out_dir or job.get("out_dir") or "./reports/scheduled"
     Path(out).mkdir(parents=True, exist_ok=True)
+    if job.get("kind") == "retest":
+        # Regression watch: replay the report's confirmed findings.
+        # --yes carries the operator authorization recorded at schedule
+        # time; scope stays the report target / recorded rebase origin.
+        cmd = [sys.executable, "-m", "zeroday.cli", "retest",
+               str(job.get("report") or ""), "--out", out, "--yes"]
+        if job.get("retest_target"):
+            cmd += ["--target", str(job["retest_target"])]
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True,
+                               timeout=3600)
+            m = re.search(r"still-vulnerable=(\d+) fixed=(\d+) "
+                          r"changed=(\d+) error=(\d+) regressed=(\d+)",
+                          p.stdout or "")
+            detail = (f"still-vulnerable={m.group(1)} fixed={m.group(2)} "
+                      f"changed={m.group(3)} error={m.group(4)} "
+                      f"regressed={m.group(5)}") if m else "no summary"
+            # Exit 1 = still-vulnerable/regressed: a completed retest
+            # with bad news, not a failed job (no backoff for findings).
+            ok = p.returncode in (0, 1)
+            return (f"{'done' if ok else 'failed'} · retest {detail} · "
+                    f"reports in {out}")
+        except subprocess.TimeoutExpired:
+            return "timed out"
+        except Exception as e:
+            return f"error: {type(e).__name__}"
     try:
         p = subprocess.run(
             [sys.executable, "-m", "zeroday.cli", job["target"], "--out", out],
@@ -236,7 +301,9 @@ class Scheduler:
         events = []
         jobs = load_jobs(self.path)
         for job in due_jobs(jobs, now=now):
-            events.append(f"hunt fired: {job['target']}")
+            kind = job.get("kind") or "hunt"
+            label = job.get("report") if kind == "retest" else job["target"]
+            events.append(f"{kind} fired: {label}")
             outcome = self.runner(job)
             finished = time.time() if now is None else now
             job["last_run"] = finished
@@ -246,7 +313,7 @@ class Scheduler:
             hist.append({"at": finished, "status": outcome,
                          "out_dir": job.get("out_dir")})
             del hist[:-_HISTORY_CAP]
-            events.append(f"hunt {outcome} ({job['target']})")
+            events.append(f"{kind} {outcome} ({label})")
         save_jobs(jobs, self.path)
         return events
 

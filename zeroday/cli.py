@@ -410,6 +410,75 @@ def _run_replay(argv: list[str]) -> int:
     return {"still-reproducible": 0, "fixed": 1}.get(result.verdict, 2)
 
 
+def _run_retest(argv: list[str]) -> int:
+    """`zeroday retest <report.json> [--target ORIGIN] [--yes] [--out DIR]`
+
+    Replays ALL confirmed findings in the report (replay engine, scope-
+    gated; non-loopback needs approval), verdicts still-vulnerable /
+    fixed / changed / error, persists the confirmed->fixed->regressed
+    lifecycle, writes retest JSON+Markdown reports.
+    Exit: 0 all fixed/none, 1 still-vulnerable/regressed,
+    2 changed/error/usage.
+    """
+    import argparse as _ap
+    from .livefeed import print_event
+    from .replay import find_latest_report, is_loopback_url, load_report
+    ap = _ap.ArgumentParser(prog="zeroday retest")
+    ap.add_argument("report", nargs="?",
+                    help="hunt report JSON (default: newest nearby)")
+    ap.add_argument("--target", metavar="ORIGIN",
+                    help="rebase onto another origin (patched/staging); "
+                         "scope is built from this origin, never widened")
+    ap.add_argument("--yes", action="store_true",
+                    help="approve retest against a non-loopback target "
+                         "(only for targets you are authorized to test)")
+    ap.add_argument("--out", "-o", default="./reports/retest",
+                    help="output directory for retest reports")
+    ap.add_argument("--state", metavar="PATH",
+                    help="lifecycle state file (default "
+                         "~/.zeroday/retest/state.json)")
+    ap.add_argument("--json", action="store_true",
+                    help="print the retest report as JSON")
+    args = ap.parse_args(argv)
+    path = args.report or find_latest_report()
+    if not path:
+        print("[!] no report found — run a hunt first or pass a report "
+              "JSON path", file=sys.stderr)
+        return 2
+    approved = bool(args.yes)
+    if not approved and sys.stdin.isatty():
+        try:
+            data = load_report(path)
+            url = args.target or data.get("target") or ""
+            if url and not is_loopback_url(url):
+                answer = input(
+                    f"Retest all confirmed findings in {path} against "
+                    f"non-loopback {url}? Only if authorized. [y/N] "
+                ).strip().lower()
+                approved = answer in ("y", "yes")
+                if not approved:
+                    print("[!] retest not approved — nothing sent")
+                    return 2
+        except Exception:
+            pass  # run_retest below reports the real error
+    from .retest import run_retest
+    try:
+        report = run_retest(path, target_base=args.target,
+                            approved=approved, out_dir=args.out,
+                            state_path=args.state,
+                            on_event=None if args.json else print_event)
+    except (FileNotFoundError, LookupError, ValueError, OSError) as e:
+        print(f"[!] {e}", file=sys.stderr)
+        return 2
+    if args.json:
+        payload = report.as_dict()
+        payload["paths"] = report.paths
+        print(json.dumps(payload, indent=2))
+    else:
+        print(_clean(report.render()))
+    return report.exit_code
+
+
 def _run_oast(argv: list[str]) -> int:
     """`zeroday oast status|serve [--port N]` — the OAST canary listener."""
     cmd = argv[0] if argv else "status"
@@ -602,14 +671,21 @@ def _run_graph_cmd(argv: list[str], kind: str) -> int:
 
 
 def _run_schedule(argv: list[str]) -> int:
-    """`zeroday schedule add|list|cancel` — 24/7 recurring hunts."""
+    """`zeroday schedule add|list|cancel` — 24/7 recurring hunts/retests."""
     import argparse as _ap
-    from .scheduler import add_job, cancel_job, load_jobs
+    from .scheduler import add_job, add_retest_job, cancel_job, load_jobs
     ap = _ap.ArgumentParser(prog="zeroday schedule")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    a = sub.add_parser("add", help="Schedule a recurring hunt (operator-authorized target)")
-    a.add_argument("target")
-    a.add_argument("--every", help="Interval: 30m, 2h, 1d")
+    a = sub.add_parser("add", help="Schedule a recurring hunt (or, with "
+                       "--retest, a recurring retest of a report)")
+    a.add_argument("target", nargs="?",
+                   help="hunt target URL (omit with --retest)")
+    a.add_argument("--retest", metavar="REPORT",
+                   help="schedule a recurring retest of this hunt report "
+                        "JSON (all confirmed findings, regression watch)")
+    a.add_argument("--target", dest="retest_target", metavar="ORIGIN",
+                   help="with --retest: rebase origin (patched/staging)")
+    a.add_argument("--every", help="Interval: 30m, 2h, 24h, 1d")
     a.add_argument("--cron", help='Cron expression, e.g. "0 3 * * *" (daily 03:00)')
     a.add_argument("--out", default="./reports/scheduled")
     sub.add_parser("list", help="List scheduled jobs")
@@ -619,6 +695,24 @@ def _run_schedule(argv: list[str]) -> int:
     if args.cmd == "add":
         if not args.every and not args.cron:
             ap.error("schedule add needs --every 2h or --cron '0 3 * * *'")
+        if args.retest:
+            job = add_retest_job(
+                args.retest, args.every, cron=args.cron,
+                target=(_validate_target(args.retest_target)
+                        if args.retest_target else None),
+                out_dir=args.out)
+            if not job:
+                print("[!] retest report not found or invalid "
+                      "interval/cron expression")
+                return 2
+            when = f"cron {job['cron']}" if job.get("cron") else f"every {job['every_seconds']//60}m"
+            print(f"[+] job {job['id']}: retest {job['report']} {when} "
+                  f"(target {job['target']}, authorized by operator, "
+                  f"reports in {job['out_dir']})")
+            print("    run it 24/7 with: zeroday daemon start")
+            return 0
+        if not args.target:
+            ap.error("schedule add needs a target URL or --retest REPORT")
         job = add_job(_validate_target(args.target), args.every,
                       cron=args.cron, out_dir=args.out)
         if not job:
@@ -637,7 +731,9 @@ def _run_schedule(argv: list[str]) -> int:
             return 0
         for j in jobs:
             when = f"cron {j['cron']}" if j.get("cron") else f"every {(j.get('every_seconds') or 0)//60}m"
-            print(f"{j.get('id','?')}  {j['target']}  {when}  "
+            what = (f"retest {j.get('report')}" if j.get("kind") == "retest"
+                    else j["target"])
+            print(f"{j.get('id','?')}  {what}  {when}  "
                   f"last: {j.get('last_status','never')}  "
                   f"runs: {len(j.get('history') or [])}")
         return 0
@@ -703,6 +799,8 @@ def _main_impl(argv: list[str] | None = None) -> int:
         return _run_oast(argv[1:])
     if argv and argv[0] == "replay":
         return _run_replay(argv[1:])
+    if argv and argv[0] == "retest":
+        return _run_retest(argv[1:])
     if argv and argv[0] == "identities":
         return _run_identities(argv[1:])
     if argv and argv[0] in ("authz-matrix", "identity-diff"):

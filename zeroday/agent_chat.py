@@ -75,6 +75,9 @@ Talk to me in plain words — I drive the whole engine from here:
   findings · summarize findings       what we have so far
   replay finding 3                    re-send finding 3's payload, verdict
                                       still-reproducible / fixed / changed
+  retest                              replay ALL confirmed findings;
+                                      still-vulnerable / fixed / regressed
+  schedule retest every 24h           regression-watch the last report
   canary status                       OAST listener + callbacks (blind proof)
   identities                          configured anon/userA/userB/admin
   identity diff · authz matrix        replay endpoints as each identity;
@@ -348,6 +351,22 @@ def parse_intent(text: str, session: AgentChatSession | None = None) -> Intent:
     if m and ("set source" in blow or blow.startswith("source ")):
         path = extract_path(body) or _clean_token(m.group(1).split()[0])
         return Intent("set_source", {"path": path})
+
+    # retest / schedule retest (phase 5 regression watch). Before the
+    # generic schedule/hunt parsing: "schedule retest every 24h" is not
+    # a hunt schedule, and bare "retest" replays all confirmed findings.
+    if re.search(r"\bretest\b", blow):
+        im = re.search(r"every\s+(\d+\s*(?:s|sec|m|min|h|hr|hour|d|day)s?)",
+                       blow)
+        path = extract_path(body)
+        report = path if path and path.endswith(".json") else None
+        if "schedule" in blow:
+            return Intent("schedule_retest",
+                          {"report": report,
+                           "target": extract_url(body),
+                           "every": ("every " + im.group(1)) if im else None})
+        return Intent("retest", {"report": report,
+                                 "target": extract_url(body)})
 
     # schedule <target> every <interval>  (slash form included)
     if "schedule" in blow or "every " in blow and extract_host_url(body):
@@ -754,6 +773,26 @@ class AgentChat:
         # Chat-level tools first.
         if name == "replay":
             return self._tool_replay(args, on_event)
+        if name == "retest":
+            return self._tool_retest(args, on_event)
+        if name == "schedule_retest":
+            from .scheduler import add_retest_job
+            report = (args.get("report")
+                      or (self.session.last_report or {}).get("json"))
+            every = str(args.get("every") or "")
+            if not report:
+                return {"error": "no report to retest — hunt first or say "
+                                 "'schedule retest <report.json> every 24h'"}
+            if not every and not args.get("cron"):
+                return {"error": "schedule retest needs an interval — "
+                                 "'schedule retest every 24h'"}
+            job = add_retest_job(str(report), every or None,
+                                 path=self.jobs_path,
+                                 cron=args.get("cron"),
+                                 target=args.get("target"))
+            return {"job": job} if job else {
+                "error": f"could not schedule retest of {report!r} "
+                         "(report missing or bad interval)"}
         if name == "identities":
             from .identities import identities_text, load_identities
             rows = load_identities()
@@ -860,6 +899,37 @@ class AgentChat:
             return {"error": str(e)}
         out = result.as_dict()
         out["report"] = path
+        return out
+
+    def _tool_retest(self, args: dict, on_event) -> dict:
+        """Replay ALL confirmed findings (session or last report)."""
+        from .retest import retest_findings, run_retest
+        approved = bool(args.get("approved"))
+        target = args.get("target")
+        report_path = (args.get("report")
+                       or (self.session.last_report or {}).get("json"))
+        emit = lambda ev: self._emit(on_event, ev)  # noqa: E731
+        try:
+            if report_path:
+                report = run_retest(
+                    str(report_path), target_base=target,
+                    approved=approved, out_dir=self.out_dir, on_event=emit)
+            elif self._agent is not None and getattr(
+                    self._agent, "findings", None):
+                report = retest_findings(
+                    list(self._agent.findings),
+                    report_target=self.session.target or "",
+                    target_base=target, approved=approved,
+                    out_dir=self.out_dir, on_event=emit)
+            else:
+                return {"error": "nothing to retest — hunt first, or say "
+                                 "'retest <report.json>'"}
+        except (FileNotFoundError, LookupError, ValueError, OSError) as e:
+            return {"error": str(e)}
+        out = report.as_dict()
+        out["paths"] = report.paths
+        out["text"] = report.render()
+        out["exit_code"] = report.exit_code
         return out
 
     def _tool_identity_diff(self, args: dict, on_event) -> dict:
@@ -1021,6 +1091,19 @@ class AgentChat:
                                "description": "e.g. 'every 2h'"}},
                     ["target", "every"]),
             _schema("jobs", "List scheduled hunt jobs.", {}),
+            _schema("retest", "Replay ALL confirmed findings from the "
+                    "last/session report; verdicts still-vulnerable / "
+                    "fixed / changed / error with persisted lifecycle "
+                    "(confirmed->fixed->regressed).",
+                    {"report": {"type": "string"},
+                     "target": {"type": "string"}}),
+            _schema("schedule_retest", "Schedule a recurring retest "
+                    "(regression watch) of a hunt report.",
+                    {"report": {"type": "string"},
+                     "every": {"type": "string",
+                               "description": "e.g. 'every 24h'"},
+                     "target": {"type": "string"}},
+                    ["every"]),
             _schema("identities", "List configured test identities "
                     "(anon/userA/userB/admin; names only, never secrets).",
                     {}),
@@ -1145,6 +1228,17 @@ class AgentChat:
                     {"kind": "tool", "name": "hunt",
                      "args": {"target": target,
                               "resume": bool(args.get("resume"))}})
+        if name == "retest":
+            target = args.get("target") or self.session.target
+            if target and not is_loopback_target(target):
+                return self._gate(
+                    "retest",
+                    f"retest all confirmed findings against {target} "
+                    "(non-loopback target)",
+                    {"target": target},
+                    {"kind": "tool", "name": "retest",
+                     "args": {**args, "target": target,
+                              "approved": True}})
         if name == "identity_diff":
             target = args.get("target") or self.session.target
             if target and not is_loopback_target(target):
@@ -1433,6 +1527,56 @@ class AgentChat:
             return AgentChatResult(self._render_tool_result("replay", r),
                                    intent="replay",
                                    ok=r.get("verdict") != "error", data=r)
+        if name == "retest":
+            target = args.get("target") or self.session.target
+            # Peek at the report target for the approval gate when the
+            # session has no pinned target.
+            if not target:
+                report_path = (args.get("report")
+                               or (self.session.last_report or {})
+                               .get("json"))
+                if report_path:
+                    try:
+                        from .replay import load_report
+                        target = load_report(str(report_path)).get("target")
+                    except Exception:
+                        target = None
+            if target and not is_loopback_target(target):
+                gate = self._gate(
+                    "retest",
+                    f"retest all confirmed findings against {target} "
+                    "(non-loopback target)",
+                    {"target": target},
+                    {"kind": "tool", "name": "retest",
+                     "args": {**args, "approved": True}})
+                if gate is not None:
+                    return gate
+            r = self._execute_tool(
+                "retest", {**args, "approved": True}, on_event)
+            if r.get("error") and not r.get("findings"):
+                return AgentChatResult(f"⚠ {r['error']}", intent="retest",
+                                       ok=False, data=r)
+            return AgentChatResult(self._render_tool_result("retest", r),
+                                   intent="retest",
+                                   ok=r.get("exit_code") != 2, data=r)
+        if name == "schedule_retest":
+            if not args.get("every"):
+                return AgentChatResult(
+                    "How often? Say **schedule retest every 24h** "
+                    "(optionally with a report path).",
+                    intent="schedule_retest", ok=False)
+            r = self._execute_tool("schedule_retest", args, on_event)
+            if r.get("error"):
+                return AgentChatResult(f"⚠ {r['error']}",
+                                       intent="schedule_retest",
+                                       ok=False, data=r)
+            job = r["job"]
+            return AgentChatResult(
+                f"Scheduled **retest** of `{job.get('report')}` every "
+                f"{int(job.get('every_seconds') or 0) // 60}m — the daemon "
+                "replays every confirmed finding and flags regressions. "
+                "Say **jobs** to see the watch list.",
+                intent="schedule_retest", data=r)
         if name == "findings":
             rows = self._findings_summary()
             return AgentChatResult(self._summarize_findings(rows),
@@ -1476,8 +1620,11 @@ class AgentChat:
             def _when(j):
                 return (f"cron {j['cron']}" if j.get("cron") else
                         f"every {int(j.get('every_seconds') or 0) // 60}m")
+            def _what(j):
+                return (f"retest {j.get('report')}"
+                        if j.get("kind") == "retest" else j.get("target"))
             return AgentChatResult("\n".join(
-                f"- `{j.get('id', '?')}` {j.get('target')} · {_when(j)} · last: "
+                f"- `{j.get('id', '?')}` {_what(j)} · {_when(j)} · last: "
                 f"{j.get('last_status', 'never')}" for j in jobs),
                 intent="jobs", data=r)
         if name == "cancel_job":
@@ -1611,7 +1758,7 @@ class AgentChat:
 
     def _render_tool_result(self, name: str, r: dict) -> str:
         if name in ("identity_diff", "identities", "coverage",
-                    "graph") and r.get("text"):
+                    "graph", "retest") and r.get("text"):
             return r["text"]
         if r.get("error"):
             return f"⚠ {r['error']}"

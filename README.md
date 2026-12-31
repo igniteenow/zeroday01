@@ -398,6 +398,45 @@ the graph file; `--no-graph` / `ZERODAY_GRAPH=off` disables graph
 writes. Credentials and evidence bodies never enter the graph —
 findings are stored as title/severity/stable-ID anchored to an endpoint.
 
+### Step 13 — Retest everything (did the fix stick? did it regress?)
+
+Replay (Step 9) checks one finding. **Retest** replays *every confirmed
+finding* in a hunt report and gives each one a verdict:
+**still-vulnerable** (proof came back), **fixed** (target answers
+normally, proof gone), **changed** (endpoint moved — no honest call), or
+**error** (couldn't run — never counted as fixed). Leads and hardening
+notes are skipped; only confirmed findings have a lifecycle.
+
+```bash
+# 1. Hunt first (Step 6) so you have a report, then retest it:
+zeroday retest reports/zeroday-<timestamp>.json
+
+# 2. Or retest against the patched/staging copy (same paths, new origin):
+zeroday retest reports/zeroday-<timestamp>.json --target http://127.0.0.1:5002
+#    In the chat box the same thing is:  ❯ retest
+```
+
+Each run writes a retest report (JSON + Markdown) under
+`./reports/retest/` and updates the lifecycle in
+`~/.zeroday/retest/state.json`: **confirmed → fixed → regressed**. If a
+finding you already fixed comes back, the feed shouts
+`⚠ REGRESSION — was fixed, proof is back`. Exit codes for CI:
+`0` everything fixed, `1` something is still-vulnerable/regressed,
+`2` changed/error (no honest all-clear). Non-loopback targets ask for
+approval first (`--yes` skips the prompt; authorized targets only), and
+scope never widens beyond the report target or the `--target` origin.
+
+**Watch for regressions 24/7** — schedule the retest and let the daemon
+run it (Step 8):
+
+```bash
+zeroday schedule add --retest reports/zeroday-<timestamp>.json --every 24h
+zeroday schedule add --retest reports/zeroday-<timestamp>.json \
+  --target https://staging.example --cron "0 3 * * *"
+zeroday daemon start        # retests on the clock, reports in ./reports/scheduled
+# In the chat box:  ❯ schedule retest every 24h     ❯ jobs
+```
+
 ### Approval prompts — why it sometimes asks yes/no
 
 Before running a shell command, creating a tool, or hunting a
