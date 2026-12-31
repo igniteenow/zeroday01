@@ -139,6 +139,53 @@ class LLM:
         # the OpenAI-compatible local endpoint can be reached without secrets.
         if preset.get("keyless") and not self.api_key:
             self.api_key = "ollama"
+        # Token budget (phase 6): shared Budget or None. Exhaustion
+        # degrades to deterministic mode (chat returns None with
+        # last_error set) — it never kills a hunt mid-flight.
+        self.budget = None
+
+    # ---------------------------------------------------------- budget
+    def set_budget(self, budget) -> None:
+        self.budget = budget
+
+    @staticmethod
+    def _estimate_tokens(messages, max_tokens: int = 0) -> int:
+        chars = 0
+        for m in messages or []:
+            content = m.get("content") if isinstance(m, dict) else m
+            chars += len(str(content or ""))
+        return chars // 4 + max(0, int(max_tokens or 0))
+
+    def _budget_allows(self, messages, max_tokens: int) -> bool:
+        budget = getattr(self, "budget", None)
+        if budget is None:
+            return True
+        if budget.check_tokens(self._estimate_tokens(messages, max_tokens)):
+            return True
+        self.last_error = "token budget exhausted — deterministic mode"
+        return False
+
+    def _budget_record(self, data, messages) -> None:
+        budget = getattr(self, "budget", None)
+        if budget is None:
+            return
+        usage = (data or {}).get("usage") or {}
+        total = usage.get("total_tokens")
+        if not total:
+            total = (int(usage.get("prompt_tokens")
+                         or usage.get("input_tokens") or 0)
+                     + int(usage.get("completion_tokens")
+                           or usage.get("output_tokens") or 0))
+        if not total:
+            # No provider usage: chars/4 estimate of in+out.
+            out_chars = 0
+            try:
+                out_chars = len(str(
+                    data["choices"][0]["message"].get("content") or ""))
+            except Exception:
+                pass
+            total = self._estimate_tokens(messages) + out_chars // 4
+        budget.consume_tokens(int(total))
 
     @property
     def enabled(self) -> bool:
@@ -189,6 +236,8 @@ class LLM:
         """
         if not self.enabled:
             return None
+        if not self._budget_allows(messages, max_tokens):
+            return None
         if self.provider == "anthropic":
             return self._chat_anthropic(
                 messages, temperature=temperature, max_tokens=max_tokens, tools=tools)
@@ -213,7 +262,9 @@ class LLM:
             )
             r.raise_for_status()
             self.last_error = None
-            return r.json()
+            data = r.json()
+            self._budget_record(data, messages)
+            return data
         except Exception as e:
             self.last_error = f"{type(e).__name__}: {e}"
             return None
@@ -233,6 +284,8 @@ class LLM:
         single-shot reply emitted as one delta.
         """
         if not self.enabled:
+            return
+        if not self._budget_allows(messages, max_tokens):
             return
         if self.provider == "anthropic":
             out = self.chat(messages, temperature=temperature,
@@ -279,6 +332,10 @@ class LLM:
                         continue
                     if delta:
                         yield delta
+            budget = getattr(self, "budget", None)
+            if budget is not None:
+                budget.consume_tokens(
+                    self._estimate_tokens(messages, max_tokens))
             self.last_error = None
         except Exception as e:
             self.last_error = f"{type(e).__name__}: {e}"
@@ -396,7 +453,10 @@ class LLM:
         message: dict = {"content": "\n".join(p for p in text_parts if p)}
         if tool_calls:
             message["tool_calls"] = tool_calls
-        return {"choices": [{"message": message}]}
+        out = {"choices": [{"message": message}],
+               "usage": data.get("usage") or {}}
+        self._budget_record(out, messages)
+        return out
 
     @staticmethod
     def parse_json(text: str | None) -> dict | None:
@@ -538,6 +598,16 @@ class LLMRouter:
     @property
     def engines(self) -> list[LLM]:
         return [e["engine"] for e in self._entries]
+
+    def set_budget(self, budget) -> None:
+        """Share one token budget across every engine."""
+        self.budget = budget
+        for engine in self.engines:
+            setter = getattr(engine, "set_budget", None)
+            if callable(setter):
+                setter(budget)
+            else:
+                engine.budget = budget
 
     @property
     def enabled(self) -> bool:

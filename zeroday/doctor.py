@@ -225,6 +225,9 @@ def format_text(report: dict) -> str:
                  if graph_info.get("exists") else "not created yet")
         lines.append(f"  graph      {graph_info.get('path', '')} · {state}"
                      "  (zeroday coverage / graph)")
+    lines.append("  governor   workers 4 default · ~6.7 req/s per host "
+                 "(--rate 0.15) + burst/jitter + 429/503 backoff · "
+                 "budgets --max-requests/--max-time/--max-tokens")
     sched = report.get("scheduler") or {}
     lines.append(f"  scheduler {sched.get('jobs', 0)} job(s), daemon "
                  f"{'running' if (sched.get('daemon') or {}).get('running') else 'stopped'}"

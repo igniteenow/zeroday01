@@ -263,6 +263,31 @@ def to_markdown(findings: list[Finding], info: dict, target: str) -> str:
             f"{g.get('modules', 0)} modules). "
             "Query it with `zeroday coverage <target>` / "
             "`zeroday graph <target>`; `--resume` skips covered pairs.\n")
+    if info.get("budget"):
+        b = info["budget"]
+        gov = b.get("governor") or {}
+        wrap = info.get("budget_wrap_up") or {}
+        lines.append(
+            "\n## Budget, noise governor, parallelism\n\n"
+            f"- Workers: **{b.get('workers', 1)}** bounded parallel "
+            "module workers (deterministic plan-order results)\n"
+            f"- Requests: **{b.get('requests_used', 0)}**"
+            + (f" / {b['max_requests']} max" if b.get("max_requests")
+               else " (no cap)") + "\n"
+            f"- Time: **{b.get('elapsed_s', 0)}s**"
+            + (f" / {b['max_time_s']}s max" if b.get("max_time_s")
+               else " (no cap)") + "\n"
+            f"- LLM tokens: **{b.get('tokens_used', 0)}**"
+            + (f" / {b['max_tokens']} max" if b.get("max_tokens")
+               else " (no cap)")
+            + f" ({b.get('token_calls', 0)} call(s))\n"
+            f"- Noise governor: **{gov.get('rate_per_sec')} req/s** per "
+            f"host, burst {gov.get('burst')}, jitter {gov.get('jitter')}, "
+            f"{gov.get('backoffs', 0)} 429/503 backoff(s) "
+            f"({gov.get('penalty_s', 0)}s penalty)\n"
+            + (f"- ⚠ **Budget wrap-up:** {wrap.get('kind')} exhausted "
+               f"({wrap.get('detail')}) — hunt stopped early; untested "
+               "surface is UNKNOWN, never safe.\n" if wrap else ""))
     lines.extend(_learning_lines(info))
     if info.get("tls"):
         lines.append("\n## TLS certificate\n\n- Subject: " + str(info["tls"].get("subject", "")))

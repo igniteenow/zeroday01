@@ -192,7 +192,11 @@ class BrokenAuthentication(AttackModule):
         findings: list[Finding] = []
         base = (ctx.target or ctx.client.base_url).rstrip("/")
         anon = HttpClient(base, rate_limit=ctx.client.rate_limit,
-                          timeout=ctx.client.timeout, verify_tls=ctx.client.verify_tls)
+                          timeout=ctx.client.timeout,
+                          verify_tls=ctx.client.verify_tls,
+                          scope=getattr(ctx.client, "scope", None),
+                          governor=getattr(ctx.client, "governor", None),
+                          budget=getattr(ctx.client, "budget", None))
         try:
             # ------------------------------------------------ weak password policy
             register_paths = _register_paths(ctx)

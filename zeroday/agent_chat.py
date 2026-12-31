@@ -89,6 +89,8 @@ Talk to me in plain words — I drive the whole engine from here:
                                       module pairs already covered
   report                              write JSON/MD/HTML reports
   schedule <url> every 2h · jobs      24/7 recurring watch
+  set budget max-requests 500         caps: max-time 10m, max-tokens
+                                      20000, workers 4, rate 10/s
   doctor · skills · modules · status  environment / library / state
   set target <url> · set source <dir> pin the session context
   stop                                cancel the running task
@@ -151,6 +153,7 @@ class AgentChatSession:
     last_file: str | None = None
     last_report: dict = field(default_factory=dict)
     last_findings: list = field(default_factory=list)   # redacted summaries
+    limits: dict = field(default_factory=dict)  # workers/rate/budgets
     history: list = field(default_factory=list)         # [{role, content}]
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
@@ -161,6 +164,7 @@ class AgentChatSession:
             "source_root": self.source_root, "last_file": self.last_file,
             "last_report": _redact_obj(self.last_report),
             "last_findings": _redact_obj(self.last_findings),
+            "limits": dict(self.limits or {}),
             "history": [{"role": h.get("role", "user"),
                          "content": redact(h.get("content", ""))[:4000]}
                         for h in self.history[-100:]],
@@ -175,6 +179,7 @@ class AgentChatSession:
         s.last_file = data.get("last_file") or None
         s.last_report = data.get("last_report") or {}
         s.last_findings = data.get("last_findings") or []
+        s.limits = data.get("limits") or {}
         s.history = data.get("history") or []
         s.created_at = float(data.get("created_at") or time.time())
         s.updated_at = float(data.get("updated_at") or time.time())
@@ -267,6 +272,32 @@ def is_loopback_target(target: str | None) -> bool:
     return host in ("localhost", "::1") or host.startswith("127.")
 
 
+def extract_limits(text: str) -> dict:
+    """workers/rate/budget settings from plain words, e.g.
+    'workers 4 max-requests 500 max-time 10m max-tokens 20000 rate 10/s'."""
+    low = (text or "").lower()
+    out: dict = {}
+    m = re.search(r"\bworkers?\s+(\d+)", low)
+    if m:
+        out["workers"] = max(1, int(m.group(1)))
+    m = re.search(r"\bmax[- ]requests?\s+(\d+)", low)
+    if m:
+        out["max_requests"] = int(m.group(1))
+    m = re.search(r"\bmax[- ]time\s+(\d+(?:\.\d+)?\s*[smh]?)", low)
+    if m:
+        out["max_time"] = m.group(1).replace(" ", "")
+    m = re.search(r"\bmax[- ]tokens?\s+(\d+)", low)
+    if m:
+        out["max_tokens"] = int(m.group(1))
+    m = re.search(r"\brate\s+(\d+(?:\.\d+)?(?:/s|rps)?|off)", low)
+    if m:
+        out["rate"] = m.group(1)
+    m = re.search(r"\bburst\s+(\d+)", low)
+    if m:
+        out["burst"] = int(m.group(1))
+    return out
+
+
 @dataclass
 class Intent:
     name: str
@@ -352,6 +383,13 @@ def parse_intent(text: str, session: AgentChatSession | None = None) -> Intent:
         path = extract_path(body) or _clean_token(m.group(1).split()[0])
         return Intent("set_source", {"path": path})
 
+    # set budget/limits/workers/rate (phase 6, chat-settable caps).
+    if re.match(r"(set\s+)?(budget|limits?|workers?|rate)\b", blow) \
+            and extract_limits(body):
+        return Intent("set_limits", {"limits": extract_limits(body)})
+    if low in ("budget", "limits", "show budget", "show limits"):
+        return Intent("set_limits", {"limits": {}})
+
     # retest / schedule retest (phase 5 regression watch). Before the
     # generic schedule/hunt parsing: "schedule retest every 24h" is not
     # a hunt schedule, and bare "retest" replays all confirmed findings.
@@ -389,7 +427,8 @@ def parse_intent(text: str, session: AgentChatSession | None = None) -> Intent:
     url = extract_url(body)
     # hunt / scan — explicit verb anywhere, or a bare URL/host message.
     if url and re.search(r"\b(hunt|hunting|scan|pentest)\b", blow):
-        return Intent("hunt", {"target": url})
+        return Intent("hunt", {"target": url,
+                               "limits": extract_limits(body)})
     if url and _clean_token(raw) == url:
         return Intent("hunt", {"target": url})
     if re.search(r"\b(hunt|hunting|scan|pentest)\b", blow) and \
@@ -812,6 +851,14 @@ class AgentChat:
                 return {"text": render_graph(summary), "graph": summary}
             finally:
                 graph.close()
+        if name == "set_limits":
+            limits = args.get("limits") or {}
+            if limits:
+                self.session.limits = {**(self.session.limits or {}),
+                                       **limits}
+                self._apply_limits()
+            return {"limits": dict(self.session.limits or {}),
+                    "text": self._limits_text()}
         if name == "hunt":
             return self._tool_hunt(args, on_event)
         if name == "set_target":
@@ -980,11 +1027,97 @@ class AgentChat:
             out["error"] = result.error
         return out
 
+    def _limits_text(self) -> str:
+        limits = self.session.limits or {}
+        if not limits:
+            return ("No caps set — defaults: **workers 4**, rate "
+                    "0.15s (~6.7 req/s), no request/time/token budget. "
+                    "Say **set budget max-requests 500 max-time 10m "
+                    "workers 4 rate 10/s** to cap a hunt.")
+        parts = []
+        if limits.get("workers"):
+            parts.append(f"workers {limits['workers']}")
+        if limits.get("rate"):
+            parts.append(f"rate {limits['rate']}")
+        if limits.get("burst"):
+            parts.append(f"burst {limits['burst']}")
+        if limits.get("max_requests"):
+            parts.append(f"max-requests {limits['max_requests']}")
+        if limits.get("max_time"):
+            parts.append(f"max-time {limits['max_time']}")
+        if limits.get("max_tokens"):
+            parts.append(f"max-tokens {limits['max_tokens']}")
+        return "Hunt caps: **" + " · ".join(parts) + "** (apply to the next hunt; budget wrap-up still writes a report)."
+
+    def _limits_kwargs(self) -> dict:
+        """Session limits -> PentestAgent kwargs."""
+        from .governor import parse_duration, parse_rate
+        limits = self.session.limits or {}
+        kwargs: dict = {}
+        if limits.get("workers"):
+            kwargs["workers"] = int(limits["workers"])
+        if limits.get("max_requests"):
+            kwargs["max_requests"] = int(limits["max_requests"])
+        if limits.get("max_time"):
+            kwargs["max_time"] = parse_duration(limits["max_time"])
+        if limits.get("max_tokens"):
+            kwargs["max_tokens"] = int(limits["max_tokens"])
+        if limits.get("burst"):
+            kwargs["burst"] = int(limits["burst"])
+        if limits.get("rate") is not None:
+            spacing, rps = parse_rate(limits["rate"])
+            kwargs["rate_rps"] = rps
+            kwargs["rate_limit"] = (spacing if spacing is not None
+                                    else (1.0 / rps if rps else 0.0))
+        return kwargs
+
+    def _apply_limits(self) -> None:
+        """Push session limits into future hunts and any live agent."""
+        kwargs = self._limits_kwargs()
+        self._agent_kwargs.update(kwargs)
+        agent = self._agent
+        if agent is None:
+            return
+        from .governor import Budget, NoiseGovernor
+        if "workers" in kwargs:
+            agent.workers = kwargs["workers"]
+        budget = Budget(max_requests=kwargs.get("max_requests"),
+                        max_time=kwargs.get("max_time"),
+                        max_tokens=kwargs.get("max_tokens"),
+                        on_event=getattr(agent, "_governor_event", None))
+        rate = kwargs.get("rate_rps")
+        if rate is None and "rate_limit" not in kwargs:
+            rate = getattr(getattr(agent, "governor", None), "rate", None)
+        elif kwargs.get("rate_limit"):
+            rate = 1.0 / kwargs["rate_limit"] \
+                if kwargs.get("rate_rps") is None else rate
+        governor = NoiseGovernor(
+            rate, burst=kwargs.get("burst"),
+            on_event=getattr(agent, "_governor_event", None))
+        agent.budget = budget
+        agent.governor = governor
+        if "rate_limit" in kwargs:
+            agent.rate_limit = kwargs["rate_limit"]
+            agent.client.rate_limit = kwargs["rate_limit"]
+        agent.client.budget = budget
+        agent.client.governor = governor
+        if getattr(agent, "raw", None) is not None:
+            agent.raw.budget = budget
+        llm = getattr(agent, "llm", None) or self.llm
+        if llm is not None:
+            setter = getattr(llm, "set_budget", None)
+            if callable(setter):
+                setter(budget)
+
     def _tool_hunt(self, args: dict, on_event) -> dict:
         target = args.get("target") or self.session.target
         if not target:
             return {"error": "hunt requires a target URL"}
         self.session.target = target
+        if args.get("limits"):
+            self.session.limits = {**(self.session.limits or {}),
+                                   **args["limits"]}
+        self._apply_limits()
         if args.get("resume"):
             # Resume: skip endpoint+module pairs the dual graph already
             # covers (existing agent flips the flag; a fresh one is
@@ -1002,6 +1135,8 @@ class AgentChat:
         paths = (result or {}).get("paths") or {}
         self.session.last_report = paths
         return {"target": target, "findings": rows,
+                "budget": (agent.info.get("budget")
+                           if hasattr(agent, "info") else None),
                 "count": len(rows),
                 "confirmed": sum(1 for r in rows
                                  if r.get("confidence") == "confirmed"),
@@ -1091,6 +1226,9 @@ class AgentChat:
                                "description": "e.g. 'every 2h'"}},
                     ["target", "every"]),
             _schema("jobs", "List scheduled hunt jobs.", {}),
+            _schema("set_limits", "Set hunt caps: workers, rate, "
+                    "max_requests, max_time, max_tokens, burst.",
+                    {"limits": {"type": "object"}}),
             _schema("retest", "Replay ALL confirmed findings from the "
                     "last/session report; verdicts still-vulnerable / "
                     "fixed / changed / error with persisted lifecycle "
@@ -1350,7 +1488,12 @@ class AgentChat:
                 f"**source:** {self.session.source_root or '—'} · "
                 f"**brain:** {brain} · **findings:** "
                 f"{len(self._findings_summary())} · **jobs:** {len(jobs)} · "
-                f"**session:** {self.session.id}", intent="status")
+                f"**session:** {self.session.id} · "
+                f"**caps:** {self.session.limits or 'defaults'}",
+                intent="status")
+        if name == "set_limits":
+            r = self._execute_tool("set_limits", args, on_event)
+            return AgentChatResult(r.get("text", ""), intent=name, data=r)
         if name == "set_target":
             r = self._execute_tool("set_target", args, on_event)
             return AgentChatResult(f"Target pinned: **{r.get('target')}**. "
@@ -1380,7 +1523,8 @@ class AgentChat:
             self._step(on_event, f"Hunt {target}", "running")
             r = self._execute_tool(
                 "hunt", {"target": target,
-                         "resume": bool(args.get("resume"))}, on_event)
+                         "resume": bool(args.get("resume")),
+                         "limits": args.get("limits") or {}}, on_event)
             if r.get("error"):
                 return AgentChatResult(f"⚠ {r['error']}", intent="hunt",
                                        ok=False, data=r)

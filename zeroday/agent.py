@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 from dataclasses import asdict
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
@@ -117,6 +118,15 @@ class PentestAgent:
         graph_db: str | None = None,
         enable_graph: bool = True,
         resume: bool = False,
+        workers: int = 4,
+        rate_rps: float | None = None,
+        burst: int | None = None,
+        jitter: float = 0.05,
+        max_requests: int | None = None,
+        max_time: float | None = None,
+        max_tokens: int | None = None,
+        budget=None,
+        governor=None,
     ) -> None:
         self.target = target
         self.rate_limit = rate_limit
@@ -127,8 +137,41 @@ class PentestAgent:
         # Optional UI event hook: called as on_event(phase_key, label) from
         # _phase so a TUI can render real engine progress (deck activity tree).
         self.on_event = on_event
-        self.client = HttpClient(target, rate_limit=rate_limit, timeout=timeout, verify_tls=verify_tls)
-        self.raw = RawHTTP(target, timeout=timeout, verify_tls=verify_tls)
+        self._emit_lock = threading.Lock()
+        # Phase 6: bounded parallelism + noise governor + budgets.
+        # workers=1 is the classic serial hunt; default 4 overlaps module
+        # latency while the SHARED governor caps total req/s per host, so
+        # parallelism never multiplies noise. rate_rps overrides the
+        # legacy rate_limit spacing (0.15s -> ~6.7 req/s).
+        self.workers = max(1, int(workers or 1))
+        from .governor import Budget, NoiseGovernor
+        if governor is None:
+            rate = rate_rps if rate_rps is not None else (
+                1.0 / rate_limit if rate_limit and rate_limit > 0 else None)
+            governor = NoiseGovernor(rate, burst=burst, jitter=jitter,
+                                     on_event=self._governor_event)
+        self.governor = governor
+        if budget is None:
+            budget = Budget(max_requests=max_requests, max_time=max_time,
+                            max_tokens=max_tokens,
+                            on_event=self._governor_event)
+        elif getattr(budget, "on_event", None) is None:
+            budget.on_event = self._governor_event
+        self.budget = budget
+        self.client = HttpClient(target, rate_limit=rate_limit,
+                                 timeout=timeout, verify_tls=verify_tls,
+                                 governor=governor, budget=budget)
+        self.raw = RawHTTP(target, timeout=timeout, verify_tls=verify_tls,
+                           budget=budget)
+        if llm is not None:
+            setter = getattr(llm, "set_budget", None)
+            if callable(setter):
+                setter(budget)
+            else:
+                try:
+                    llm.budget = budget
+                except Exception:
+                    pass
         self.max_depth = max_depth
         self.out_dir = out_dir
         self.llm = llm
@@ -267,6 +310,43 @@ class PentestAgent:
                             + (f" · {label}" if label else ""),
                     "pct": cov["pct"]})
 
+    def _governor_event(self, event: dict) -> None:
+        self._emit(event)
+
+    def _budget_snapshot(self) -> dict:
+        budget = getattr(self, "budget", None)
+        snap = budget.snapshot() if budget is not None else {}
+        governor = getattr(self, "governor", None)
+        if governor is not None:
+            snap["governor"] = governor.snapshot()
+        snap["workers"] = getattr(self, "workers", 1)
+        return snap
+
+    def _raise_if_budget_exhausted(self) -> None:
+        """Between phases: a spent request/time budget stops the hunt
+        (wrap-up report), instead of starting another wave. Token
+        exhaustion alone does not stop a hunt — the LLM degrades to
+        deterministic mode and the engine keeps working."""
+        budget = getattr(self, "budget", None)
+        if budget is None:
+            return
+        from .governor import BudgetExceeded
+        if budget.max_requests is not None \
+                and budget.requests >= budget.max_requests:
+            raise BudgetExceeded(
+                "requests",
+                f"{budget.requests} >= {budget.max_requests} requests")
+        budget.check_time()
+
+    def _emit_budget(self, label: str = "") -> None:
+        budget = getattr(self, "budget", None)
+        if budget is None:
+            return
+        self._emit({"type": "budget",
+                    "text": "💰 " + budget.usage_line()
+                            + (f" · {label}" if label else ""),
+                    "usage": budget.snapshot()})
+
     # ------------------------------------------------------------------ run
 
     def run(self) -> dict:
@@ -279,45 +359,72 @@ class PentestAgent:
         """
         import time as _time
         _started = _time.time()
-        self.recon_phase()
-        # Senior-hacker order: before attacking, research what this stack is
-        # already known to suffer from (fingerprint CVEs). Research is
-        # fail-closed — offline degrades to a note, never a failed run.
-        self._stack_sig = stack_signature(self.info, self.target)
-        self.research_phase()
-        self.enumerate_phase()
-        plan = self.plan_phase()
-        self.attack_phase(plan)
+        from .governor import BudgetExceeded
+        governor = getattr(self, 'governor', None)
+        if governor is not None:
+            self._emit({'type': 'governor', 'text': '🐌 ' + governor.describe()
+                        + f" · workers {getattr(self, 'workers', 1)}"})
+        self._emit_budget('hunt start')
+        try:
+            self.recon_phase()
+            # Senior-hacker order: before attacking, research what this stack is
+            # already known to suffer from (fingerprint CVEs). Research is
+            # fail-closed — offline degrades to a note, never a failed run.
+            self._stack_sig = stack_signature(self.info, self.target)
+            self.research_phase()
+            self.enumerate_phase()
+            plan = self.plan_phase()
+            self.attack_phase(plan)
+            self._raise_if_budget_exhausted()
 
-        # Iterative loop: turn what wave 1 found into targeted follow-ups and
-        # re-attack, until a wave adds no new findings or the budget is spent.
-        for wave in range(2, self.max_waves + 1):
-            before = len(self.findings)
-            self._phase("pivot", f"Pivot: wave {wave} — targeted follow-ups from findings")
-            self.pivot_phase()
-            if len(self.findings) == before:
-                print(f"    [pivot] wave {wave}: no new findings — converged")
-                break
+            # Iterative loop: turn what wave 1 found into targeted follow-ups and
+            # re-attack, until a wave adds no new findings or the budget is spent.
+            for wave in range(2, self.max_waves + 1):
+                before = len(self.findings)
+                self._phase("pivot", f"Pivot: wave {wave} — targeted follow-ups from findings")
+                self.pivot_phase()
+                if len(self.findings) == before:
+                    print(f"    [pivot] wave {wave}: no new findings — converged")
+                    break
 
-        # Never assume safe: when waves confirm nothing, research deeper
-        # instead of writing a clean bill. Also research uncharted techniques
-        # for confirmed findings before chaining them.
-        self.post_research_phase()
+            # Never assume safe: when waves confirm nothing, research deeper
+            # instead of writing a clean bill. Also research uncharted techniques
+            # for confirmed findings before chaining them.
+            self._raise_if_budget_exhausted()
+            self.post_research_phase()
 
-        # Exploit chaining: take confirmed findings one authorized step further
-        # (bounded impact proofs), then compose multi-bug chains — the tiny
-        # bugs that, together, make the big one.
-        self.chain_phase()
+            # Exploit chaining: take confirmed findings one authorized step further
+            # (bounded impact proofs), then compose multi-bug chains — the tiny
+            # bugs that, together, make the big one.
+            self._raise_if_budget_exhausted()
+            self.chain_phase()
+            self._raise_if_budget_exhausted()
 
-        # Exploitation: escalate every confirmed finding to demonstrated
-        # impact — dump the schema behind the SQLi, execute code behind the
-        # SSTI, prove the session theft behind the XSS. A scanner reports the
-        # door is unlocked; a pentester walks through it.
-        self.exploit_phase()
+            # Exploitation: escalate every confirmed finding to demonstrated
+            # impact — dump the schema behind the SQLi, execute code behind the
+            # SSTI, prove the session theft behind the XSS. A scanner reports the
+            # door is unlocked; a pentester walks through it.
+            self.exploit_phase()
 
+        except BudgetExceeded as e:
+            # Graceful wrap-up: stop dispatching, keep every finding so
+            # far, and still produce the full report (budget section
+            # shows exactly what was spent and what was cut short).
+            self.info['budget_wrap_up'] = {
+                'kind': e.kind, 'detail': e.detail,
+                'note': 'hunt stopped early: budget exhausted; '
+                        'untested surface is UNKNOWN, never safe'}
+            print(f"    [budget] {e} — wrapping up with findings so far")
+            self._emit({'type': 'budget',
+                        'text': f"⛔ {e} — wrapping up, report next"})
         self.info["duration_s"] = round(_time.time() - _started, 1)
-        self.info["requests_made"] = len(getattr(self.client, "transcript", []) or [])
+        _budget = getattr(self, "budget", None)
+        self.info["requests_made"] = (
+            _budget.requests if _budget is not None and _budget.requests
+            else len(getattr(self.client, "transcript", []) or []))
         self.info["target"] = self.target
+        self.info['budget'] = self._budget_snapshot()
+        self._emit_budget('hunt end')
         return self.finalize()
 
     # ------------------------------------------------------------ phases
@@ -605,15 +712,8 @@ class PentestAgent:
             # Fresh session per worker — but seeded with the parent's cookie
             # jar: recon-phase auth must survive into workers, while worker
             # side effects stay isolated.
-            client = HttpClient(self.target, rate_limit=self.rate_limit,
-                                timeout=self.timeout, verify_tls=self.verify_tls,
-                                scope=self.scope)
-            try:
-                import copy as _copy
-                client.session.cookies.update(_copy.deepcopy(
-                    self.client.session.cookies))
-            except Exception:
-                pass
+            # Clone: shared governor/budget/scope, cookies carried over.
+            client = self.client.clone()
             return AttackContext(
                 client=client,
                 surface=self.info.get("surface", []),
@@ -738,9 +838,11 @@ class PentestAgent:
         result = self._finalize()
         from .livefeed import tally_text
         cov = self._graph_coverage()
+        budget = getattr(self, "budget", None)
         self._emit({"type": "tally",
                     "text": tally_text(self.findings) +
                             (f" · coverage {cov['pct']}%" if cov else "") +
+                            (f" · {budget.usage_line()}" if budget else "") +
                             f" · reports in {self.out_dir}/"})
         return result
 
@@ -828,12 +930,16 @@ class PentestAgent:
         class TargetDown(Exception):
             pass
 
+        from .governor import BudgetExceeded
         state = {"calls": 0, "misses": 0}
         collected: list[Finding] = []  # survives a TargetDown abort
+        results_by_name: dict[str, list[Finding]] = {}
         total = len(names)
         started: dict[str, float] = {}
         transcript_at: dict[str, int] = {}
+        budget_stopped: list = []
         import time as _t
+        _wave_started = _t.monotonic()
 
         def on_module_start(name: str) -> None:
             started[name] = _t.monotonic()
@@ -844,7 +950,41 @@ class PentestAgent:
                         "index": idx, "total": total,
                         "detail": f"{label} vs {self.target}"})
 
-        def on_module(name: str, findings: list[Finding]) -> None:
+        def on_module(name: str, findings: list[Finding],
+                      worker_ctx=None) -> None:
+            """Completion handling — always on the main thread, even in
+            parallel mode, so findings/graph/feed/ledger stay race-free.
+            Worker transcript merges into the main transcript first so
+            evidence binding sees the wire records."""
+            worker_client = getattr(worker_ctx, "client", None) \
+                if worker_ctx is not None else None
+            if worker_client is not None and worker_client is not self.client:
+                main_transcript = getattr(self.client, "transcript", None)
+                if main_transcript is not None:
+                    main_transcript.extend(
+                        getattr(worker_client, "transcript", []) or [])
+                main_hits = getattr(self.client, "deception_hits", None)
+                if main_hits is not None:
+                    main_hits.extend(
+                        getattr(worker_client, "deception_hits", []) or [])
+                # Merge worker info/session discoveries back (best effort;
+                # parallel order is nondeterministic, so nothing may
+                # depend on another module's side effects).
+                for key, value in (getattr(worker_ctx, "info", None)
+                                   or {}).items():
+                    if self.info.get(key) is not value:
+                        self.info[key] = value
+                wsession = getattr(worker_ctx, "session", None)
+                if wsession is not None and getattr(self, "session", None) \
+                        is not None and getattr(wsession, "authenticated",
+                                                False) \
+                        and not getattr(self.session, "authenticated",
+                                        False):
+                    for attr in ("jwt", "email", "username",
+                                 "authenticated", "register_url",
+                                 "login_url"):
+                        setattr(self.session, attr,
+                                getattr(wsession, attr, None))
             dur = _t.monotonic() - started.pop(name, _t.monotonic())
             idx = names.index(name) + 1 if name in names else None
             self._found(findings)
@@ -857,6 +997,7 @@ class PentestAgent:
                                    else "no findings — not proof of safety")})
             n = len(findings)
             collected.extend(findings)
+            results_by_name.setdefault(name, []).extend(findings)
             rec = self._module_ledger.setdefault(name, {"runs": 0, "findings": 0})
             rec["runs"] += 1
             rec["findings"] += n
@@ -880,8 +1021,13 @@ class PentestAgent:
             _universe = endpoint_paths(getattr(_mctx, "endpoints", None),
                                        getattr(_mctx, "surface", None)) \
                 or paths
-            _records = (getattr(self.client, "transcript", []) or [])[
-                transcript_at.get(name, 0):]
+            _worker_records = (getattr(worker_client, "transcript", [])
+                               or []) if worker_client is not None else []
+            if _worker_records:
+                _records = _worker_records
+            else:
+                _records = (getattr(self.client, "transcript", []) or [])[
+                    transcript_at.get(name, 0):]
             _requested = {normalize_path(getattr(r, "url", ""))
                           for r in _records}
             _mpaths = [p for p in _universe if p in _requested]
@@ -904,10 +1050,13 @@ class PentestAgent:
                     detail={"module": _name, "findings": len(_findings)},
                     dedupe_key=f"intent:{self.hunt_id}:{_name}")
             self._graph_write(_coverage)
-            # Liveness guard: if the target died (we may have killed it — some
-            # probes crash fragile apps), stop instead of timing out for ages.
             state["calls"] += 1
-            if state["calls"] % 5 == 0:
+            if state["calls"] % 10 == 0:
+                self._emit_budget(f"after {state['calls']} module(s)")
+            # Liveness guard (serial only; parallel waves surface a dead
+            # target as module errors): if the target died, stop instead
+            # of timing out for ages.
+            if getattr(self, "workers", 1) <= 1 and state["calls"] % 5 == 0:
                 alive = self.client.get(self.target) is not None
                 state["misses"] = 0 if alive else state["misses"] + 1
                 if state["misses"] >= 2:
@@ -915,43 +1064,144 @@ class PentestAgent:
                           f"{name}; findings so far stand")
                     raise TargetDown()
 
-        result: list[Finding] = []
+        def _skip_resume(name: str) -> None:
+            rec = self._module_ledger.setdefault(
+                name, {"runs": 0, "findings": 0})
+            rec["skipped_resume"] = rec.get("skipped_resume", 0) + 1
+            self._emit({"type": "module", "name": name,
+                        "state": "skipped",
+                        "index": names.index(name) + 1,
+                        "total": total,
+                        "detail": "resume: endpoint+module pairs "
+                                  "already covered in graph"})
+            print(f"    [{label}] {name}: skipped (resume — "
+                  "already covered)")
+
+        runnable = []
+        for name in names:
+            if name in skipped_resume:
+                _skip_resume(name)
+            else:
+                runnable.append(name)
+
+        workers = max(1, int(getattr(self, "workers", 1) or 1))
+        # Timing/browser/raw-socket modules are serialized even in
+        # parallel mode: their proof depends on undisturbed timing or a
+        # single browser/socket, and parallel noise would corrupt it.
+        _SERIAL_ONLY = {"race_condition", "smuggling", "dom_xss",
+                        "client_secrets", "client_redirect",
+                        "browser_finishers"}
+        parallel_names = [n for n in runnable if n not in _SERIAL_ONLY]
+        serial_names = [n for n in runnable if n in _SERIAL_ONLY]
+        use_parallel = workers > 1 and ctx is not None \
+            and len(parallel_names) > 1
+
+        def _worker_ctx(name: str):
+            """Isolated ctx per worker: cloned client (shared governor/
+            budget/scope), copied info/session. Findings, graph and feed
+            are merged back on the main thread in on_module."""
+            import copy as _copy
+            from dataclasses import replace as _dc_replace
+            base = ctx_by_module.get(name) or ctx
+            client = self.client.clone() \
+                if hasattr(self.client, "clone") else base.client
+            session = _copy.copy(base.session) if base.session else None
+            if session is not None:
+                session.client = client
+            return _dc_replace(base, client=client,
+                               info=dict(base.info or {}),
+                               session=session)
+
+        def _run_one(name: str):
+            on_module_start(name)
+            wctx = _worker_ctx(name)
+            captured: list[Finding] = []
+            try:
+                engine.run(wctx, names=[name],
+                           on_module=lambda n, f: captured.extend(f))
+            except BudgetExceeded as e:
+                return name, captured, wctx, e
+            return name, captured, wctx, None
+
         try:
-            for name in names:
-                mctx = ctx_by_module.get(name)
-                if name in skipped_resume:
-                    # Resume: every endpoint+module pair already covered.
-                    rec = self._module_ledger.setdefault(
-                        name, {"runs": 0, "findings": 0})
-                    rec["skipped_resume"] = rec.get("skipped_resume", 0) + 1
-                    idx = names.index(name) + 1
-                    self._emit({"type": "module", "name": name,
-                                "state": "skipped", "index": idx,
-                                "total": total,
-                                "detail": "resume: endpoint+module pairs "
-                                          "already covered in graph"})
-                    print(f"    [{label}] {name}: skipped (resume — "
-                          "already covered)")
-                    continue
-                result.extend(engine.run(
-                    mctx, names=[name], on_module=on_module,
-                    on_module_start=on_module_start))
+            if use_parallel:
+                from concurrent.futures import (ThreadPoolExecutor,
+                                                as_completed)
+                self._emit({"type": "decision",
+                            "text": f"parallel wave: {len(parallel_names)} "
+                                    f"module(s) on {workers} worker(s), "
+                                    f"{len(serial_names)} serialized "
+                                    "(timing/browser/raw)"})
+                with ThreadPoolExecutor(max_workers=workers,
+                                        thread_name_prefix="zeroday") as pool:
+                    futures = {pool.submit(_run_one, name): name
+                               for name in parallel_names}
+                    for future in as_completed(futures):
+                        name, findings, wctx, exc = future.result()
+                        on_module(name, findings, worker_ctx=wctx)
+                        if exc is not None:
+                            budget_stopped.append(exc)
+                # Serialized modules after the parallel batch, unless the
+                # budget already stopped the wave.
+                if not budget_stopped:
+                    for name in serial_names:
+                        _n, findings, wctx, exc = _run_one(name)
+                        on_module(name, findings, worker_ctx=wctx)
+                        if exc is not None:
+                            budget_stopped.append(exc)
+                            break
+            else:
+                for name in runnable:
+                    mctx = ctx_by_module.get(name)
+                    try:
+                        engine.run(mctx, names=[name],
+                                   on_module=on_module,
+                                   on_module_start=on_module_start)
+                    except BudgetExceeded as e:
+                        budget_stopped.append(e)
+                        break
         except TargetDown:
             # Findings streamed through on_module stand.
-            result = list(collected)
+            pass
+
+        # Deterministic result ordering: plan order, regardless of which
+        # worker finished first. Dedupe in finalize then also sees a
+        # stable order (first-wins ties are reproducible).
+        result: list[Finding] = []
+        for name in names:
+            result.extend(results_by_name.get(name, []))
 
         # Coverage frontier / retry-once: a module that errored gets exactly one
         # immediate retry. A recovery keeps its real findings; a permanent failure
         # stays OUT of the finding list and is recorded as a stalled cell instead.
+        # Skipped entirely when the budget stopped the wave.
         retried: list[str] = []
-        for name in list(engine.errors):
-            retried.append(name)
-            self._decide(f"module {name} errored — retrying once before "
-                         "marking it UNKNOWN")
-            on_module_start(name)
-            again = engine.run_module(name, ctx_by_module.get(name) or ctx)
-            result.extend(again)
-            on_module(name, again)
+        if not budget_stopped:
+            for name in sorted(engine.errors,
+                               key=lambda n: names.index(n)
+                               if n in names else len(names)):
+                retried.append(name)
+                self._decide(f"module {name} errored — retrying once before "
+                             "marking it UNKNOWN")
+                try:
+                    if use_parallel:
+                        _n, again, wctx, exc = _run_one(name)
+                        on_module(name, again, worker_ctx=wctx)
+                        if exc is not None:
+                            budget_stopped.append(exc)
+                            break
+                    else:
+                        on_module_start(name)
+                        again = engine.run_module(
+                            name, ctx_by_module.get(name) or ctx)
+                        on_module(name, again)
+                except BudgetExceeded as e:
+                    budget_stopped.append(e)
+                    break
+            # Retry findings join in plan order too.
+            result = []
+            for name in names:
+                result.extend(results_by_name.get(name, []))
 
         for name in names:
             rec = self._module_ledger.setdefault(name, {"runs": 0, "findings": 0})
@@ -960,8 +1210,27 @@ class PentestAgent:
             rec["retried"] = name in retried
             if name in engine.errors:
                 rec["error"] = engine.errors[name]
+        wave_info = {"label": label, "workers": workers if use_parallel else 1,
+                     "modules": len(runnable),
+                     "serialized": serial_names if use_parallel else [],
+                     "wall_s": round(_t.monotonic() - _wave_started, 2),
+                     "budget_stopped": bool(budget_stopped)}
+        try:
+            self.info.setdefault("parallel_waves", []).append(wave_info)
+        except Exception:
+            pass
+        if budget_stopped:
+            exc = budget_stopped[0]
+            self.info["budget_wrap_up"] = {
+                "kind": exc.kind, "detail": exc.detail,
+                "note": "attack wave stopped early: budget exhausted; "
+                        "untested surface is UNKNOWN, never safe"}
+            print(f"    [budget] {exc} — wave stopped, "
+                  f"{len(result)} finding(s) stand")
+            self._emit_budget("wave stopped")
         self._emit_coverage(f"after {label} wave")
         return result
+
 
     def run_modules(
         self,
@@ -1154,6 +1423,11 @@ class PentestAgent:
             except Exception:
                 pass
         self.info["coverage"] = self.coverage_ledger()
+        # Budget + governor + parallelism snapshot for the report.
+        try:
+            self.info["budget"] = self._budget_snapshot()
+        except Exception:
+            pass
         # Dual graph summary for the report: hunt id, graph path, and
         # computed endpoint×module coverage (never credentials/evidence).
         if self.graph is not None:
@@ -1381,6 +1655,15 @@ class PentestAgent:
                     checked += 1
                     downgraded += 1
                     continue
+            budget = getattr(self, "budget", None)
+            if budget is not None:
+                try:
+                    budget.consume_request()
+                except Exception:
+                    break  # budget spent: keep findings as-is, wrap up
+                governor = getattr(self, "governor", None)
+                if governor is not None and self.rate_limit:
+                    governor.acquire(ev.url)
             try:
                 headers = dict(ev.request_headers or {})
                 if ev.request_body and not any(k.lower() == "content-type" for k in headers):
@@ -1428,20 +1711,25 @@ class PentestAgent:
 
     def _emit(self, event: dict) -> None:
         """Fine-grained live event -> UI (dict protocol; legacy (key,label)
-        callbacks still work for phase events). Never breaks a hunt."""
+        callbacks still work for phase events). Never breaks a hunt.
+        Thread-safe: parallel workers emit module-start events."""
         cb = getattr(self, "on_event", None)
         if cb is None:
             return
-        try:
-            cb(event)
-        except TypeError:
+        lock = getattr(self, "_emit_lock", None)
+        if lock is None:
+            lock = self._emit_lock = threading.Lock()
+        with lock:
             try:
-                cb(event.get("key", event.get("type", "step")),
-                   event.get("label") or event.get("name") or "")
+                cb(event)
+            except TypeError:
+                try:
+                    cb(event.get("key", event.get("type", "step")),
+                       event.get("label") or event.get("name") or "")
+                except Exception:
+                    pass
             except Exception:
                 pass
-        except Exception:
-            pass
 
     def _step_ev(self, name, state, detail="", **kw):
         self._emit({"type": "step", "name": name, "state": state,

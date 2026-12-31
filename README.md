@@ -437,6 +437,46 @@ zeroday daemon start        # retests on the clock, reports in ./reports/schedul
 # In the chat box:  ❯ schedule retest every 24h     ❯ jobs
 ```
 
+### Step 14 — Speed, noise, and budgets (workers + governor + caps)
+
+Hunts run **4 attack-module workers in parallel** by default. That does
+*not* mean 4× the noise: every worker shares one **noise governor** — a
+per-host rate limit (default `--rate 0.15`, i.e. ~6.7 requests/sec, with
+a small burst allowance and jitter so probes don't march in lockstep).
+If the target answers **429/503**, the governor backs that host off
+exponentially and honours `Retry-After`. Timing/browser/raw-socket
+modules (race, smuggling, DOM XSS) are always serialized — their proof
+depends on undisturbed timing. Results are assembled in plan order, so
+parallel and serial hunts report the same findings in the same order.
+
+Cap a hunt with **budgets** — when one is hit, zeroday stops dispatching
+new work and wraps up with a full report showing exactly what was spent
+(untested surface is reported UNKNOWN, never safe):
+
+```bash
+# Faster/quieter, with hard caps (authorized targets only):
+zeroday http://127.0.0.1:5001 --workers 4 --rate 10/s --burst 5
+zeroday http://127.0.0.1:5001 --max-requests 500 --max-time 10m
+zeroday http://127.0.0.1:5001 --max-tokens 20000   # LLM cap; brain
+#                                                  # degrades to
+#                                                  # deterministic
+zeroday http://127.0.0.1:5001 --workers 1          # classic serial
+zeroday http://127.0.0.1:5001 --rate 0             # unlimited rate
+#                                                  # (your own demo)
+```
+
+`--rate` accepts seconds-between-requests (`0.15`, the old meaning) or
+requests/sec with a suffix (`10/s`). `--jitter 0` disables jitter.
+The live feed shows governor backoffs (`🐌 … backing off`) and budget
+usage (`💰 budget: requests … · time … · tokens …`), and every report
+has a "Budget, noise governor, parallelism" section. In the chat box:
+
+```text
+❯ set budget max-requests 500 max-time 10m workers 4 rate 10/s
+❯ budget
+❯ hunt http://127.0.0.1:5001 workers 2 max-requests 100
+```
+
 ### Approval prompts — why it sometimes asks yes/no
 
 Before running a shell command, creating a tool, or hunting a

@@ -14,6 +14,7 @@ run and in what order.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -104,6 +105,9 @@ class AttackEngine:
         self.errors: dict[str, str] = {}
         self.attempts: dict[str, int] = {}
         self.failed_attempts: dict[str, int] = {}
+        # Parallel workers (phase 6) share one engine; ledger dicts are
+        # mutated under this lock. Modules themselves are stateless.
+        self._lock = threading.Lock()
 
     @property
     def modules(self) -> dict[str, AttackModule]:
@@ -128,15 +132,25 @@ class AttackEngine:
         mod = get_module(name)
         if mod is None:
             return []
-        self.attempts[name] = self.attempts.get(name, 0) + 1
+        with self._lock:
+            self.attempts[name] = self.attempts.get(name, 0) + 1
         try:
             result = mod.run(ctx)
-        except Exception as e:  # a failing module must not abort the engagement
-            self.errors[name] = f"{type(e).__name__}: {e}"
-            self.failed_attempts[name] = self.failed_attempts.get(name, 0) + 1
+        except Exception as e:
+            # Budget exhaustion is not a module failure: propagate so the
+            # agent stops dispatching and wraps up with a report.
+            from .governor import BudgetExceeded
+            if isinstance(e, BudgetExceeded):
+                raise
+            # A failing module must not abort the engagement.
+            with self._lock:
+                self.errors[name] = f"{type(e).__name__}: {e}"
+                self.failed_attempts[name] = \
+                    self.failed_attempts.get(name, 0) + 1
             return []
         # A successful (re)run clears any prior transient error.
-        self.errors.pop(name, None)
+        with self._lock:
+            self.errors.pop(name, None)
         # Central validation gate: no module output reaches the feed,
         # tally, chains, or report uncalibrated.
         from .validation import calibrate_all

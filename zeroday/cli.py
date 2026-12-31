@@ -58,7 +58,29 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("target", nargs="?", type=_validate_target,
                    help="Target URL (web app, or AI endpoint base URL with --ai). Optional with --list-skills.")
     p.add_argument("--depth", type=int, default=1, help="Crawl depth for endpoint discovery (default 1).")
-    p.add_argument("--rate", type=float, default=0.15, help="Seconds between requests (default 0.15).")
+    p.add_argument("--rate", default="0.15",
+                   help="Noise governor rate: seconds between requests "
+                        "(legacy, default 0.15) or requests/sec with a "
+                        "suffix (e.g. 10/s). 0/off = unlimited.")
+    p.add_argument("--burst", type=int, default=None,
+                   help="Governor burst headroom in requests "
+                        "(default: ~1s of rate, capped 20).")
+    p.add_argument("--jitter", type=float, default=0.05,
+                   help="Governor jitter as a fraction of spacing "
+                        "(default 0.05; 0 = metronome).")
+    p.add_argument("--workers", type=int, default=4,
+                   help="Bounded parallel attack-module workers "
+                        "(default 4; 1 = classic serial hunt). The "
+                        "shared governor caps total req/s either way.")
+    p.add_argument("--max-requests", type=int, default=None,
+                   help="Budget: stop dispatching after N wire requests "
+                        "and wrap up with a report.")
+    p.add_argument("--max-time", default=None, metavar="DURATION",
+                   help="Budget: wall-clock cap (90, 90s, 10m, 1h); "
+                        "wrap up with a report when hit.")
+    p.add_argument("--max-tokens", type=int, default=None,
+                   help="Budget: LLM token cap; the brain degrades to "
+                        "deterministic mode when spent.")
     p.add_argument("--timeout", type=float, default=10.0, help="Per-request timeout (default 10s).")
     p.add_argument("--verify-tls", action="store_true", help="Verify TLS certificates (default: off, records self-signed).")
     p.add_argument("--out", "-o", default=".", help="Output directory for reports (default: cwd).")
@@ -910,8 +932,26 @@ def _main_impl(argv: list[str] | None = None) -> int:
         else:
             print(f"[*] loaded skill: {s.name}")
 
+    from .governor import parse_duration, parse_rate
+    try:
+        _spacing, _rps = parse_rate(args.rate)
+        _max_time = parse_duration(args.max_time)
+    except ValueError:
+        build_parser().error(
+            f"invalid --rate {args.rate!r} / --max-time {args.max_time!r} "
+            "(rate: 0.15 or 10/s; time: 90, 10m, 1h)")
     agent_kwargs = dict(
-        rate_limit=args.rate,
+        # rate_limit stays the spacing shadow of the governor rate so
+        # timing probes can still lift throttling by zeroing it.
+        rate_limit=(_spacing if _spacing is not None
+                    else (1.0 / _rps if _rps else 0.0)),
+        rate_rps=_rps,
+        burst=args.burst,
+        jitter=args.jitter,
+        workers=args.workers,
+        max_requests=args.max_requests,
+        max_time=_max_time,
+        max_tokens=args.max_tokens,
         timeout=args.timeout,
         verify_tls=args.verify_tls,
         max_depth=args.depth,
@@ -984,7 +1024,8 @@ def _main_impl(argv: list[str] | None = None) -> int:
     from .banner import engagement_brief, startup_banner
     brain = (f"{getattr(llm, 'model', 'llm')} · llm-augmented"
              if llm.enabled else "deterministic (no LLM)")
-    engine = (f"depth {args.depth} · rate {args.rate}s · waves {args.waves} · "
+    engine = (f"depth {args.depth} · rate {args.rate} · "
+              f"workers {args.workers} · waves {args.waves} · "
               f"exploitation {'off' if args.no_exploit else 'on'}")
     print(startup_banner(brain=brain, brain_on=bool(llm.enabled)))
     print(engagement_brief(args.target, brain=brain, engine=engine))

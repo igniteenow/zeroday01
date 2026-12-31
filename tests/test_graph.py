@@ -179,7 +179,10 @@ def _agent(tmp_path, monkeypatch, resume=False):
     agent = agent_mod.PentestAgent(
         TARGET, out_dir=str(tmp_path), use_toolchain=False,
         enable_browser=False, graph_db=str(tmp_path / "graph.db"),
-        resume=resume, auto_skill=False)
+        resume=resume, auto_skill=False,
+        # Dispatch-order assertions are serial semantics; parallel
+        # dispatch is covered in tests/test_parallel_budget.py.
+        workers=1)
     agent.info["endpoints"] = ["/a", "/b"]
     agent.info["surface"] = [{"method": "GET", "path": "/a", "params": ["q"]},
                              {"method": "GET", "path": "/b", "params": []}]

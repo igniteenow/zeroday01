@@ -121,13 +121,22 @@ def _chunked_end(raw: bytes, start: int) -> int:
 class RawHTTP:
     """Byte-exact transport used by the smuggling and race attack modules."""
 
-    def __init__(self, base_url: str, timeout: float = 8.0, verify_tls: bool = False) -> None:
+    def __init__(self, base_url: str, timeout: float = 8.0,
+                 verify_tls: bool = False, budget=None) -> None:
         split = urlsplit(base_url)
         self.host = split.hostname or ""
         self.port = split.port or (443 if split.scheme == "https" else 80)
         self.scheme = split.scheme
         self.timeout = timeout
         self.verify_tls = verify_tls
+        # Budget-counted (phase 6) but NOT governor-spaced: race/smuggling
+        # probes are meaningless if their sends are serialized by spacing.
+        # The modules themselves are serialized in parallel dispatch.
+        self.budget = budget
+
+    def _consume_budget(self) -> None:
+        if self.budget is not None:
+            self.budget.consume_request()
 
     def _connect(self) -> socket.socket:
         sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
@@ -147,6 +156,7 @@ class RawHTTP:
         socket closes or ``read_timeout`` elapses, which is required to observe a
         second (smuggled) response on the same connection.
         """
+        self._consume_budget()
         ex = RawExchange(request=request)
         sock = self._connect()
         try:
@@ -233,6 +243,7 @@ class RawConnection:
 
     def send(self, request: bytes) -> RawResponse | None:
         """Send one request and read exactly one response (CL- or chunked-aware)."""
+        self.raw._consume_budget()
         try:
             self.sock.sendall(request)
             data = self._read_until_headers()

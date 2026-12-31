@@ -4,11 +4,18 @@ Every request records the exact request/response into a transcript so that a
 finding can always point at the observed request and response that produced it.
 Redirects are NOT followed automatically: each hop is handled explicitly so the
 agent never silently leaves the authorized scope.
+
+Phase 6: the noise governor (per-host req/s + burst + jitter + 429/503
+backoff) and the hunt budget (max requests/time) are enforced here,
+centrally — every module, recon probe and worker clone passes through
+this one gate. Worker clones share the governor/budget objects, so
+parallelism can never multiply the noise ceiling.
 """
 
 from __future__ import annotations
 
 import json as _json
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -99,6 +106,8 @@ class HttpClient:
         timeout: float = 10.0,
         verify_tls: bool = False,
         scope: Any | None = None,
+        governor: Any | None = None,
+        budget: Any | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.rate_limit = rate_limit
@@ -122,15 +131,49 @@ class HttpClient:
         # retry with these headers appended (the "read error → fix → retry"
         # step of an authenticated multi-step flow).
         self._auth_headers: dict[str, str] = {}
+        # Noise governor + budget (phase 6). Default governor derives
+        # from the legacy spacing: rate_limit=0.15s -> ~6.7 req/s.
+        # rate_limit=0 disables throttling (timing probes rely on it).
+        if governor is None:
+            from .governor import NoiseGovernor
+            governor = NoiseGovernor(
+                1.0 / rate_limit if rate_limit and rate_limit > 0 else None)
+        self.governor = governor
+        self.budget = budget
+        self._lock = threading.Lock()
 
     def set_auth_headers(self, headers: dict[str, str]) -> None:
         """Attach authenticated-session headers for automatic 401/403 retry."""
         self._auth_headers = dict(headers or {})
 
-    def _throttle(self) -> None:
+    def _throttle(self, url: str = "") -> None:
+        """Governor gate. ``rate_limit == 0`` is the documented internal
+        bypass timing/race probes set on their own (worker) client."""
+        if not self.rate_limit:
+            return
+        if self.governor is not None:
+            self.governor.acquire(url or self.base_url)
+            return
         elapsed = time.monotonic() - self._last_request
         if elapsed < self.rate_limit:
             time.sleep(self.rate_limit - elapsed)
+
+    def clone(self) -> "HttpClient":
+        """Worker client: own session/transcript, SHARED governor,
+        budget and scope (parallelism never multiplies the ceiling),
+        cookies deep-copied so recon auth survives into workers."""
+        import copy as _copy
+        twin = HttpClient(self.base_url, rate_limit=self.rate_limit,
+                          timeout=self.timeout, verify_tls=self.verify_tls,
+                          scope=self.scope, governor=self.governor,
+                          budget=self.budget)
+        try:
+            twin.session.cookies.update(
+                _copy.deepcopy(self.session.cookies))
+        except Exception:
+            pass
+        twin._auth_headers = dict(self._auth_headers)
+        return twin
 
     def _record(
         self,
@@ -156,7 +199,8 @@ class HttpClient:
             rec.error = error
         if body:
             rec.request_body = body
-        self.transcript.append(rec)
+        with self._lock:
+            self.transcript.append(rec)
         return rec
 
     def _check_deception(self, method: str, url: str, rec: Record) -> None:
@@ -178,7 +222,8 @@ class HttpClient:
             return
         if score >= 40:
             hit = {"method": method, "url": url, "score": score, "reasons": reasons}
-            self.deception_hits.append(hit)
+            with self._lock:
+                self.deception_hits.append(hit)
             print(f"    [deception] suspicious response ({score}/100): "
                   f"{reasons[0] if reasons else ''} — {method} {url}")
 
@@ -218,7 +263,12 @@ class HttpClient:
                              error=f"scope egress refused: {reason}",
                              body=body_text)
                 return None
-        self._throttle()
+        if self.budget is not None:
+            # Raises BudgetExceeded when spent — the agent wraps up with
+            # a report instead of firing one more request.
+            self.budget.consume_request()
+        self._throttle(final_url)
+        self._last_request = time.monotonic()
         try:
             resp = self.session.request(
                 method,
@@ -237,6 +287,9 @@ class HttpClient:
                          body=body_text)
             return None
         self._record(method, final_url, merged, resp, body=body_text)
+        if self.governor is not None and resp is not None:
+            self.governor.note_response(final_url, resp.status_code,
+                                        dict(resp.headers or {}))
 
         # Stateful auth-retry (opt-in): if the first attempt was rejected, we
         # hold a session, and we did not already send its auth, retry once with
@@ -246,6 +299,9 @@ class HttpClient:
             already_authed = any(k.lower() in {kk.lower() for kk in merged} for k in auth)
             if (resp is not None and resp.status_code in (401, 403) and not already_authed):
                 merged2 = {**merged, **auth}
+                if self.budget is not None:
+                    self.budget.consume_request()
+                self._throttle(final_url)
                 try:
                     resp = self.session.request(
                         method,
@@ -264,6 +320,10 @@ class HttpClient:
                                  error=str(e), body=body_text)
                     return None
                 self._record(method, final_url, merged2, resp, body=body_text)
+                if self.governor is not None and resp is not None:
+                    self.governor.note_response(
+                        final_url, resp.status_code,
+                        dict(resp.headers or {}))
         return resp
 
     def authed_get(self, url: str, **kw: Any) -> requests.Response | None:
