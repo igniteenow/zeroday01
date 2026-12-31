@@ -501,6 +501,44 @@ def _run_retest(argv: list[str]) -> int:
     return report.exit_code
 
 
+def _run_export(argv: list[str]) -> int:
+    """`zeroday export <report.json> --format jira|github|csv [--out DIR]`
+
+    One issue-ready file per CONFIRMED finding plus an index; leads and
+    hardening observations are withheld (not vulnerabilities). Secrets
+    are redacted. Sends nothing anywhere — files only."""
+    import argparse as _ap
+    from .exports import FORMATS, export_report
+    from .replay import find_latest_report
+    ap = _ap.ArgumentParser(prog="zeroday export")
+    ap.add_argument("report", nargs="?",
+                    help="hunt report JSON (default: newest nearby)")
+    ap.add_argument("--format", required=True, choices=FORMATS,
+                    help="jira | github | csv")
+    ap.add_argument("--out", "-o", metavar="DIR",
+                    help="output directory (default "
+                         "exports/<report-stem>-<format>)")
+    args = ap.parse_args(argv)
+    path = args.report or find_latest_report()
+    if not path:
+        print("[!] no report found — run a hunt first or pass a report "
+              "JSON path", file=sys.stderr)
+        return 2
+    try:
+        result = export_report(path, args.format, out_dir=args.out)
+    except (OSError, ValueError) as e:
+        print(f"[!] export: {e}", file=sys.stderr)
+        return 2
+    print(f"[+] exported {result['exported']} confirmed finding(s) "
+          f"as {result['format']} issues in {result['out_dir']} "
+          f"({result['withheld']['leads']} lead(s) + "
+          f"{result['withheld']['hardening']} hardening withheld — "
+          "not vulnerabilities; secrets redacted)")
+    for written in result["files"]:
+        print(f"    {written}")
+    return 0
+
+
 def _run_oast(argv: list[str]) -> int:
     """`zeroday oast status|serve [--port N]` — the OAST canary listener."""
     cmd = argv[0] if argv else "status"
@@ -1301,6 +1339,8 @@ def _main_impl(argv: list[str] | None = None) -> int:
         return _run_replay(argv[1:])
     if argv and argv[0] == "retest":
         return _run_retest(argv[1:])
+    if argv and argv[0] == "export":
+        return _run_export(argv[1:])
     if argv and argv[0] == "identities":
         return _run_identities(argv[1:])
     if argv and argv[0] in ("authz-matrix", "identity-diff"):

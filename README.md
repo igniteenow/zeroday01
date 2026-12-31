@@ -985,6 +985,45 @@ root, last findings/report, redacted history) under
 `~/.zeroday/sessions/<id>.json` and resume with `--session <id>`.
 `stop` cancels a running task cooperatively between tool calls/phases.
 
+## Client-grade report + issue exports (Jira / GitHub / CSV)
+
+The HTML report (`zeroday-<timestamp>.html`) is the client deliverable:
+executive summary, scope & methodology, confirmed / leads / hardening in
+separate sections, per-finding **CWE + CVSS 3.1 vector and score**,
+remediation plus category guidance, the evidence bundle
+(payload/baseline/negative-control) with a `zeroday replay <id>` command,
+retest status, and a coverage summary. A clean target headlines
+**"✅ 0 confirmed vulnerabilities"** — leads and hardening never inflate
+the count. It is one self-contained file (inline CSS, no external
+assets, no scripts) with print rules, so the paper copy is baby steps:
+
+```bash
+# 1. Hunt (writes .json + .md + .html reports):
+zeroday http://127.0.0.1:5001 --out reports/demo
+# 2. Open reports/demo/zeroday-<timestamp>.html in any browser.
+# 3. Print → "Save as PDF" for the client copy. Done.
+```
+
+CWE/CVSS come from a **deterministic category+proof mapping**
+(`zeroday/scoring.py`, fully enumerated there): the vector encodes the
+typical demonstrated impact of the class, leads score provisionally
+(Attack Complexity raised — exploitability not yet demonstrated), and
+hardening impacts cap at Low. Same finding in, same score out, in HTML,
+Markdown, JSON, and exports. Scores are triage estimates, not a bespoke
+environmental assessment.
+
+Turn confirmed findings into tracker issues (one file per confirmed
+finding plus an index; leads/hardening are withheld — they are not
+vulnerabilities; secrets are redacted; nothing is sent anywhere):
+
+```bash
+zeroday export reports/demo/zeroday-<timestamp>.json --format jira   --out exports/jira
+zeroday export reports/demo/zeroday-<timestamp>.json --format github --out exports/github
+zeroday export reports/demo/zeroday-<timestamp>.json --format csv    --out exports/csv
+# jira/github: <ZD-id>-<slug>.md per finding + index.md
+# csv:         <ZD-id>.csv per finding + index.csv (all confirmed rows)
+```
+
 ## Dashboard (ARTEX-style, self-contained)
 
 Every engagement auto-writes `zeroday-<timestamp>.dashboard.html` alongside

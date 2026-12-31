@@ -1,4 +1,15 @@
-"""Report output: JSON, Markdown, and a self-contained HTML report."""
+"""Report output: JSON, Markdown, and a client-grade HTML report.
+
+Phase 11: the HTML report is the deliverable a client reads — executive
+summary, scope & methodology, confirmed/leads/hardening separated,
+per-finding CWE + CVSS 3.1 (deterministic mapping, see
+:mod:`zeroday.scoring`), remediation guidance, evidence bundle + replay
+command, retest status, and coverage summary. It is a single
+self-contained file (inline CSS only, no external assets, no scripts)
+with print/PDF-ready ``@media print`` rules, so "Save as PDF" in any
+browser produces the paper copy. JSON/Markdown carry the same CWE/CVSS
+fields so exports and dashboards agree with the HTML.
+"""
 
 from __future__ import annotations
 
@@ -214,6 +225,48 @@ def _learning_lines(info: dict) -> list[str]:
     return lines
 
 
+def _enriched(f: Finding) -> dict:
+    """Finding dict + deterministic CWE/CVSS (same values in every format)."""
+    from .scoring import score_finding
+    data = f.as_dict()
+    data.update(score_finding(f).as_dict())
+    return data
+
+
+def retest_map(info: dict) -> dict[str, dict]:
+    """Normalize retest state from report info into {stable_id: entry}.
+
+    Accepts the shapes the pipeline/retest command produce:
+    ``info["retest"] = {"entries": [{stable_id, state|verdict, ...}]}``,
+    ``{"results": [...]}``, or a plain ``{stable_id: state}`` mapping.
+    Anything else means "no retest recorded" — never guessed."""
+    raw = (info or {}).get("retest")
+    out: dict[str, dict] = {}
+    if isinstance(raw, dict):
+        entries = raw.get("entries") or raw.get("results") or []
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict) and entry.get("stable_id"):
+                    out[str(entry["stable_id"])] = {
+                        "state": str(entry.get("state")
+                                     or entry.get("verdict") or "unknown"),
+                        "checked_at": str(entry.get("checked_at")
+                                          or entry.get("timestamp") or ""),
+                    }
+        for key, value in raw.items():
+            if key in ("entries", "results", "summary", "counts"):
+                continue
+            if isinstance(value, str):
+                out.setdefault(str(key), {"state": value, "checked_at": ""})
+            elif isinstance(value, dict) and (
+                    value.get("state") or value.get("verdict")):
+                out.setdefault(str(key), {
+                    "state": str(value.get("state")
+                                 or value.get("verdict")),
+                    "checked_at": str(value.get("checked_at") or "")})
+    return out
+
+
 def to_json(findings: list[Finding], info: dict, target: str) -> str:
     payload = {
         "target": target,
@@ -222,7 +275,7 @@ def to_json(findings: list[Finding], info: dict, target: str) -> str:
         "executive_summary": _exec_line(findings) + (
             (" " + info["executive_summary"]) if info.get("executive_summary") else ""),
         "recon": info,
-        "findings": [f.as_dict() for f in sort_findings(findings)],
+        "findings": [_enriched(f) for f in sort_findings(findings)],
     }
     return json.dumps(payload, indent=2)
 
@@ -239,7 +292,8 @@ def to_markdown(findings: list[Finding], info: dict, target: str) -> str:
                   if not k.startswith("_"))
     )
     if info.get("executive_summary"):
-        lines.append("\n## Executive summary\n\n" + info["executive_summary"])
+        from .findings import redact_text as _rt
+        lines.append("\n## Executive summary\n\n" + _rt(info["executive_summary"]))
     if info.get("tech"):
         lines.append("\n## Fingerprint\n\n- " + "\n- ".join(sorted(set(info["tech"]))))
     if info.get("waf"):
@@ -293,6 +347,7 @@ def to_markdown(findings: list[Finding], info: dict, target: str) -> str:
         lines.append("\n## TLS certificate\n\n- Subject: " + str(info["tls"].get("subject", "")))
         lines.append("- Issuer: " + str(info["tls"].get("issuer", "")))
         lines.append("- SANs: " + ", ".join(info["tls"].get("sans", [])))
+    from .findings import redact_text
     from .validation import calibrate_all
     calibrate_all(findings)
     sections = [
@@ -306,16 +361,34 @@ def to_markdown(findings: list[Finding], info: dict, target: str) -> str:
         if not group:
             lines.append("_None._\n")
         for f in group:
+            from .scoring import score_finding
+            sc = score_finding(f)
             lines.append(f"### [{f.severity.upper()}] {f.title}")
             lines.append(f"- **ID:** `{f.stable_id}` (replay: `zeroday replay {f.stable_id}`)  \n- **Category:** {f.category}  \n- **Endpoint:** `{f.endpoint}`  \n- **Confidence:** {f.confidence}")
+            lines.append(
+                f"- **CWE:** {sc.cwe} ({sc.cwe_name})  \n"
+                f"- **CVSS 3.1:** {sc.score:.1f} ({sc.severity})"
+                + (" provisional — lead, exploitability not demonstrated"
+                   if sc.provisional else "")
+                + f"  \n  `{sc.vector}` (deterministic category+proof "
+                  f"mapping, rule `{sc.rule}`)")
+            _retest = retest_map(info).get(f.stable_id)
+            lines.append("- **Retest status:** "
+                         + (f"{_retest['state']}"
+                            + (f" (checked {_retest['checked_at']})"
+                               if _retest.get("checked_at") else "")
+                            if _retest else
+                            "not retested — `zeroday retest <report.json>`"))
             if f.evidence_quote:
-                lines.append(f"- **Evidence quote** ({'verified verbatim' if f.quote_verified else 'UNVERIFIED'}): `{f.evidence_quote[:200]}`")
+                lines.append(f"- **Evidence quote** ({'verified verbatim' if f.quote_verified else 'UNVERIFIED'}): `{redact_text(f.evidence_quote[:200])}`")
             _roles = [r for r, e in f.evidence_bundle().items() if e is not None]
             lines.append(f"- **Evidence bundle:** {', '.join(_roles) or 'payload only'}")
-            lines.append(f"- **Description:** {f.description}")
-            lines.append(f"- **Remediation:** {f.remediation}")
+            lines.append(f"- **Description:** {redact_text(f.description)}")
+            lines.append(f"- **Remediation:** {redact_text(f.remediation)}")
+            if sc.remediation and sc.remediation.strip() not in (f.remediation or ""):
+                lines.append(f"- **Category guidance ({sc.cwe}):** {sc.remediation}")
             if f.poc and cls == "confirmed":
-                lines.append(f"- **Reproduce:** `{f.poc}`")
+                lines.append(f"- **Reproduce:** `{redact_text(f.poc)}`")
             lines.append("")
     return "\n".join(lines)
 
@@ -349,61 +422,456 @@ def _reasoning_html(info: dict) -> str:
     return "".join(parts)
 
 
+# --------------------------------------------------------------------------- #
+# Client-grade HTML report (Phase 11)
+# --------------------------------------------------------------------------- #
+
+_CSS = """
+ :root{color-scheme:light}
+ *{box-sizing:border-box}
+ body{font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;
+   margin:0 auto;max-width:960px;padding:2rem 1.25rem 3rem;color:#111827;
+   background:#f8fafc;line-height:1.5}
+ h1{font-size:1.6rem;border-bottom:3px solid #111827;padding-bottom:.5rem;
+   margin:0 0 .25rem;word-break:break-word}
+ h2{font-size:1.25rem;margin:2rem 0 .6rem;border-bottom:1px solid #cbd5e1;
+   padding-bottom:.3rem}
+ h3{font-size:1.05rem;margin:.4rem 0}
+ .meta{color:#475569;font-size:.88rem;margin:.3rem 0;word-break:break-word}
+ .verdict{border-radius:10px;padding:1.1rem 1.25rem;margin:1rem 0;
+   font-size:1.35rem;font-weight:700}
+ .verdict.ok{background:#dcfce7;border:2px solid #16a34a;color:#14532d}
+ .verdict.bad{background:#fee2e2;border:2px solid #b91c1c;color:#7f1d1d}
+ .verdict small{display:block;font-size:.92rem;font-weight:400;margin-top:.35rem}
+ .summary{display:flex;flex-wrap:wrap;gap:.75rem;margin:1rem 0}
+ .cell{background:#fff;border:1px solid #cbd5e1;border-radius:8px;
+   padding:.7rem 1rem;text-align:center;min-width:92px}
+ .cell b{display:block;font-size:1.3rem}
+ .cell span{color:#475569;font-size:.8rem;text-transform:uppercase;
+   letter-spacing:.04em}
+ .exec,.panel{background:#fff;border:1px solid #cbd5e1;border-radius:10px;
+   padding:1rem 1.25rem;margin:1rem 0}
+ table{border-collapse:collapse;width:100%;margin:.6rem 0;background:#fff;
+   font-size:.9rem}
+ th,td{border:1px solid #cbd5e1;padding:.4rem .55rem;text-align:left;
+   vertical-align:top;word-break:break-word}
+ th{background:#f1f5f9}
+ .finding{background:#fff;border:1px solid #cbd5e1;border-left:6px solid #94a3b8;
+   border-radius:8px;padding:1rem 1.25rem;margin:1rem 0}
+ .finding.confirmed{border-left-color:#b91c1c}
+ .finding.lead{border-left-color:#ca8a04}
+ .finding.hardening{border-left-color:#2563eb}
+ .sev{color:#fff;padding:.15rem .55rem;border-radius:4px;font-size:.78rem;
+   font-weight:700;letter-spacing:.03em}
+ .badge{display:inline-block;background:#e2e8f0;color:#334155;
+   padding:.15rem .55rem;border-radius:4px;font-size:.78rem;font-weight:600;
+   margin-left:.4rem}
+ .cvss{font-weight:700}
+ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+   font-size:.85em;background:#f1f5f9;padding:.05rem .3rem;border-radius:4px;
+   word-break:break-all}
+ pre{background:#0f172a;color:#e2e8f0;padding:.75rem;border-radius:6px;
+   overflow:auto;white-space:pre-wrap;word-break:break-word;font-size:.8rem}
+ .fix{background:#fef9c3;border:1px solid #fde68a;padding:.6rem .8rem;
+   border-radius:6px}
+ .poc{background:#eef2ff;border:1px solid #c7d2fe;padding:.6rem .8rem;
+   border-radius:6px;overflow-x:auto}
+ .none{color:#475569;font-style:italic}
+ details{margin-top:.5rem}
+ summary{cursor:pointer;color:#334155;font-weight:600}
+ footer{margin-top:2.5rem;color:#64748b;font-size:.82rem;
+   border-top:1px solid #cbd5e1;padding-top:.75rem}
+ @media print{
+   body{background:#fff;max-width:none;padding:0;font-size:11pt}
+   h2{break-after:avoid;page-break-after:avoid}
+   .finding,.panel,.exec,.verdict{break-inside:avoid;
+     page-break-inside:avoid;border-color:#94a3b8}
+   table{break-inside:auto}
+   tr{break-inside:avoid;page-break-inside:avoid}
+   pre{background:#f8fafc;color:#111827;border:1px solid #cbd5e1}
+   details>*{display:block}
+   details:not([open])>*:not(summary){display:block}
+   a{color:inherit;text-decoration:none}
+   @page{margin:18mm 15mm}
+ }
+"""
+
+
+def _e(value) -> str:
+    return html.escape("" if value is None else str(value))
+
+
+def _finding_html(f: Finding, retest: dict[str, dict]) -> str:
+    from .findings import redact_text, redact_url
+    from .scoring import score_finding
+    sc = score_finding(f)
+    color = SEVERITY_COLOR.get(f.severity, "#475569")
+    ev = f.evidence
+    bundle_rows = []
+    for role, item in f.evidence_bundle().items():
+        if item is None:
+            bundle_rows.append(
+                f"<tr><td>{_e(role)}</td><td colspan='4' class='none'>"
+                "not captured</td></tr>")
+        else:
+            bundle_rows.append(
+                f"<tr><td>{_e(role)}</td><td>{_e(item.method)}</td>"
+                f"<td><code>{_e(redact_url(item.url))}</code></td>"
+                f"<td>{_e(item.status if item.status is not None else '—')}</td>"
+                f"<td><code>sha256:{_e(item.sha256()[:16])}…</code></td></tr>")
+    state = retest.get(f.stable_id)
+    retest_text = (
+        f"{state['state']}" + (f" (checked {state['checked_at']})"
+                                if state.get("checked_at") else "")
+        if state else "not retested")
+    parts = [
+        f'<article class="finding {_e(f.classification)}">',
+        f'<span class="sev" style="background:{color}">'
+        f'{_e(str(f.severity).upper())}</span>'
+        f'<span class="badge">{_e(f.classification)}</span>'
+        f'<span class="badge">{_e(sc.cwe)}</span>'
+        f'<span class="badge cvss">CVSS 3.1 {sc.score:.1f} '
+        f'({_e(sc.severity)}){" provisional" if sc.provisional else ""}</span>',
+        f"<h3>{_e(f.title)}</h3>",
+        f'<div class="meta">ID <code>{_e(f.stable_id)}</code> · '
+        f"category {_e(f.category)} · confidence {_e(f.confidence)} · "
+        f"endpoint <code>{_e(redact_url(f.endpoint))}</code></div>",
+        f'<div class="meta">{_e(sc.cwe)} — {_e(sc.cwe_name)}<br>'
+        f"CVSS vector <code>{_e(sc.vector)}</code> "
+        f"(deterministic category+proof mapping, rule "
+        f"<code>{_e(sc.rule)}</code>"
+        + ("; provisional because this lead's exploitability is not yet "
+           "demonstrated" if sc.provisional else "") + ")</div>",
+        f"<p>{_e(redact_text(f.description))}</p>",
+    ]
+    if f.evidence_quote:
+        parts.append(
+            f'<p class="poc"><strong>Evidence quote</strong> '
+            f"({'verified verbatim in the stored response' if f.quote_verified else 'UNVERIFIED'}): "
+            f"<code>{_e(redact_text(f.evidence_quote[:300]))}</code></p>")
+    parts.append(
+        "<h4>Evidence bundle</h4><table><tr><th>Role</th><th>Method</th>"
+        "<th>URL</th><th>Status</th><th>Evidence hash</th></tr>"
+        + "".join(bundle_rows) + "</table>")
+    if f.classification in ("confirmed", "lead"):
+        parts.append(
+            f'<p class="poc"><strong>Replay:</strong> '
+            f"<code>zeroday replay {_e(f.stable_id)}</code> "
+            "(re-sends the stored payload request, scope-gated, and "
+            "verdicts still-reproducible / fixed / changed)</p>")
+    if f.poc and f.classification == "confirmed":
+        parts.append(
+            f'<p class="poc"><strong>Reproduce:</strong> '
+            f"<code>{_e(redact_text(f.poc))}</code></p>")
+    parts.append(f'<p><strong>Retest status:</strong> {_e(retest_text)}</p>')
+    parts.append(
+        f'<div class="fix"><strong>Remediation:</strong> '
+        f"{_e(redact_text(f.remediation))}")
+    if sc.remediation and sc.remediation.strip() not in (f.remediation or ""):
+        parts.append(
+            f"<br><strong>Category guidance ({_e(sc.cwe)}):</strong> "
+            f"{_e(sc.remediation)}")
+    parts.append("</div>")
+    snippet = _e(redact_text(ev.response_body or "")[:1200]) if ev else ""
+    if snippet:
+        parts.append(
+            f"<details><summary>Payload response evidence "
+            f"({_e(ev.status if ev.status is not None else 'no status')})"
+            f"</summary><pre>{snippet}</pre></details>")
+    parts.append("</article>")
+    return "".join(parts)
+
+
+def _scope_methodology_html(findings, info: dict, target: str) -> str:
+    from .findings import redact_url
+    endpoints = info.get("endpoints") or []
+    surface = info.get("surface") or []
+    budget = info.get("budget") or {}
+    rows = [
+        ("Target", f"<code>{_e(redact_url(target))}</code>"),
+        ("Endpoints enumerated", _e(len(endpoints))),
+        ("Input surfaces enumerated", _e(len(surface))),
+    ]
+    if info.get("duration_s") is not None:
+        rows.append(("Hunt duration", f"{_e(info['duration_s'])}s"))
+    if info.get("requests_made") is not None:
+        rows.append(("Requests made", _e(info["requests_made"])))
+    elif budget.get("requests_used") is not None:
+        rows.append(("Requests made", _e(budget["requests_used"])))
+    if budget.get("workers") is not None:
+        rows.append(("Parallel workers", _e(budget["workers"])))
+    scope = info.get("scope") or info.get("scope_file")
+    if scope:
+        rows.append(("Declared scope", _e(scope)))
+    if info.get("tech"):
+        rows.append(("Fingerprint",
+                     _e(", ".join(sorted(set(map(str, info["tech"])))))))
+    if info.get("waf"):
+        rows.append(("WAF / CDN",
+                     _e(", ".join(sorted(set(map(str, info["waf"])))))))
+    if info.get("tls"):
+        tls = info["tls"]
+        rows.append(("TLS certificate",
+                     _e(f"subject {tls.get('subject', '')}; "
+                        f"issuer {tls.get('issuer', '')}; "
+                        f"SANs {', '.join(tls.get('sans', []) or [])}")))
+    table = "".join(f"<tr><th>{_e(k)}</th><td>{v}</td></tr>"
+                    for k, v in rows)
+    toolchain = "".join(
+        f"<li>{_e(line.lstrip('- '))}</li>"
+        for line in _toolchain_lines(info))
+    endpoint_list = ""
+    if endpoints:
+        shown = endpoints[:50]
+        endpoint_list = (
+            "<p><strong>Enumerated endpoints</strong>"
+            + (f" (first {len(shown)} of {len(endpoints)})"
+               if len(endpoints) > len(shown) else "")
+            + ":</p><ul>"
+            + "".join(f"<li><code>{_e(redact_url(ep))}</code></li>"
+                      for ep in shown)
+            + "</ul>")
+    return f"""
+<h2>Scope &amp; methodology</h2>
+<div class="panel">
+<table>{table}</table>
+{endpoint_list}
+<p><strong>How this assessment ran.</strong> Recon and fingerprinting,
+endpoint/surface enumeration, then evidence-backed attack modules
+(injection, XSS, access control, authentication, SSRF/XXE with
+out-of-band canary confirmation, business logic, misconfiguration, and
+more), followed by exploitation of confirmed findings to demonstrated
+impact where enabled. Every request was scope-gated to the target
+above; credentials in evidence are redacted.</p>
+<p><strong>How to read the verdicts.</strong> A finding is
+<strong>confirmed</strong> only with demonstrated impact and a verbatim
+evidence quote checked against the stored response (payload, baseline,
+and negative-control request/response pairs are bundled per finding).
+<strong>Leads</strong> are unverified signals requiring manual
+confirmation — they are <em>not</em> vulnerabilities. <strong>Hardening
+observations</strong> are defense-in-depth gaps, also not
+vulnerabilities. Only confirmed findings count in the headline.</p>
+<p><strong>Scoring.</strong> CWE and CVSS 3.1 come from a deterministic
+category+proof mapping (documented in <code>zeroday/scoring.py</code>):
+the vector encodes the typical demonstrated impact of the class;
+leads are scored provisionally with Attack Complexity raised, and
+hardening impacts are capped at Low. Scores are triage estimates, not
+a bespoke environmental assessment.</p>
+<p><strong>External toolchain:</strong></p><ul>{toolchain}</ul>
+</div>"""
+
+
+def _coverage_html(info: dict) -> str:
+    coverage = info.get("coverage") or {}
+    graph = info.get("graph") or {}
+    if not coverage and not graph:
+        return """
+<h2>Coverage summary</h2>
+<div class="panel"><p class="none">No coverage ledger was recorded for
+this run — coverage is UNKNOWN, not assumed complete.</p></div>"""
+    parts = ["<h2>Coverage summary</h2><div class=\"panel\">"]
+    if coverage:
+        parts.append(
+            f"<p>{_e(coverage.get('modules_run', 0))} of "
+            f"{_e(coverage.get('modules_registered', 0))} attack modules "
+            f"executed; {_e(coverage.get('endpoints_enumerated', 0))} "
+            f"endpoints, {_e(coverage.get('surface_inputs', 0))} input "
+            f"surfaces. Frontier: {_e(coverage.get('untested_cells', 0))} "
+            f"untested, {_e(coverage.get('stalled_cells', 0))} stalled "
+            "(module errors, retried once — never reported as target "
+            "findings).</p>")
+        matrix = coverage.get("bug_classes") or {}
+        summary = matrix.get("_summary") or {}
+        if summary:
+            parts.append(
+                f"<p>Bug classes fully tested: "
+                f"{_e(summary.get('tested', 0))}/{_e(summary.get('classes', 0))} "
+                f"({_e(summary.get('pct', 0))}%); "
+                f"{_e(summary.get('unknown', 0))} partial or unknown "
+                "(never assumed safe).</p>")
+            rows = []
+            for cls, cell in matrix.items():
+                if cls.startswith("_") or not isinstance(cell, dict):
+                    continue
+                rows.append(
+                    f"<tr><td>{_e(cell.get('label', cls))}</td>"
+                    f"<td>{_e(cell.get('state', ''))}</td>"
+                    f"<td>{_e(cell.get('ran', 0))}/{_e(cell.get('modules', 0))}</td>"
+                    f"<td>{_e(cell.get('findings', 0))}</td></tr>")
+            if rows:
+                parts.append(
+                    "<table><tr><th>Bug class</th><th>State</th>"
+                    "<th>Modules run</th><th>Findings</th></tr>"
+                    + "".join(rows) + "</table>")
+        not_run = coverage.get("not_run") or []
+        if not_run:
+            parts.append("<p><strong>Not executed</strong> (with reason):</p><ul>"
+                         + "".join(
+                             f"<li><code>{_e(r.get('module'))}</code> — "
+                             f"{_e(r.get('reason'))}</li>"
+                             for r in not_run if isinstance(r, dict))
+                         + "</ul>")
+    if graph:
+        parts.append(
+            f"<p>Dual-graph coverage: <strong>"
+            f"{_e(graph.get('coverage_pct', 0))}%</strong> "
+            f"({_e(graph.get('cells_tested', 0))}/"
+            f"{_e(graph.get('cells_total', 0))} endpoint×module cells). "
+            "Query with <code>zeroday coverage &lt;target&gt;</code>.</p>")
+    parts.append("</div>")
+    return "".join(parts)
+
+
+def _retest_html(findings, info: dict) -> str:
+    retest = retest_map(info)
+    confirmed = [f for f in findings if f.classification == "confirmed"]
+    parts = ["<h2>Retest status</h2><div class=\"panel\">"]
+    if not confirmed:
+        parts.append(
+            "<p>No confirmed findings to retest. Leads and hardening "
+            "observations carry no retest obligation.</p>")
+    elif not retest:
+        parts.append(
+            f"<p><strong>Not retested yet.</strong> {len(confirmed)} "
+            "confirmed finding(s) await verification after remediation. "
+            "Run <code>zeroday retest &lt;report.json&gt;</code> "
+            "(optionally <code>--target &lt;patched-origin&gt;</code>) to "
+            "replay every confirmed finding and record "
+            "fixed / still-vulnerable / regressed per finding.</p>")
+    else:
+        rows = []
+        for f in confirmed:
+            entry = retest.get(f.stable_id) or {}
+            rows.append(
+                f"<tr><td><code>{_e(f.stable_id)}</code></td>"
+                f"<td>{_e(f.title)}</td>"
+                f"<td>{_e(entry.get('state') or 'not retested')}</td>"
+                f"<td>{_e(entry.get('checked_at') or '—')}</td></tr>")
+        parts.append(
+            "<table><tr><th>ID</th><th>Finding</th><th>State</th>"
+            "<th>Checked</th></tr>" + "".join(rows) + "</table>")
+    parts.append("</div>")
+    return "".join(parts)
+
+
 def to_html(findings: list[Finding], info: dict, target: str) -> str:
+    """Client-grade, self-contained, print/PDF-ready HTML report.
+
+    No external assets and no scripts: inline CSS only, every
+    target-controlled string escaped, secrets redacted. Confirmed /
+    leads / hardening are separate sections; a clean target shows
+    "0 confirmed vulnerabilities" as the headline verdict."""
+    from .findings import redact_url
+    from .scoring import score_finding
+    from .validation import calibrate_all, counts as gate_counts
+    info = info or {}
+    calibrate_all(findings)
+    counts = gate_counts(findings)
     s = _summary(findings)
-    rows = []
-    for f in sort_findings(findings):
-        color = SEVERITY_COLOR.get(f.severity, "#333")
-        ev = f.evidence
-        snippet = html.escape(ev.response_body[:600])
-        rows.append(
-            f"""
-            <div class="finding">
-              <span class="sev" style="background:{color}">{html.escape(f.severity.upper())}</span>
-              <span class="conf">{html.escape(f.confidence)}</span>
-              <h3>{html.escape(f.title)}</h3>
-              <div class="meta">id: <code>{html.escape(f.stable_id)}</code> · category: {html.escape(f.category)} · {html.escape(f.endpoint)}</div>
-              <p class="poc"><strong>Evidence quote</strong> ({'verified verbatim' if f.quote_verified else 'unverified'}): <code>{html.escape(f.evidence_quote[:300])}</code></p>
-              <p>{html.escape(f.description)}</p>
-              <p class="fix"><strong>Fix:</strong> {html.escape(f.remediation)}</p>
-              <p class="poc"><strong>Reproduce:</strong> <code>{html.escape(f.poc)}</code></p>
-              <details><summary>Evidence ({ev.status})</summary><pre>{snippet}</pre></details>
-            </div>
-            """
-        )
-    summary_cells = "".join(
-        f'<div class="cell"><b>{html.escape(str(k))}</b><br>{html.escape(str(v))}</div>'
-        for k, v in s.items() if not str(k).startswith("_")
-    ) + "".join(
-        f'<div class="cell"><b>{html.escape(str(k)[1:])}</b><br>{html.escape(str(v))}</div>'
-        for k, v in s.items() if str(k).startswith("_")
-    )
-    tech = ", ".join(sorted(set(info.get("tech", [])))) or "—"
-    waf = ", ".join(sorted(set(info.get("waf", [])))) or "—"
-    exec_summary = html.escape(_exec_line(findings) + (
-        (" " + info["executive_summary"]) if info.get("executive_summary") else ""))
+    ordered = sort_findings(findings)
+    retest = retest_map(info)
+    generated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+    if counts["confirmed"] == 0:
+        verdict = (
+            '<div class="verdict ok">✅ 0 confirmed vulnerabilities'
+            "<small>No vulnerability was demonstrated against this target "
+            f"in this assessment. {counts['leads']} unverified lead(s) and "
+            f"{counts['hardening']} hardening observation(s) are listed "
+            "below — neither is a vulnerability. Untested surface, if "
+            "any, is named in the coverage summary and is UNKNOWN, never "
+            "assumed safe.</small></div>")
+    else:
+        verdict = (
+            f'<div class="verdict bad">🔴 {counts["confirmed"]} confirmed '
+            "vulnerabilit" + ("y" if counts["confirmed"] == 1 else "ies")
+            + "<small>Each confirmed finding below carries demonstrated "
+            "impact, a verbatim evidence quote, an evidence bundle, and a "
+            "replay command. "
+            f"{counts['leads']} unverified lead(s) and "
+            f"{counts['hardening']} hardening observation(s) are reported "
+            "separately and do not count as vulnerabilities.</small></div>")
+
+    cells = "".join(
+        f'<div class="cell"><b>{_e(s.get(k, 0))}</b><span>{_e(k)}</span></div>'
+        for k in ("critical", "high", "medium", "low", "info"))
+    cells += (
+        f'<div class="cell"><b>{counts["confirmed"]}</b>'
+        "<span>confirmed</span></div>"
+        f'<div class="cell"><b>{counts["leads"]}</b><span>leads</span></div>'
+        f'<div class="cell"><b>{counts["hardening"]}</b>'
+        "<span>hardening</span></div>")
+
+    from .findings import redact_text as _redact
+    exec_summary = _e(_exec_line(findings) + (
+        (" " + _redact(str(info["executive_summary"])))
+        if info.get("executive_summary") else ""))
+
+    confirmed = [f for f in ordered if f.classification == "confirmed"]
+    summary_table = ""
+    if confirmed:
+        rows = []
+        for f in confirmed:
+            sc = score_finding(f)
+            state = (retest.get(f.stable_id) or {}).get("state") \
+                or "not retested"
+            rows.append(
+                f"<tr><td><code>{_e(f.stable_id)}</code></td>"
+                f"<td>{_e(f.title)}</td>"
+                f"<td>{_e(str(f.severity).upper())}</td>"
+                f"<td>{_e(sc.cwe)}</td>"
+                f"<td class='cvss'>{sc.score:.1f} ({_e(sc.severity)})</td>"
+                f"<td><code>{_e(redact_url(f.endpoint))}</code></td>"
+                f"<td>{_e(state)}</td></tr>")
+        summary_table = (
+            "<h2>Confirmed findings at a glance</h2>"
+            "<table><tr><th>ID</th><th>Finding</th><th>Severity</th>"
+            "<th>CWE</th><th>CVSS 3.1</th><th>Endpoint</th>"
+            "<th>Retest</th></tr>" + "".join(rows) + "</table>")
+
+    sections = []
+    for cls, heading, blurb in (
+        ("confirmed", "Confirmed vulnerabilities (demonstrated impact)",
+         "Proven exploitable in this assessment. Fix these first; verify "
+         "with the replay command, then retest."),
+        ("lead", "Leads — unverified, manual confirmation required",
+         "Signals that did not meet the proof bar. Not vulnerabilities "
+         "until a human confirms them; CVSS scores are provisional."),
+        ("hardening", "Hardening observations (not vulnerabilities)",
+         "Defense-in-depth gaps. Worth fixing, never counted as "
+         "vulnerabilities."),
+    ):
+        group = [f for f in ordered if f.classification == cls]
+        sections.append(f"<h2>{_e(heading)} — {len(group)}</h2>"
+                        f"<p class='meta'>{_e(blurb)}</p>")
+        if not group:
+            sections.append('<p class="none">None.</p>')
+        sections.extend(_finding_html(f, retest) for f in group)
+
     return f"""<!doctype html>
-<html><head><meta charset="utf-8"><title>zeroday — {html.escape(target)}</title>
-<style>
- body{{font-family:-apple-system,Segoe UI,Roboto,sans-serif;margin:2rem;color:#111;background:#fafafa}}
- h1{{border-bottom:2px solid #ddd;padding-bottom:.5rem}}
- .summary{{display:flex;gap:1rem;margin:1rem 0}}
- .cell{{background:#fff;border:1px solid #ddd;border-radius:8px;padding:1rem;text-align:center;min-width:80px}}
- .finding{{background:#fff;border:1px solid #ddd;border-radius:8px;padding:1rem;margin:1rem 0}}
- .sev{{color:#fff;padding:.15rem .5rem;border-radius:4px;font-size:.8rem;font-weight:600}}
- .conf{{margin-left:.5rem;color:#666;font-size:.8rem}}
- .meta{{color:#555;font-size:.85rem;margin:.3rem 0}}
- .fix{{background:#fef9c3;padding:.5rem;border-radius:4px}}
- .poc{{background:#eef2ff;padding:.5rem;border-radius:4px;font-family:ui-monospace,monospace;font-size:.8rem;overflow-x:auto}}
- pre{{background:#f1f5f9;padding:.5rem;overflow:auto;white-space:pre-wrap}}
- details{{margin-top:.5rem}}
- .exec{{background:#eef2ff;border:1px solid #c7d2fe;border-radius:8px;padding:1rem;margin:1rem 0}}
-</style></head><body>
-<h1>zeroday pentest report — {html.escape(target)}</h1>
-<div class="summary">{summary_cells}</div>
-<div class="exec"><b>Executive summary:</b> {exec_summary}</div>
-<p><b>Fingerprint:</b> {html.escape(tech)}</p>
-<p><b>WAF / CDN:</b> {html.escape(waf)}</p>
-{_reasoning_html(info)}
-{''.join(rows)}
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>zeroday pentest report — {_e(target)}</title>
+<style>{_CSS}</style></head><body>
+<h1>zeroday pentest report</h1>
+<div class="meta">Target <code>{_e(redact_url(target))}</code> ·
+generated {_e(generated)} · authorized testing only ·
+secrets in evidence are redacted</div>
+{verdict}
+<div class="summary">{cells}</div>
+<h2>Executive summary</h2>
+<div class="exec">{exec_summary}</div>
+{_scope_methodology_html(findings, info, target)}
+{summary_table}
+{''.join(sections)}
+{_retest_html(ordered, info)}
+{_coverage_html(info)}
+<h2>Appendix — reasoning &amp; attack plan</h2>
+{_reasoning_html(info) or '<p class="none">No reasoning trace recorded (deterministic mode).</p>'}
+<footer>Generated by zeroday. Confirmed means demonstrated impact with
+checked evidence; leads and hardening observations are not
+vulnerabilities. CWE/CVSS 3.1 values come from the deterministic
+category+proof mapping in <code>zeroday/scoring.py</code> and are triage
+estimates. Print this file (Save as PDF) for the paper copy — it is
+self-contained and loads no external assets.</footer>
 </body></html>"""
