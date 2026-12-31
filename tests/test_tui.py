@@ -85,10 +85,13 @@ def test_deck_boots_three_areas_focused():
         async with app.run_test(size=(120, 32)) as pilot:
             await pilot.pause()
             header = str(app.query_one("#header").render())
-            assert "zeroday" in header and "ready" in header
-            assert "███████" not in _text(app)        # no giant banner
-            assert "▾ Tools" not in _text(app)          # no raw tool listing
-            assert "How can I help you" in _text(app)   # opens into conversation
+            assert "zeroday" in header and "READY" in header
+            # Robo/Hermes pattern (Ahmi, 2026-12-30): giant wordmark +
+            # info grid + Tools/Skills sections, information at a glance.
+            assert "██████" in _text(app)
+            assert "autonomous pentest agent" in _text(app)
+            assert "▸ Tools" in _text(app) and "▸ Skills" in _text(app)
+            assert "What are we hunting today?" in _text(app)
             activity = app.query_one("#activity")
             assert activity.display                     # wide: tree beside chat
             assert app.focused is app.query_one("#composer")
@@ -305,3 +308,61 @@ def test_ctrl_c_is_the_quit_binding():
     assert keys.get("ctrl+c") == "quit"
     assert "ctrl+q" not in keys
     assert keys.get("tab") == "toggle_activity"
+
+
+# --------------------------------------------------------------------------- #
+# Welcome block (Robo/Hermes pattern)
+# --------------------------------------------------------------------------- #
+
+def _info(**kw):
+    base = dict(version="1.0.0", provider="deepseek", model="deepseek-chat",
+                brain_on=True, session="default", target=None,
+                source_root=None, workspace="~/zeroday01",
+                tools=["recon", "attack", "report"], skills=["idor-hunting"],
+                jobs=2, daemon="off")
+    base.update(kw)
+    return base
+
+
+def test_welcome_wide_has_wordmark_info_and_sections():
+    from zeroday.welcome import welcome_plain
+    txt = welcome_plain(_info(), width=120)
+    assert "██████" in txt and "autonomous pentest agent" in txt
+    for needle in ("deepseek-chat", "deepseek", "session", "3 tools",
+                   "1 skills", "46 modules", "scheduler", "daemon off",
+                   "2 job(s)", "▸ Tools", "▸ Skills", "▸ Engines",
+                   "What are we hunting today?", "hunt https://target",
+                   "authorized only"):
+        assert needle in txt, needle
+
+
+def test_welcome_narrow_single_column_no_crash():
+    from zeroday.welcome import welcome_plain
+    txt = welcome_plain(_info(target="http://127.0.0.1:5001"), width=50)
+    assert "ZERODAY" in txt and "127.0.0.1:5001" in txt
+    assert "What are we hunting today?" in txt
+
+
+def test_welcome_no_color_strips_markup(monkeypatch):
+    monkeypatch.setenv("NO_COLOR", "1")
+    from zeroday.welcome import welcome_markup
+    out = welcome_markup(_info(), width=120)
+    assert "[bold" not in out and "[#" not in out
+    assert "What are we hunting today?" in out
+
+
+def test_activity_seeded_not_empty():
+    from textual.widgets import Tree
+    from zeroday.tui import Deck
+
+    async def go():
+        app = Deck()
+        app._chat_llm = type("B", (), {"enabled": False})()
+        async with app.run_test(size=(160, 45)) as pilot:
+            await pilot.pause()
+            tree = app.query_one("#activity", Tree)
+            labels = [str(c.label) for c in tree.root.children]
+            assert any("reasoning engine" in x for x in labels)
+            assert any("tools loaded" in x for x in labels)
+            assert any("scope gate" in x for x in labels)
+    _run(go())

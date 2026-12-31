@@ -49,10 +49,11 @@ Screen { background: #101014; color: #FFF8DC; }
 #header { height: 1; background: #1a1a2e; padding: 0 1; }
 #main { height: 1fr; }
 #transcript { padding: 1 2 0 2; width: 1fr; }
-#activity { width: 56; border-left: solid #3a3a55; padding: 0 1; }
+#activity { width: 44; border-left: solid #3a3a55; padding: 0 1; }
 .turn-label { height: 1; }
 .turn { height: auto; padding: 0 0 1 0; }
 .sys-row { height: auto; }
+#welcome { text-align: left; }
 #composer-wrap { height: 6; padding: 0 1; }
 #composer { height: 5; border: solid #CD7F32; background: #101014; }
 #footer { height: 1; background: #1a1a2e; padding: 0 1; }
@@ -70,13 +71,8 @@ _STEP_STYLE = {
     "cancelled": ("⊘", MUTED),
 }
 
-WELCOME = ("**ZERODAY** · autonomous pentest agent — reasoning · decision · "
-           "attack engines ready.\n\n"
-           "Hey — I'm zeroday, healthy and ready. How can I help you? "
-           "**What are we hunting today?** Say **hunt http://target** and "
-           "I'll go to work, or just talk to me — **read the source in "
-           "./app**, **audit ./app**, **attack injection** and "
-           "**summarize findings** all work in plain words too. (/help)")
+WELCOME = ("Hey — I'm zeroday, healthy and ready. "
+           "What are we hunting today?")  # greeting line; full block: welcome.py
 
 # --------------------------------------------------------------------------- #
 # Target extraction (chat messages must never auto-hunt)
@@ -206,7 +202,8 @@ class Deck(App):
         tree.root.expand()
         self._paint_header()
         self._paint_footer()
-        self._add_turn("assistant", WELCOME)
+        self._seed_activity()
+        self._mount_welcome()
         self._apply_activity_visibility()
         self._sched_thread = threading.Thread(target=self._scheduler.serve_forever,
                                               daemon=True)
@@ -231,11 +228,74 @@ class Deck(App):
         return "deterministic"
 
     def _paint_header(self) -> None:
-        state = f"[{STATUS_WARN}]hunting[/]" if self.state == "hunting" \
-            else f"[{STATUS_GOOD}]ready[/]"
-        self.query_one("#header", Static).update(
-            f"[bold {PRIMARY}]zeroday[/] [{MUTED}]·[/] [{TEXT}]{self._brain_label()}[/] "
-            f"[{MUTED}]·[/] {state}")
+        hunting = self.state == "hunting"
+        state = f"[{STATUS_WARN}]● HUNTING[/]" if hunting \
+            else f"[{STATUS_GOOD}]● READY[/]"
+        left = (f"[bold {TEXT}]zeroday[/]  [{MUTED}]New hunt mission · "
+                f"{self._brain_label()} · session {self._session_id}[/]")
+        try:
+            width = self.size.width
+        except Exception:
+            width = 120
+        import re as _re
+        vis = len(_re.sub(r"\[/?[^\]]*\]", "", left + state))
+        pad = " " * max(2, width - vis - 2)
+        self.query_one("#header", Static).update(left + pad + state)
+
+    def _welcome_info(self) -> dict:
+        from .welcome import collect_info
+        brain_on = False
+        try:
+            brain_on = bool(getattr(self._llm(), "enabled", False))
+        except Exception:
+            pass
+        return collect_info(brain_label=self._brain_label(), brain_on=brain_on,
+                            session_id=self._session_id, target=self.target,
+                            source_root=self.source_root)
+
+    def _mount_welcome(self) -> None:
+        """Robo/Hermes startup block: wordmark + info grid + sections."""
+        t = self._transcript()
+        if t is None:
+            return
+        from .welcome import welcome_markup, welcome_plain
+        try:
+            width = max(40, self.size.width - (48 if self._wide else 4))
+        except Exception:
+            width = 110
+        info = self._welcome_info()
+        self._welcome_info_cache = info
+        body = Static(Text.from_markup(welcome_markup(info, width), justify="left"),
+                      id="welcome", classes="sys-row")
+        body._raw = welcome_plain(info, width)  # type: ignore[attr-defined]
+        t.mount(body)
+        t.scroll_end(animate=False)
+
+    def _seed_activity(self) -> None:
+        """Activity opens populated (engines/tools/scope), never empty."""
+        try:
+            tree = self.query_one("#activity", Tree)
+        except Exception:
+            return
+        info = self._welcome_info()
+        self._welcome_info_cache = info
+        tree.root.set_label(Text("Activity — engines & status",
+                                 style=f"bold {ACCENT}"))
+        rows = [
+            ("✓ reasoning engine — ready", STATUS_GOOD),
+            ("✓ decision engine — ready", STATUS_GOOD),
+            ("✓ attack engine — 46 modules", STATUS_GOOD),
+            (f"▸ {len(info['tools'])} tools loaded", TEXT),
+            (f"▸ {len(info['skills'])} skills loaded", TEXT),
+            ("◆ scope gate — authorized only", PRIMARY),
+            ("◆ approval gate — on (yes/no in chat)", PRIMARY),
+            (f"◆ scheduler — daemon {info['daemon']} · {info['jobs']} job(s)",
+             MUTED),
+            (f"◎ target — {info['target'] or 'none yet'}", MUTED),
+        ]
+        for label, colour in rows:
+            tree.root.add_leaf(Text(label, style=colour),
+                               data={"_seed": True})
 
     def _current_activity(self) -> str:
         """The newest live step, e.g. '▸ Waiting for model · 3s'."""
@@ -255,8 +315,12 @@ class Deck(App):
 
     def _paint_footer(self) -> None:
         activity = self._current_activity()
-        text = (f"[{MUTED}]Enter send · Ctrl+J newline · Tab activity · "
-                f"^C quit · ^L clear[/]")
+        info = getattr(self, "_welcome_info_cache", {}) or {}
+        state = "hunting" if self.state == "hunting" else "ready"
+        text = (f"[{STATUS_GOOD}]● {state}[/] [{MUTED}]· {self._brain_label()} "
+                f"· target {self.target or 'none'} · jobs {info.get('jobs', 0)} "
+                f"· daemon {info.get('daemon', 'off')}  |  Enter send · "
+                f"Ctrl+J newline · Tab activity · ^C quit · ^L clear · /help[/]")
         if activity:
             text += f"  [{ACCENT}]{activity}[/]"
         if text != self._last_footer:
@@ -445,7 +509,9 @@ class Deck(App):
         for cls in (".turn", ".turn-label", ".sys-row"):
             for row in t.query(cls):
                 row.remove()
-        self._add_turn("assistant", WELCOME)
+        for row in t.query("#welcome"):
+            row.remove()
+        self._mount_welcome()
 
     # ------------------------------------------------------------ evidence
 
