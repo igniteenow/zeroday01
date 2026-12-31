@@ -324,11 +324,38 @@ class PentestAgent:
             except Exception:
                 self.planner = None
         self._known_paths: set[str] = set()
+        # Templated surface identity (/users/1 == /users/2 == the
+        # placeholder /users/<id>): frontier cells exist per template,
+        # so ID variants and placeholder paths never spawn a fresh
+        # round of every risk module (the /users/<id>/{id}/{id}…
+        # chain that took the demo hunt to 14k requests).
+        self._known_templates: set[str] = set()
+        self._frontier_covered_templates: set[tuple] = set()
         self._selected_skills: list[dict] = []
         self._skill_outcomes_recorded = False
         # Cross-worker trace consult: identical module+surface+auth
         # dispatches within one hunt are not repeated.
         self._dispatched_signatures: set[tuple] = set()
+        # Dispatch dedupe registry (speed): what each module has
+        # already been dispatched against, per actor (authenticated?).
+        # (module, auth) -> {(path, method): {params dispatched}}.
+        # A later dispatch (pivot/planner/frontier) whose surface is a
+        # subset is skipped; a partially-new surface is narrowed to
+        # the uncovered rows only. Coverage is recorded only when a
+        # module completes without stalling, so an errored module is
+        # never counted as having covered its surface.
+        self._module_coverage: dict[tuple, dict[tuple, set]] = {}
+        # Paths each module actually requested on the wire (transcript
+        # truth), used to resolve frontier cells a module already
+        # probed via its own hardcoded sweep.
+        self._module_requested: dict[str, set[str]] = {}
+        self._dedupe_stats: dict[str, int] = {
+            "skipped_dispatches": 0,
+            "narrowed_dispatches": 0,
+            "frontier_cells_resolved_by_coverage": 0,
+            "placeholder_paths_ignored": 0,
+            "template_variant_paths_ignored": 0,
+        }
         self._stack_sig = GENERIC_SIG
         self.info: dict = {
             "tech": [],
@@ -400,10 +427,91 @@ class PentestAgent:
         return bool(getattr(getattr(self, "session", None),
                             "authenticated", False))
 
+    def _ensure_dedupe_state(self) -> None:
+        """Lazy-init dedupe state (agents built via __new__ in tests
+        and partial construction must not crash dispatch)."""
+        d = self.__dict__
+        d.setdefault("_known_templates", set())
+        d.setdefault("_frontier_covered_templates", set())
+        d.setdefault("_module_coverage", {})
+        d.setdefault("_module_requested", {})
+        d.setdefault("_dedupe_stats", {
+            "skipped_dispatches": 0,
+            "narrowed_dispatches": 0,
+            "frontier_cells_resolved_by_coverage": 0,
+            "placeholder_paths_ignored": 0,
+            "template_variant_paths_ignored": 0,
+        })
+
+    @staticmethod
+    def _template_path(path: str) -> str:
+        """Surface-template identity: ID-like segments collapse.
+
+        ``/api/v1/users/1``, ``/api/v1/users/2`` and the placeholder
+        ``/api/v1/users/<id>`` are one surface template — a module run
+        against one representative has covered the template (IDOR-style
+        modules enumerate IDs inside their own run). Version segments
+        (``v1``/``v2``) and ordinary names stay distinct.
+        """
+        path = (path or "/").rstrip("/") or "/"
+        out = []
+        for seg in path.split("/"):
+            if not seg:
+                out.append(seg)
+            elif seg.isdigit() or (
+                    len(seg) >= 2 and seg[0] in "<{"
+                    and seg[-1] in ">}") or re.fullmatch(
+                    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", seg) or (
+                    len(seg) >= 16
+                    and re.fullmatch(r"[0-9a-fA-F]+", seg)):
+                out.append("{id}")
+            else:
+                out.append(seg)
+        return "/".join(out) or "/"
+
+    @staticmethod
+    def _is_placeholder_path(path: str) -> bool:
+        """True for non-concrete paths (``/users/<id>``, ``/x/{id}``).
+
+        A placeholder is a template annotation, not requestable
+        surface: seeding frontier cells for it makes modules append
+        their own ID segment, minting ``/users/<id>/{id}``, then
+        ``/{id}/{id}``… — one fresh 36-module round per round,
+        forever. Wave-1 surface is untouched; only frontier seeding
+        and late-path discovery ignore placeholders.
+        """
+        return any(len(seg) >= 2 and seg[0] in "<{"
+                   and seg[-1] in ">}"
+                   for seg in (path or "").split("/"))
+
+    def _cell_already_covered(self, path: str, module: str) -> str | None:
+        """Frontier state if prior module coverage already covers this
+        cell, else None. Wire truth first (module actually requested
+        the path in an earlier dispatch — e.g. its hardcoded sweep),
+        then dispatch coverage (module was dispatched over the path
+        and chose its probes; same 'resolved' semantics on_module
+        already applies). Actor is not distinguished here: the cell's
+        auth flag is a seed-time snapshot, not a distinct identity —
+        identity-diff is the auth-differential mechanism."""
+        if path in self._module_requested.get(module, ()):
+            return "tested"
+        for (name, _auth), cov in self._module_coverage.items():
+            if name == module and any(p == path for (p, _m) in cov):
+                return "resolved"
+        return None
+
     def _frontier_seed(self, paths, modules) -> int:
         """Add untested cells for (path × risk module × actor). Returns
-        how many new cells were created."""
+        how many new *untested* cells were created.
+
+        Placeholder paths never seed cells, ID variants of an
+        already-seeded template do not re-seed, and cells a module
+        already covered (dispatch or wire) seed as tested/resolved —
+        the frontier only dispatches genuinely untested surface.
+        """
         from .graph import normalize_path
+        self._ensure_dedupe_state()
         auth = self._auth_flag()
         added = 0
         for module in modules or []:
@@ -411,10 +519,30 @@ class PentestAgent:
                 self._frontier_modules.append(module)
         for raw in paths or []:
             path = normalize_path(raw)
+            if self._is_placeholder_path(path):
+                self._dedupe_stats["placeholder_paths_ignored"] += 1
+                continue
+            template = self._template_path(path)
             self._known_paths.add(path)
+            self._known_templates.add(template)
             for module in self._frontier_modules:
                 key = (path, module, auth)
-                if key not in self._frontier_cells:
+                if key in self._frontier_cells:
+                    continue
+                tkey = (template, module, auth)
+                if tkey in self._frontier_covered_templates:
+                    # Another concrete ID of this template already
+                    # has (or had) a cell for this module.
+                    self._dedupe_stats[
+                        "template_variant_paths_ignored"] += 1
+                    continue
+                self._frontier_covered_templates.add(tkey)
+                covered_state = self._cell_already_covered(path, module)
+                if covered_state:
+                    self._frontier_cells[key] = covered_state
+                    self._dedupe_stats[
+                        "frontier_cells_resolved_by_coverage"] += 1
+                else:
                     self._frontier_cells[key] = "untested"
                     added += 1
         return added
@@ -436,6 +564,7 @@ class PentestAgent:
                 {"path": p, "module": m, "authenticated": a}
                 for (p, m, a), s in sorted(cells.items())
                 if s == "untested"][:20],
+            "dedupe": dict(getattr(self, "_dedupe_stats", {}) or {}),
         }
 
     def _emit_frontier(self, label: str = "") -> None:
@@ -453,6 +582,7 @@ class PentestAgent:
         endpoints modules added to info. Credible discovery only —
         probed-and-404 paths from the transcript are not surface."""
         from .graph import normalize_path
+        self._ensure_dedupe_state()
         info = getattr(self, "info", None) or {}
         candidates = [str(p) for p in (info.get("endpoints") or [])]
         candidates += [str(getattr(f, "endpoint", "") or "")
@@ -468,6 +598,19 @@ class PentestAgent:
                 if host and host != (urlsplit(self.target).hostname or ""):
                     continue
             path = normalize_path(raw)
+            # Placeholder templates (/users/<id>) are not concrete
+            # surface, and an ID variant of a known template
+            # (/users/2 after /users/1) is not new surface either —
+            # both used to mint a fresh frontier round per round.
+            if self._is_placeholder_path(path):
+                self._dedupe_stats["placeholder_paths_ignored"] += 1
+                continue
+            if path not in self._known_paths and \
+                    self._template_path(path) in self._known_templates:
+                self._dedupe_stats[
+                    "template_variant_paths_ignored"] += 1
+                self._known_paths.add(path)
+                continue
             if path not in self._known_paths and \
                     not re.search(r"\.(js|css|png|jpe?g|gif|svg|ico|woff2?)$",
                                   path):
@@ -513,11 +656,25 @@ class PentestAgent:
         continues: the hunt ends because the frontier is empty, not
         because a wave happened to add no findings.
         """
+        self._ensure_dedupe_state()
         if modules:
             self._frontier_seed(sorted(self._known_paths), modules)
         rounds = 0
         while rounds < self.max_frontier_rounds:
             self._discover_new_paths()
+            # Cells already covered by an earlier dispatch (wave /
+            # pivot / planner — including a module's own hardcoded
+            # sweep hitting the path on the wire) resolve without a
+            # re-dispatch: identical module+endpoint probes are not
+            # repeated just because the frontier seeded late.
+            for key, state in list(self._frontier_cells.items()):
+                if state != "untested":
+                    continue
+                covered_state = self._cell_already_covered(key[0], key[1])
+                if covered_state:
+                    self._frontier_cells[key] = covered_state
+                    self._dedupe_stats[
+                        "frontier_cells_resolved_by_coverage"] += 1
             untested: dict[str, list[str]] = {}
             for (path, module, _auth), state in \
                     sorted(self._frontier_cells.items()):
@@ -532,24 +689,29 @@ class PentestAgent:
                         f"Frontier round {rounds}: dispatching {total} "
                         f"untested cell(s) across {len(untested)} module(s)")
             self._emit_frontier(f"round {rounds}")
-            for module in sorted(untested):
-                paths = sorted(set(untested[module]))
-                surface = [{"method": "GET", "path": p, "params": []}
-                           for p in paths]
-                # Preserve known params for these paths where we have them.
-                known = {r.get("path"): r for r in
-                         (self.info.get("surface") or [])
-                         if isinstance(r, dict)}
-                surface = [known.get(p, s) for p, s in zip(paths, surface)]
-                result = self._run_modules(
-                    [module], self._make_ctx(surface=surface,
-                                             endpoints=paths),
-                    label="frontier")
-                existing = {(f.title, f.endpoint) for f in self.findings}
-                self.findings.extend(
-                    f for f in result
-                    if (f.title, f.endpoint) not in existing)
-                self._raise_if_budget_exhausted()
+            # ONE dispatch for the whole round: _run_modules
+            # parallelizes across workers (timing/browser/raw modules
+            # still serialize) and narrows each module's ctx to its
+            # own uncovered paths. The old per-module loop ran every
+            # frontier round fully serially — 36 modules × ~20s a
+            # round on the demo, regardless of worker count.
+            paths = sorted({p for ps in untested.values() for p in ps})
+            surface = [{"method": "GET", "path": p, "params": []}
+                       for p in paths]
+            # Preserve known params for these paths where we have them.
+            known = {r.get("path"): r for r in
+                     (self.info.get("surface") or [])
+                     if isinstance(r, dict)}
+            surface = [known.get(p, s) for p, s in zip(paths, surface)]
+            result = self._run_modules(
+                sorted(untested),
+                self._make_ctx(surface=surface, endpoints=paths),
+                label="frontier")
+            existing = {(f.title, f.endpoint) for f in self.findings}
+            self.findings.extend(
+                f for f in result
+                if (f.title, f.endpoint) not in existing)
+            self._raise_if_budget_exhausted()
         snap = self.frontier_snapshot()
         snap["rounds"] = rounds
         if snap["untested"] == 0:
@@ -1641,7 +1803,96 @@ class PentestAgent:
                             f"from {cb.source} at {cb.timestamp} "
                             f"(token matched)"})
 
+    # ------------------------------------------------ dispatch dedupe
+
+    @staticmethod
+    def _ctx_surface_map(ctx) -> dict[tuple, set]:
+        """{(path, method): {params}} a dispatch would cover.
+
+        Surface rows carry method+params; bare endpoints cover the
+        path with no known params (method ""), so a later row naming
+        a new param on that path still counts as uncovered.
+        """
+        from .graph import normalize_path
+        out: dict[tuple, set] = {}
+        for row in getattr(ctx, "surface", None) or []:
+            if not isinstance(row, dict):
+                continue
+            path = normalize_path(row.get("path") or row.get("url")
+                                  or "/")
+            method = str(row.get("method") or "GET").upper()
+            params = {str(p) for p in (row.get("params") or [])}
+            out.setdefault((path, method), set()).update(params)
+        for ep in getattr(ctx, "endpoints", None) or []:
+            ref = (ep.get("path") or ep.get("url") or "") \
+                if isinstance(ep, dict) else str(ep)
+            if ref:
+                out.setdefault((normalize_path(ref), ""), set())
+        return out
+
+    def _uncovered_paths(self, name: str, ctx, auth: bool):
+        """(uncovered, covered) path sets for dispatching ``name``
+        over ``ctx`` as actor ``auth``, against the coverage registry.
+
+        A path is covered only when every (method, params) row for it
+        was already dispatched to this module as this actor — a new
+        param or method on a known path is new surface and re-runs.
+        """
+        surface_map = self._ctx_surface_map(ctx)
+        coverage = self._module_coverage.get((name, auth), {})
+        uncovered: set[str] = set()
+        covered_paths: set[str] = set()
+        for (path, method), params in surface_map.items():
+            if method == "":
+                # Bare endpoint: covered if the module was dispatched
+                # over the path in any form.
+                done = any(p == path for (p, _m) in coverage)
+            else:
+                done_params = coverage.get((path, method))
+                done = done_params is not None \
+                    and params <= done_params
+            (covered_paths if done else uncovered).add(path)
+        # A path with any uncovered row is uncovered, full stop.
+        covered_paths -= uncovered
+        return uncovered, covered_paths
+
+    @staticmethod
+    def _narrow_ctx(ctx, keep_paths: set):
+        """Ctx narrowed to ``keep_paths`` plus auth-context rows.
+
+        Login/register/root rows stay so a module can still establish
+        a session before probing the new surface; everything already
+        covered is dropped so surface-driven modules do not re-probe
+        it. ``ctx.info`` is shared unchanged (global target model).
+        """
+        from dataclasses import replace as _dc_replace
+        from .graph import normalize_path
+
+        def keep(path: str) -> bool:
+            p = normalize_path(path)
+            return p in keep_paths or p == "/" or bool(re.search(
+                r"/(login|register|signup|sign[-_]?in|auth)(/|$)", p))
+
+        surface = [r for r in (ctx.surface or [])
+                   if isinstance(r, dict)
+                   and keep(r.get("path") or r.get("url") or "/")]
+        endpoints = [e for e in (ctx.endpoints or [])
+                     if keep((e.get("path") or e.get("url") or "/")
+                             if isinstance(e, dict) else str(e))]
+        return _dc_replace(ctx, surface=surface, endpoints=endpoints)
+
+    def _record_module_coverage(self, name: str, ctx, auth: bool,
+                                requested: set) -> None:
+        """Record a completed (non-stalled) dispatch in the registry."""
+        coverage = self._module_coverage.setdefault((name, auth), {})
+        for key, params in self._ctx_surface_map(ctx).items():
+            coverage.setdefault(key, set()).update(params)
+        if requested:
+            self._module_requested.setdefault(name, set()).update(
+                requested)
+
     def _run_modules(self, names: list[str], ctx: AttackContext, label: str = "attack") -> list[Finding]:
+        self._ensure_dedupe_state()
         engine = AttackEngine()
         if self.enable_race is False:
             names = [n for n in names if n != "race_condition"]
@@ -1710,6 +1961,7 @@ class PentestAgent:
         results_by_name: dict[str, list[Finding]] = {}
         total = len(names)
         started: dict[str, float] = {}
+        dispatch_auth: dict[str, bool] = {}
         transcript_at: dict[str, int] = {}
         budget_stopped: list = []
         import time as _t
@@ -1865,13 +2117,24 @@ class PentestAgent:
             # paths the module chose not to probe are resolved (the
             # module had its chance — that is not "untested"); an
             # errored module stalls its cells, never silently tests.
-            _auth = self._auth_flag()
+            # Both actor variants resolve: the cell auth flag is a
+            # seed-time snapshot, and a session authenticating
+            # mid-wave must not leave seeded cells untested forever.
             for _p in _universe:
-                _key = (_p, name, _auth)
-                if _key in self._frontier_cells:
-                    self._frontier_cells[_key] = (
-                        "stalled" if _status == "stalled" else
-                        "tested" if _p in _mpaths else "resolved")
+                for _auth in (True, False):
+                    _key = (_p, name, _auth)
+                    if _key in self._frontier_cells:
+                        self._frontier_cells[_key] = (
+                            "stalled" if _status == "stalled" else
+                            "tested" if _p in _mpaths else "resolved")
+            # Dispatch dedupe registry: only a completed (non-stalled)
+            # dispatch counts as coverage — an errored module's
+            # surface stays uncovered so a later wave may retry it.
+            if _status != "stalled":
+                self._record_module_coverage(
+                    name, _mctx,
+                    dispatch_auth.get(name, self._auth_flag()),
+                    _requested)
             state["calls"] += 1
             if state["calls"] % 10 == 0:
                 self._emit_budget(f"after {state['calls']} module(s)")
@@ -1899,42 +2162,73 @@ class PentestAgent:
             print(f"    [{label}] {name}: skipped (resume — "
                   "already covered)")
 
+        def _skip_duplicate(name: str, reason: str) -> None:
+            rec = self._module_ledger.setdefault(
+                name, {"runs": 0, "findings": 0})
+            rec["skipped_duplicate"] = \
+                rec.get("skipped_duplicate", 0) + 1
+            self._dedupe_stats["skipped_dispatches"] += 1
+            self._emit({"type": "module", "name": name,
+                        "state": "skipped",
+                        "index": names.index(name) + 1,
+                        "total": total,
+                        "detail": f"dispatch dedupe: {reason}"})
+            self._trace(name, "decision",
+                        f"{name} dispatch skipped: {reason}")
+            self._ledger_write(lambda led, _n=name: led.record_capability(
+                kind="module", name=_n, outcome="skipped",
+                target=self.target, hunt_id=self.hunt_id,
+                detail={"reason": reason, "label": label}))
+
         runnable = []
         for name in names:
             if name in skipped_resume:
                 _skip_resume(name)
                 continue
-            # Cross-worker trace consult at dispatch: an identical
-            # module+surface+actor dispatch already ran this hunt —
-            # repeating it would re-send the same probes for no new
-            # information. Frontier dispatches carry only untested
-            # paths, so their signatures differ by construction.
             _mctx = ctx_by_module.get(name) or ctx
+            auth = self._auth_flag()
+            dispatch_auth[name] = auth
+            # Dispatch dedupe (coverage registry): identical
+            # module+endpoint+param+actor probes are not repeated
+            # across waves/frontier/planner. A dispatch whose whole
+            # surface this module already covered as this actor is
+            # skipped; a partially-new surface is narrowed to the
+            # uncovered rows (auth-context rows retained) so the
+            # module still runs once against every new surface.
+            if _mctx is not None:
+                uncovered, covered_paths = self._uncovered_paths(
+                    name, _mctx, auth)
+                if covered_paths and not uncovered:
+                    _skip_duplicate(
+                        name,
+                        f"module+surface+actor already covered "
+                        f"({len(covered_paths)} path(s), label={label})")
+                    continue
+                if covered_paths and uncovered:
+                    ctx_by_module[name] = self._narrow_ctx(
+                        _mctx, uncovered)
+                    _mctx = ctx_by_module[name]
+                    self._dedupe_stats["narrowed_dispatches"] += 1
+            # Cross-worker trace consult at dispatch (backstop): an
+            # identical module+surface+actor dispatch already ran
+            # this hunt — e.g. it errored, so no coverage was
+            # recorded, but repeating the exact dispatch in the same
+            # hunt still re-sends the same probes.
             _sig_paths = tuple(endpoint_paths(
                 getattr(_mctx, "endpoints", None),
                 getattr(_mctx, "surface", None))) if _mctx else ()
-            signature = (name, _sig_paths, self._auth_flag())
+            # Signature carries method+params too: same path with a
+            # new param is new surface, not an identical dispatch.
+            _sig_surface = tuple(sorted(
+                (p, m, tuple(sorted(params)))
+                for (p, m), params in
+                self._ctx_surface_map(_mctx).items())) if _mctx else ()
+            signature = (name, _sig_paths, _sig_surface, auth)
             if _sig_paths and signature in self._dispatched_signatures:
-                rec = self._module_ledger.setdefault(
-                    name, {"runs": 0, "findings": 0})
-                rec["skipped_duplicate"] = \
-                    rec.get("skipped_duplicate", 0) + 1
-                self._emit({"type": "module", "name": name,
-                            "state": "skipped",
-                            "index": names.index(name) + 1,
-                            "total": total,
-                            "detail": "prior trace: identical dispatch "
-                                      "already ran this hunt"})
-                self._trace(name, "decision",
-                            f"{name} dispatch skipped: identical "
-                            f"module+surface+actor already ran "
-                            f"({len(_sig_paths)} path(s))")
-                self._ledger_write(lambda led, _n=name: led.record_capability(
-                    kind="module", name=_n, outcome="skipped",
-                    target=self.target, hunt_id=self.hunt_id,
-                    detail={"reason": "identical dispatch already ran",
-                            "label": label}))
-                # The earlier dispatch already resolved these cells.
+                _skip_duplicate(
+                    name,
+                    f"identical module+surface+actor already ran "
+                    f"({len(_sig_paths)} path(s))")
                 continue
             if _sig_paths:
                 self._dispatched_signatures.add(signature)
@@ -2091,6 +2385,10 @@ class PentestAgent:
             self._discover_new_paths(result)
         if getattr(self, "_frontier_cells", None):
             self._emit_frontier(f"after {label} wave")
+        try:
+            self.info["dispatch_dedupe"] = dict(self._dedupe_stats)
+        except Exception:
+            pass
         return result
 
 
