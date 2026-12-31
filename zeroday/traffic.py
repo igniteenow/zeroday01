@@ -25,6 +25,14 @@ Honesty / safety rules, same as every other phase:
   operator-supplied CA bundle (``--upstream-ca``) for a lab PKI. There is
   deliberately no ``--insecure`` switch: a self-signed target fails honestly
   instead of silently training the operator to ignore TLS.
+* **Evidence is hash-addressed.** Every exchange's redacted canonical
+  form is stored once as an immutable ``sha256`` blob beside the DB
+  (deduplicated; identical exchanges share one blob), the row carries the
+  hash + an optimistic-lock ``version``, and
+  :func:`verify_evidence_offline` re-checks DB rows against blobs
+  read-only — a tampered blob or edited row fails verification instead
+  of being silently healed. :meth:`TrafficStore.retention_sweep` prunes
+  old exchanges and then unreferenced blobs.
 * Importing a HAR sends nothing. Imported endpoints/params feed the dual
   graph (and, via :func:`traffic_surface`, hunt enumeration) — observation,
   not traffic.
@@ -40,6 +48,7 @@ import json
 import os
 import re
 import secrets as _secrets
+import tempfile
 import sqlite3
 import threading
 import ssl
@@ -76,8 +85,25 @@ CREATE TABLE IF NOT EXISTS exchanges (
     request_bytes INTEGER NOT NULL DEFAULT 0,
     response_bytes INTEGER NOT NULL DEFAULT 0,
     tls INTEGER NOT NULL DEFAULT 0,
-    note TEXT NOT NULL DEFAULT ''
+    note TEXT NOT NULL DEFAULT '',
+    evidence_sha256 TEXT NOT NULL DEFAULT '',
+    version INTEGER NOT NULL DEFAULT 1
 );
+CREATE TABLE IF NOT EXISTS websocket_frames (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    exchange_id INTEGER NOT NULL,
+    ts REAL NOT NULL,
+    direction TEXT NOT NULL,
+    opcode INTEGER NOT NULL,
+    opcode_name TEXT NOT NULL DEFAULT '',
+    fin INTEGER NOT NULL DEFAULT 1,
+    masked INTEGER NOT NULL DEFAULT 0,
+    payload_len INTEGER NOT NULL DEFAULT 0,
+    payload_sha256 TEXT NOT NULL DEFAULT '',
+    payload_preview TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_ws_frames_exchange
+    ON websocket_frames(exchange_id);
 CREATE INDEX IF NOT EXISTS idx_exchanges_host ON exchanges(host);
 CREATE INDEX IF NOT EXISTS idx_exchanges_source ON exchanges(source);
 """
@@ -164,6 +190,8 @@ class Exchange:
     response_bytes: int = 0
     tls: bool = False
     note: str = ""
+    evidence_sha256: str = ""
+    version: int = 1
 
     def as_dict(self) -> dict:
         return {
@@ -181,6 +209,8 @@ class Exchange:
             "request_bytes": self.request_bytes,
             "response_bytes": self.response_bytes,
             "tls": self.tls, "note": self.note,
+            "evidence_sha256": self.evidence_sha256,
+            "version": self.version,
         }
 
     def summary(self) -> str:
@@ -191,13 +221,314 @@ class Exchange:
                 f"{self.scope_tag}){dur}")
 
 
+# --------------------------------------------------------------------------- #
+# Hash-addressed immutable evidence blobs + offline verification
+# --------------------------------------------------------------------------- #
+
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+WS_OPCODES = {0: "continuation", 1: "text", 2: "binary", 8: "close",
+              9: "ping", 10: "pong"}
+
+
+class EvidenceTamperError(RuntimeError):
+    """A blob's bytes no longer hash to its address (or a row's canonical
+    form no longer hashes to the recorded evidence hash)."""
+
+
+class OptimisticLockError(RuntimeError):
+    """An exchange update carried a stale ``expected_version``."""
+
+
+def canonical_evidence(ex: Exchange) -> bytes:
+    """Canonical redacted bytes an evidence blob holds for ``ex``.
+
+    Identity fields (row id, exchange id, timestamp, duration, version)
+    are excluded so identical exchanges deduplicate to one blob; every
+    content field is included so editing any of them in the DB breaks
+    verification against the recorded hash."""
+    payload = {
+        "v": 1, "source": ex.source, "scope_tag": ex.scope_tag,
+        "scope_host": ex.scope_host, "method": ex.method, "url": ex.url,
+        "host": ex.host, "path": ex.path,
+        "request_headers": ex.request_headers,
+        "request_body": ex.request_body, "status": ex.status,
+        "response_headers": ex.response_headers,
+        "response_body": ex.response_body, "note": ex.note,
+        "request_bytes": ex.request_bytes,
+        "response_bytes": ex.response_bytes, "tls": ex.tls,
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False).encode("utf-8")
+
+
+def evidence_sha256(ex: Exchange) -> str:
+    return hashlib.sha256(canonical_evidence(ex)).hexdigest()
+
+
+def verify_blob_bytes(data: bytes, sha256: str) -> bool:
+    return bool(_SHA256_RE.match(sha256 or "")) and \
+        hashlib.sha256(data).hexdigest() == sha256
+
+
+def verify_blob_file(path: str | Path,
+                     expected_sha256: str | None = None) -> dict:
+    """Offline check of one blob file (expected hash defaults to the
+    filename, which is its address)."""
+    p = Path(path)
+    expected = (expected_sha256 or p.name).lower()
+    if not p.exists():
+        return {"path": str(p), "sha256": expected, "ok": False,
+                "error": "missing"}
+    data = p.read_bytes()
+    actual = hashlib.sha256(data).hexdigest()
+    return {"path": str(p), "sha256": expected, "actual_sha256": actual,
+            "size": len(data), "ok": actual == expected,
+            "error": "" if actual == expected else "hash mismatch (tampered)"}
+
+
+class EvidenceBlobStore:
+    """``<root>/sha256/<ab>/<full-hash>`` immutable blob files.
+
+    Writes are atomic (temp file + hard link, so an existing blob is
+    never overwritten), files are ``0444``, and reads re-hash the bytes:
+    a tampered blob raises instead of being served or healed."""
+
+    def __init__(self, root: str | Path) -> None:
+        self.root = Path(root).expanduser()
+        self._lock = threading.RLock()
+
+    def path_for(self, sha256: str) -> Path:
+        sha = (sha256 or "").lower()
+        if not _SHA256_RE.match(sha):
+            raise ValueError(f"not a sha256 address: {sha256!r}")
+        return self.root / "sha256" / sha[:2] / sha
+
+    def exists(self, sha256: str) -> bool:
+        try:
+            return self.path_for(sha256).exists()
+        except ValueError:
+            return False
+
+    def put(self, data: bytes) -> str:
+        """Store ``data`` once; returns its sha256. Dedupe: an existing
+        blob is verified, never rewritten."""
+        sha = hashlib.sha256(data).hexdigest()
+        dest = self.path_for(sha)
+        with self._lock:
+            if dest.exists():
+                if not verify_blob_file(dest, sha)["ok"]:
+                    raise EvidenceTamperError(
+                        f"evidence blob {sha} exists but fails its hash "
+                        "check — refusing to overwrite immutable evidence")
+                return sha
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=str(dest.parent),
+                                       prefix=".tmp-")
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.chmod(tmp, 0o444)
+                try:
+                    os.link(tmp, dest)   # fails if a racer landed first
+                except FileExistsError:
+                    if not verify_blob_file(dest, sha)["ok"]:
+                        raise EvidenceTamperError(
+                            f"evidence blob {sha} fails its hash check")
+            finally:
+                # NOTE: tmp is hard-linked to dest — never chmod it
+                # here or the immutable blob becomes writable.
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            return sha
+
+    def get(self, sha256: str) -> bytes:
+        """Verified read: raises on missing or tampered blobs."""
+        dest = self.path_for(sha256)
+        if not dest.exists():
+            raise FileNotFoundError(f"evidence blob missing: {sha256}")
+        data = dest.read_bytes()
+        if not verify_blob_bytes(data, sha256.lower()):
+            raise EvidenceTamperError(
+                f"evidence blob {sha256} fails its hash check (tampered)")
+        return data
+
+    def verify(self, sha256: str) -> dict:
+        try:
+            return verify_blob_file(self.path_for(sha256), sha256.lower())
+        except ValueError as e:
+            return {"path": "", "sha256": sha256, "ok": False,
+                    "error": str(e)}
+
+    def delete(self, sha256: str) -> bool:
+        """Retention-only removal (blobs are otherwise immutable)."""
+        dest = self.path_for(sha256)
+        with self._lock:
+            if not dest.exists():
+                return False
+            try:
+                os.chmod(dest, 0o600)
+            except OSError:
+                pass
+            dest.unlink()
+            return True
+
+    def list_shas(self) -> list[str]:
+        base = self.root / "sha256"
+        if not base.exists():
+            return []
+        return sorted(p.name for p in base.glob("*/*")
+                      if _SHA256_RE.match(p.name) and p.is_file())
+
+    def stats(self) -> dict:
+        shas = self.list_shas()
+        total = 0
+        for sha in shas:
+            try:
+                total += self.path_for(sha).stat().st_size
+            except OSError:
+                pass
+        return {"root": str(self.root), "blobs": len(shas),
+                "bytes": total}
+
+
+def _exchange_from_row(row) -> Exchange:
+    keys = set(row.keys())
+    return Exchange(
+        id=int(row["id"]), exchange_id=row["exchange_id"],
+        ts=float(row["ts"]), source=row["source"],
+        scope_tag=row["scope_tag"], scope_host=row["scope_host"],
+        method=row["method"], url=row["url"], host=row["host"],
+        path=row["path"],
+        request_headers=json.loads(row["request_headers"] or "{}"),
+        request_body=row["request_body"], status=row["status"],
+        response_headers=json.loads(row["response_headers"] or "{}"),
+        response_body=row["response_body"],
+        duration_ms=row["duration_ms"],
+        request_bytes=int(row["request_bytes"]),
+        response_bytes=int(row["response_bytes"]),
+        tls=bool(row["tls"]), note=row["note"],
+        evidence_sha256=row["evidence_sha256"]
+        if "evidence_sha256" in keys else "",
+        version=int(row["version"]) if "version" in keys else 1)
+
+
+def export_evidence_manifest(store: "TrafficStore") -> dict:
+    """Portable manifest (ids + hashes + versions) to verify a copied
+    DB/blob tree against later, offline."""
+    rows = store.list(limit=1000000)
+    return {
+        "format": "zeroday-evidence-manifest/1",
+        "generated": _now_iso(),
+        "exchanges": [{"id": ex.id, "exchange_id": ex.exchange_id,
+                       "evidence_sha256": ex.evidence_sha256,
+                       "version": ex.version}
+                      for ex in reversed(rows)],
+        "blobs": store.blobs.list_shas(),
+    }
+
+
+def verify_evidence_offline(db_path: str | Path,
+                            blob_dir: str | Path | None = None,
+                            manifest: dict | str | Path | None = None
+                            ) -> dict:
+    """Read-only verification of a traffic DB + blob tree.
+
+    Opens SQLite ``mode=ro`` and never writes: missing evidence is
+    reported, not backfilled/healed. Checks, per exchange: a hash is
+    recorded, the blob exists, the blob bytes hash to their address,
+    and the row's canonical form hashes to the recorded hash (so DB
+    edits are caught too). With ``manifest`` (dict or JSON path) the
+    recorded hashes/versions must also match the manifest."""
+    db = Path(db_path).expanduser()
+    blobs = EvidenceBlobStore(
+        Path(blob_dir).expanduser() if blob_dir
+        else Path(os.environ.get("ZERODAY_TRAFFIC_BLOB_DIR",
+                                 db.parent / "blobs")))
+    report = {"ok": False, "db": str(db), "blob_dir": str(blobs.root),
+              "checked": 0, "verified": 0, "missing": [], "tampered": [],
+              "mismatched": [], "orphan_blobs": [], "errors": []}
+    if not db.exists():
+        report["errors"].append(f"traffic DB not found: {db}")
+        return report
+    manifest_rows: dict[str, dict] = {}
+    if manifest is not None:
+        try:
+            data = manifest if isinstance(manifest, dict) else \
+                json.loads(Path(manifest).read_text(encoding="utf-8"))
+            manifest_rows = {r["exchange_id"]: r
+                             for r in data.get("exchanges", [])}
+        except Exception as e:
+            report["errors"].append(f"bad manifest: {e}")
+            return report
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(exchanges)")}
+        if "evidence_sha256" not in cols:
+            report["errors"].append(
+                "exchanges table has no evidence_sha256 column "
+                "(pre-evidence DB; open it once with TrafficStore to "
+                "migrate + backfill, then verify)")
+            return report
+        rows = conn.execute("SELECT * FROM exchanges ORDER BY id").fetchall()
+    finally:
+        conn.close()
+    referenced: set[str] = set()
+    for row in rows:
+        ex = _exchange_from_row(row)
+        report["checked"] += 1
+        sha = (ex.evidence_sha256 or "").lower()
+        if not _SHA256_RE.match(sha):
+            report["missing"].append(ex.exchange_id)
+            continue
+        referenced.add(sha)
+        blob = blobs.verify(sha)
+        if blob["error"] == "missing":
+            report["missing"].append(ex.exchange_id)
+            continue
+        if not blob["ok"]:
+            report["tampered"].append(ex.exchange_id)
+            continue
+        if evidence_sha256(ex) != sha:
+            report["mismatched"].append(ex.exchange_id)
+            continue
+        want = manifest_rows.get(ex.exchange_id)
+        if manifest_rows and (want is None
+                              or want.get("evidence_sha256") != sha
+                              or int(want.get("version", ex.version))
+                              != ex.version):
+            report["mismatched"].append(ex.exchange_id)
+            continue
+        report["verified"] += 1
+    report["orphan_blobs"] = [s for s in blobs.list_shas()
+                              if s not in referenced]
+    report["deduped_blobs"] = len(referenced)
+    report["ok"] = (not report["missing"] and not report["tampered"]
+                    and not report["mismatched"]
+                    and not report["errors"])
+    return report
+
+
 class TrafficStore:
     """SQLite exchange store. Writes are redacted at this boundary — there
     is no code path that persists a raw credential."""
 
-    def __init__(self, db_path: str | Path | None = None) -> None:
+    def __init__(self, db_path: str | Path | None = None, *,
+                 blob_dir: str | Path | None = None,
+                 evidence: bool = True) -> None:
         self.path = Path(db_path).expanduser() if db_path \
             else default_traffic_path()
+        self.evidence_enabled = bool(evidence)
+        env_blob = os.environ.get("ZERODAY_TRAFFIC_BLOB_DIR")
+        self.blobs = EvidenceBlobStore(
+            Path(blob_dir).expanduser() if blob_dir
+            else Path(env_blob).expanduser() if env_blob
+            else self.path.parent / "blobs")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(self.path.parent, 0o700)
@@ -210,7 +541,19 @@ class TrafficStore:
         self._conn.execute("PRAGMA busy_timeout = 10000")
         self._conn.execute("PRAGMA journal_mode = WAL")
         self._conn.executescript(_SCHEMA)
+        cols = {r[1] for r in
+                self._conn.execute("PRAGMA table_info(exchanges)")}
+        if "evidence_sha256" not in cols:
+            self._conn.execute(
+                "ALTER TABLE exchanges ADD COLUMN evidence_sha256 "
+                "TEXT NOT NULL DEFAULT ''")
+        if "version" not in cols:
+            self._conn.execute(
+                "ALTER TABLE exchanges ADD COLUMN version "
+                "INTEGER NOT NULL DEFAULT 1")
         self._conn.commit()
+        if self.evidence_enabled:
+            self._backfill_evidence()
         try:
             os.chmod(self.path, 0o600)
         except OSError:
@@ -232,6 +575,29 @@ class TrafficStore:
         return False
 
     # ------------------------------------------------------------- write
+    def _backfill_evidence(self) -> int:
+        """Mint blobs for pre-evidence rows (migration path). Best
+        effort per row; verification stays read-only and honest."""
+        done = 0
+        try:
+            rows = self._conn.execute(
+                "SELECT * FROM exchanges WHERE evidence_sha256=''").fetchall()
+        except sqlite3.Error:
+            return 0
+        for row in rows:
+            try:
+                ex = _exchange_from_row(row)
+                sha = self.blobs.put(canonical_evidence(ex))
+                self._conn.execute(
+                    "UPDATE exchanges SET evidence_sha256=? WHERE id=?",
+                    (sha, ex.id))
+                done += 1
+            except Exception:
+                continue
+        if done:
+            self._conn.commit()
+        return done
+
     def record(self, *, method: str = "GET", url: str = "",
                request_headers: dict | None = None, request_body=None,
                status: int | None = None,
@@ -264,6 +630,8 @@ class TrafficStore:
             tls=(parts.scheme == "https"),
             note=_scrub(note)[:500],
         )
+        if self.evidence_enabled:
+            ex.evidence_sha256 = self.blobs.put(canonical_evidence(ex))
         with self._lock:
             return self._insert(ex)
 
@@ -272,34 +640,23 @@ class TrafficStore:
             "INSERT INTO exchanges (exchange_id, ts, source, scope_tag,"
             " scope_host, method, url, host, path, request_headers,"
             " request_body, status, response_headers, response_body,"
-            " duration_ms, request_bytes, response_bytes, tls, note)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " duration_ms, request_bytes, response_bytes, tls, note,"
+            " evidence_sha256, version)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (ex.exchange_id, ex.ts, ex.source, ex.scope_tag, ex.scope_host,
              ex.method, ex.url, ex.host, ex.path,
              json.dumps(ex.request_headers), ex.request_body, ex.status,
              json.dumps(ex.response_headers), ex.response_body,
              ex.duration_ms, ex.request_bytes, ex.response_bytes,
-             1 if ex.tls else 0, ex.note))
+             1 if ex.tls else 0, ex.note, ex.evidence_sha256,
+             ex.version))
         self._conn.commit()
         ex.id = int(cur.lastrowid or 0)
         return ex
 
     # -------------------------------------------------------------- read
     def _row(self, row) -> Exchange:
-        return Exchange(
-            id=int(row["id"]), exchange_id=row["exchange_id"],
-            ts=float(row["ts"]), source=row["source"],
-            scope_tag=row["scope_tag"], scope_host=row["scope_host"],
-            method=row["method"], url=row["url"], host=row["host"],
-            path=row["path"],
-            request_headers=json.loads(row["request_headers"] or "{}"),
-            request_body=row["request_body"], status=row["status"],
-            response_headers=json.loads(row["response_headers"] or "{}"),
-            response_body=row["response_body"],
-            duration_ms=row["duration_ms"],
-            request_bytes=int(row["request_bytes"]),
-            response_bytes=int(row["response_bytes"]),
-            tls=bool(row["tls"]), note=row["note"])
+        return _exchange_from_row(row)
 
     def get(self, selector) -> Exchange | None:
         with self._lock:
@@ -352,8 +709,176 @@ class TrafficStore:
             "SELECT source, COUNT(*) c FROM exchanges GROUP BY source")}
         by_tag = {r["scope_tag"]: int(r["c"]) for r in self._conn.execute(
             "SELECT scope_tag, COUNT(*) c FROM exchanges GROUP BY scope_tag")}
+        try:
+            ws = int(self._conn.execute(
+                "SELECT COUNT(*) c FROM websocket_frames").fetchone()["c"])
+        except sqlite3.Error:
+            ws = 0
         return {"path": str(self.path), "exchanges": self.count(),
-                "by_source": by_source, "by_scope_tag": by_tag}
+                "by_source": by_source, "by_scope_tag": by_tag,
+                "evidence": self.blobs.stats(),
+                "websocket_frames": ws}
+
+    # ------------------------------------------- evidence / versioning
+    def update_exchange(self, selector, *, expected_version: int,
+                        note: str) -> Exchange:
+        """Annotate an exchange under optimistic locking.
+
+        Content fields are immutable evidence; only ``note`` may change,
+        and only if ``expected_version`` still matches — a stale writer
+        gets :class:`OptimisticLockError` and nothing changes. A
+        successful update mints a new evidence blob and bumps
+        ``version`` (the old blob becomes retention-eligible)."""
+        with self._lock:
+            ex = self._get(selector)
+            if ex is None:
+                raise KeyError(f"no exchange {selector!r}")
+            if int(expected_version) != ex.version:
+                raise OptimisticLockError(
+                    f"exchange {ex.exchange_id} is at version "
+                    f"{ex.version}, not {expected_version} — re-read "
+                    "before annotating")
+            ex.note = _scrub(note)[:500]
+            new_sha = self.blobs.put(canonical_evidence(ex)) \
+                if self.evidence_enabled else ex.evidence_sha256
+            cur = self._conn.execute(
+                "UPDATE exchanges SET note=?, evidence_sha256=?, "
+                "version=version+1 WHERE id=? AND version=?",
+                (ex.note, new_sha, ex.id, ex.version))
+            if cur.rowcount != 1:
+                self._conn.rollback()
+                raise OptimisticLockError(
+                    f"exchange {ex.exchange_id} changed concurrently")
+            self._conn.commit()
+            ex.evidence_sha256 = new_sha
+            ex.version += 1
+            return ex
+
+    # Back-compat-friendly alias: annotating is the only update.
+    annotate_exchange = update_exchange
+
+    def verify_evidence(self, selector=None) -> dict:
+        """Verify one exchange (or the whole store) against its blob."""
+        if selector is None:
+            return verify_evidence_offline(self.path, self.blobs.root)
+        ex = self.get(selector)
+        if ex is None:
+            return {"ok": False, "errors": [f"no exchange {selector!r}"]}
+        blob = self.blobs.verify(ex.evidence_sha256) \
+            if ex.evidence_sha256 else {"ok": False, "error": "missing"}
+        canonical_ok = bool(ex.evidence_sha256) and \
+            evidence_sha256(ex) == ex.evidence_sha256
+        return {"ok": bool(blob["ok"] and canonical_ok),
+                "exchange_id": ex.exchange_id, "id": ex.id,
+                "evidence_sha256": ex.evidence_sha256,
+                "version": ex.version, "blob": blob,
+                "canonical_ok": canonical_ok}
+
+    def retention_sweep(self, *, max_age_days: float | None = None,
+                        max_age_seconds: float | None = None,
+                        max_exchanges: int | None = None,
+                        dry_run: bool = False,
+                        now: float | None = None) -> dict:
+        """Prune exchanges past the age/count limits, then delete blobs
+        no surviving exchange references. ``dry_run`` reports only."""
+        now = time.time() if now is None else now
+        cutoff = None
+        if max_age_seconds is not None:
+            cutoff = now - float(max_age_seconds)
+        elif max_age_days is not None:
+            cutoff = now - float(max_age_days) * 86400
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, ts, evidence_sha256 FROM exchanges "
+                "ORDER BY id DESC").fetchall()
+            doomed: set[int] = set()
+            if cutoff is not None:
+                doomed |= {int(r["id"]) for r in rows
+                           if float(r["ts"]) < cutoff}
+            if max_exchanges is not None:
+                keep = {int(r["id"]) for r in rows[:max(0, int(max_exchanges))]}
+                doomed |= {int(r["id"]) for r in rows} - keep
+            surviving_shas = {r["evidence_sha256"] for r in rows
+                              if int(r["id"]) not in doomed
+                              and r["evidence_sha256"]}
+            orphan_blobs = [s for s in self.blobs.list_shas()
+                            if s not in surviving_shas]
+            result = {"dry_run": bool(dry_run),
+                      "deleted_exchanges": len(doomed),
+                      "deleted_ids": sorted(doomed),
+                      "deleted_blobs": len(orphan_blobs),
+                      "orphan_blobs": orphan_blobs,
+                      "kept_exchanges": len(rows) - len(doomed)}
+            if dry_run:
+                return result
+            if doomed:
+                marks = ",".join("?" * len(doomed))
+                self._conn.execute(
+                    f"DELETE FROM websocket_frames WHERE exchange_id "
+                    f"IN ({marks})", sorted(doomed))
+                self._conn.execute(
+                    f"DELETE FROM exchanges WHERE id IN ({marks})",
+                    sorted(doomed))
+                self._conn.commit()
+            removed = 0
+            for sha in orphan_blobs:
+                if self.blobs.delete(sha):
+                    removed += 1
+            result["deleted_blobs"] = removed
+            return result
+
+    # ------------------------------------------------- websocket frames
+    def record_websocket_frame(self, exchange_selector, *,
+                               direction: str, opcode: int,
+                               fin: bool = True, masked: bool = False,
+                               payload_len: int = 0,
+                               payload_sha256: str = "",
+                               payload_preview: str = "",
+                               ts: float | None = None) -> dict:
+        """Capture one relayed frame's metadata (+ redacted text
+        preview). Payload bytes themselves are hashed, not stored."""
+        with self._lock:
+            ex = self._get(exchange_selector) \
+                if not isinstance(exchange_selector, int) else None
+            exchange_pk = int(exchange_selector) if ex is None else ex.id
+            cur = self._conn.execute(
+                "INSERT INTO websocket_frames (exchange_id, ts, "
+                "direction, opcode, opcode_name, fin, masked, "
+                "payload_len, payload_sha256, payload_preview) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (exchange_pk, time.time() if ts is None else ts,
+                 direction, int(opcode),
+                 WS_OPCODES.get(int(opcode), f"opcode-{opcode}"),
+                 1 if fin else 0, 1 if masked else 0,
+                 int(payload_len), payload_sha256 or "",
+                 _scrub(payload_preview)[:2048]))
+            self._conn.commit()
+            return {"id": int(cur.lastrowid or 0),
+                    "exchange_id": exchange_pk, "direction": direction,
+                    "opcode": int(opcode),
+                    "opcode_name": WS_OPCODES.get(int(opcode), ""),
+                    "fin": bool(fin), "masked": bool(masked),
+                    "payload_len": int(payload_len),
+                    "payload_sha256": payload_sha256 or ""}
+
+    def websocket_frames(self, selector, limit: int = 1000) -> list[dict]:
+        with self._lock:
+            ex = self._get(selector)
+            if ex is None:
+                return []
+            rows = self._conn.execute(
+                "SELECT * FROM websocket_frames WHERE exchange_id=? "
+                "ORDER BY id LIMIT ?", (ex.id, max(1, int(limit))))
+            return [{"id": int(r["id"]), "exchange_id": int(r["exchange_id"]),
+                     "ts": float(r["ts"]), "direction": r["direction"],
+                     "opcode": int(r["opcode"]),
+                     "opcode_name": r["opcode_name"],
+                     "fin": bool(r["fin"]), "masked": bool(r["masked"]),
+                     "payload_len": int(r["payload_len"]),
+                     "payload_sha256": r["payload_sha256"],
+                     "payload_preview": r["payload_preview"]}
+                    for r in rows]
+
 
 
 def render_traffic(exchanges: list[Exchange]) -> str:
@@ -513,7 +1038,9 @@ def export_har(exchanges: list[Exchange]) -> dict:
             "cache": {}, "timings": {"send": 0, "wait": ex.duration_ms or 0,
                                      "receive": 0},
             "_zeroday": {"exchange_id": ex.exchange_id, "source": ex.source,
-                         "scope_tag": ex.scope_tag, "note": ex.note},
+                         "scope_tag": ex.scope_tag, "note": ex.note,
+                         "evidence_sha256": ex.evidence_sha256,
+                         "version": ex.version},
         })
     return {"log": {"version": "1.2",
                     "creator": {"name": "zeroday", "version": "1.0.0"},
