@@ -270,10 +270,14 @@ class Browser:
         # while returning True — execution/fetch proof then never happens.
         if not self._ensure_sync():
             return False
-        try:
-            self._page.add_init_script(_INSTRUMENT)
-        except Exception:
-            pass
+        # Register the instrument ONCE: add_init_script accumulates, so
+        # re-adding per navigation made every later page run N copies.
+        if not getattr(self, "_instrumented", False):
+            try:
+                self._page.add_init_script(_INSTRUMENT)
+                self._instrumented = True
+            except Exception:
+                pass
         # Reset canary state before navigating: a same-document (hash)
         # navigation does not rerun the init script, so a previous probe's
         # flag/sinks would leak into this one and fake an early exit (and,
@@ -390,12 +394,21 @@ class Browser:
             routes[r] = list(COMMON_XSS_PARAMS)
         for s in surface:
             path = s.get("path", "")
-            if path:
-                params = s.get("params") or list(COMMON_XSS_PARAMS[:4])
-                routes.setdefault(path, [])
-                for p in params:
-                    if p not in routes[path]:
-                        routes[path].append(p)
+            # API/file surface cannot reflect into a DOM sink in the
+            # browser — visiting /api/... and /rest/... routes was pure
+            # navigation cost. Only page-shaped paths get taint visits.
+            if not path or path.startswith(
+                    ("/api/", "/rest/", "/ftp/", "/assets/",
+                     "/infrastructure/")) \
+                    or "{" in path \
+                    or re.search(r"\.(?:json|js|css|png|jpe?g|svg|ico|"
+                                 r"xml|txt|md|pdf|map|woff2?)$", path, re.I):
+                continue
+            params = s.get("params") or list(COMMON_XSS_PARAMS[:4])
+            routes.setdefault(path, [])
+            for p in params:
+                if p not in routes[path]:
+                    routes[path].append(p)
 
         # Phase 1: taint. One navigation per route with distinct markers.
         # Hash-routed SPAs reflect at `#/route`, path-routed at `/route`; try
@@ -407,7 +420,8 @@ class Browser:
             qs = urlencode(markers)
             route = path.lstrip("/")
             # Early-exit as soon as any marker reaches a sink; a negative
-            # route pays only the reduced 900ms settle (was a fixed 2s).
+            # route pays only the reduced 650ms settle (was a fixed 2s;
+            # live Juice sink writes land ~0.4s after domcontentloaded).
             marker_poll = (
                 "() => { const d = (window.__ROBO_SINKS__ || [])"
                 ".map(x => x.data || '').join(''); return "
@@ -417,12 +431,17 @@ class Browser:
             for form in (f"/#/{route}", f"/{route}"):
                 self._console.clear()
                 self._goto_sync(f"{self.base_url}{form}?{qs}",
-                                settle_ms=900, poll_js=marker_poll)
+                                settle_ms=650, poll_js=marker_poll)
                 sinks = self._evaluate_sync("window.__ROBO_SINKS__") or []
                 data = "".join((x.get("data") or "") for x in sinks if isinstance(x, dict))
                 hits = [p for p, m in markers.items()
-                        if m in data and (path, p) not in reflecting]
-                reflecting.extend((path, p) for p in hits)
+                        if m in data
+                        and (path, p) not in [(a, b) for a, b, _ in reflecting]]
+                # Remember WHICH routing form reflected (hash vs path):
+                # phase 2 then visits only that form instead of both.
+                reflecting.extend(
+                    (path, p, "/#" if form.startswith("/#/") else "")
+                    for p in hits)
                 if hits:
                     break  # this routing form reflected; don't retry the other
 
@@ -432,32 +451,42 @@ class Browser:
         # many paths — collapse to a single finding, not one per route alias.
         confirmed_by_param: dict[str, tuple[str, list[str], str, str]] = {}
         suspected_by_param: dict[str, tuple[str, list[str]]] = {}
-        for path, param in reflecting:
+        # Visit once per param, not once per route alias: try the first
+        # reflecting path; only if every payload fails there do we spend
+        # visits on the next alias. One param = one vuln either way.
+        by_param: dict[str, list[tuple[str, str]]] = {}
+        for path, param, prefix in reflecting:
+            by_param.setdefault(param, []).append((path, prefix))
+        for param, aliases in by_param.items():
             tok = _token()
-            route = path.lstrip("/")
             executed = False
-            for tmpl in _CANARY_PAYLOADS:
-                payload = tmpl.format(c=_CANARY_FMT.format(tok=tok))
-                qs = urlencode({param: payload})
-                for form in (f"/#/{route}", f"/{route}"):
+            hit_path, hit_tmpl = aliases[0][0], ""
+            for path, prefix in aliases:
+                route = path.lstrip("/")
+                for tmpl in _CANARY_PAYLOADS:
+                    payload = tmpl.format(c=_CANARY_FMT.format(tok=tok))
+                    qs = urlencode({param: payload})
                     self._console.clear()
                     # Canary-flag poll returns on execution; negatives
-                    # pay 700ms, not the old fixed 2s.
-                    self._goto_sync(f"{self.base_url}{form}?{qs}",
-                                    settle_ms=700)
-                    fired = f"__ROBO_XSS_CONFIRMED_{tok}__" in "\n".join(self._console)
+                    # pay 600ms, not the old fixed 2s.
+                    self._goto_sync(
+                        f"{self.base_url}{prefix}/{route}?{qs}",
+                        settle_ms=600)
+                    fired = f"__ROBO_XSS_CONFIRMED_{tok}__" in \
+                        "\n".join(self._console)
                     flag = self._evaluate_sync("window.__ROBO_XSS_HIT__")
                     if fired or flag == tok:
                         executed = True
+                        hit_path, hit_tmpl = path, tmpl
                         break
                 if executed:
                     break
+            all_paths = [p for p, _ in aliases]
             if executed:
-                cur = confirmed_by_param.get(param, (path, [], "", ""))
-                confirmed_by_param[param] = (cur[0], cur[1] + [path], tok, tmpl)
+                confirmed_by_param[param] = (hit_path, all_paths, tok,
+                                             hit_tmpl)
             else:
-                cur = suspected_by_param.get(param, (path, []))
-                suspected_by_param[param] = (cur[0], cur[1] + [path])
+                suspected_by_param[param] = (aliases[0][0], all_paths)
 
         for param, (path, paths, tok, tmpl) in confirmed_by_param.items():
             routes_note = f" (reachable via {len(paths)} routes: {', '.join(sorted(paths)[:6])})" if len(paths) > 1 else ""
@@ -507,8 +536,10 @@ class Browser:
             return []
         findings: list[Finding] = []
         targets = pages or [self.base_url + "/"]
-        for url in targets[:10]:
-            self._goto_sync(url, settle_ms=900)
+        # Storage is origin-scoped: duplicate URLs re-read the same
+        # store. Dedupe, and 450ms is ample for bootstrap writes.
+        for url in list(dict.fromkeys(targets))[:10]:
+            self._goto_sync(url, settle_ms=450)
             store = self._storage()
             blobs: list[tuple[str, str]] = []
             for scope, obj in (("localStorage", store.get("localStorage", {})),
@@ -561,7 +592,7 @@ class Browser:
                     continue
                 seen.add(key)
                 url = f"{self.base_url}{path}?{urlencode({p: evil})}"
-                self._goto_sync(url, settle_ms=700)
+                self._goto_sync(url, settle_ms=550)
                 try:
                     final = self._page.url
                 except Exception:

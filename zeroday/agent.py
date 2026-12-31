@@ -1136,6 +1136,16 @@ class PentestAgent:
             else len(getattr(self.client, "transcript", []) or []))
         self.info["target"] = self.target
         self.info['budget'] = self._budget_snapshot()
+        # Profile evidence: where hunt wall-time actually went, and how
+        # much duplicate-GET traffic the probe cache absorbed.
+        self.info["module_durations_s"] = {
+            name: round(rec.get("duration_s", 0.0), 2)
+            for name, rec in sorted(
+                (getattr(self, "_module_ledger", {}) or {}).items(),
+                key=lambda kv: -kv[1].get("duration_s", 0.0))}
+        _cache = getattr(self.client, "probe_cache", None)
+        if _cache is not None:
+            self.info["probe_cache"] = dict(_cache.stats)
         self._emit_budget('hunt end')
         return self.finalize()
 
@@ -2027,6 +2037,7 @@ class PentestAgent:
             rec = self._module_ledger.setdefault(name, {"runs": 0, "findings": 0})
             rec["runs"] += 1
             rec["findings"] += n
+            rec["duration_s"] = rec.get("duration_s", 0.0) + dur
             # Attribute every finding to its producing module — the learning
             # engine credits outcomes by this tag.
             for f in findings:

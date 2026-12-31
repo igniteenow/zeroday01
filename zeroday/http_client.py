@@ -14,7 +14,9 @@ parallelism can never multiply the noise ceiling.
 
 from __future__ import annotations
 
+import hashlib
 import json as _json
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -91,6 +93,97 @@ def _serialize_body(data: Any = None, json: Any = None,
     return None
 
 
+# --------------------------------------------------------------------------- #
+# Probe cache: cross-module duplicate-GET coalescing.
+#
+# 106 modules re-GET the same index/API/file URLs as baselines, controls and
+# readbacks. On Juice Shop that was thousands of identical wire requests.
+# The cache is deliberately conservative so it can never manufacture or
+# erase a finding:
+#   * GET only, no body, no auth-retry (the retry path must observe the
+#     real unauthenticated response);
+#   * key = final URL + every explicit header + cookie-jar fingerprint,
+#     so a different identity never sees another identity's response;
+#   * ANY non-GET request bumps the generation and invalidates every
+#     entry — a write anywhere means cached reads may be stale;
+#   * timing payloads (sleep/benchmark/WAITFOR shapes) are never cached:
+#     a cached instant reply would corrupt time-based blind proof;
+#   * short TTL and only stable statuses (no 5xx/429 — transient states
+#     must be re-observed, not replayed);
+#   * concurrent identical GETs coalesce onto one wire request
+#     (in-flight dedupe across parallel workers).
+# Cache hits do not consume budget/governor (no wire traffic) but ARE
+# recorded in the transcript, so evidence/coverage accounting still sees
+# that the module requested the path.
+# --------------------------------------------------------------------------- #
+
+_CACHE_TTL_S = 60.0
+_CACHEABLE_STATUS = {200, 301, 302, 303, 307, 308, 400, 401, 403, 404, 405}
+_TIMING_PAYLOAD_RE = re.compile(
+    r"sleep\s*\(|pg_sleep|waitfor\s+delay|benchmark\s*\(|dbms_pipe|"
+    r"receive_message|heavy\s*query", re.I)
+
+
+class ProbeCache:
+    """Shared across worker clones; thread-safe."""
+
+    def __init__(self, ttl: float = _CACHE_TTL_S):
+        self.ttl = ttl
+        self._lock = threading.Lock()
+        self._entries: dict[tuple, tuple[float, int, Any]] = {}
+        self._inflight: dict[tuple, threading.Event] = {}
+        self._generation = 0
+        self.stats = {"hits": 0, "misses": 0, "coalesced": 0,
+                      "invalidations": 0}
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._generation += 1
+            self._entries.clear()
+            self.stats["invalidations"] += 1
+
+    def get(self, key: tuple):
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            stored_at, generation, resp = entry
+            if generation != self._generation or \
+                    time.monotonic() - stored_at > self.ttl:
+                self._entries.pop(key, None)
+                return None
+            self.stats["hits"] += 1
+            return resp
+
+    def put(self, key: tuple, resp, generation: int | None = None) -> None:
+        if resp is None or resp.status_code not in _CACHEABLE_STATUS:
+            return
+        with self._lock:
+            # A write landed while this GET was in flight: the response
+            # may predate it, so it must not enter the fresh generation.
+            if generation is not None and generation != self._generation:
+                return
+            self._entries[key] = (time.monotonic(), self._generation, resp)
+
+    def claim(self, key: tuple):
+        """(is_leader, event, generation). Followers wait, re-read."""
+        with self._lock:
+            event = self._inflight.get(key)
+            if event is not None:
+                self.stats["coalesced"] += 1
+                return False, event, self._generation
+            event = threading.Event()
+            self._inflight[key] = event
+            self.stats["misses"] += 1
+            return True, event, self._generation
+
+    def release(self, key: tuple) -> None:
+        with self._lock:
+            event = self._inflight.pop(key, None)
+        if event is not None:
+            event.set()
+
+
 def _url_with_params(url: str, params: dict[str, Any] | None) -> str:
     if not params:
         return url
@@ -108,6 +201,7 @@ class HttpClient:
         scope: Any | None = None,
         governor: Any | None = None,
         budget: Any | None = None,
+        probe_cache: ProbeCache | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.rate_limit = rate_limit
@@ -140,6 +234,10 @@ class HttpClient:
                 1.0 / rate_limit if rate_limit and rate_limit > 0 else None)
         self.governor = governor
         self.budget = budget
+        # Shared with worker clones (see clone()); one cache per hunt so
+        # duplicate GETs coalesce across modules, never across targets.
+        self.probe_cache = probe_cache if probe_cache is not None \
+            else ProbeCache()
         self._lock = threading.Lock()
 
     def set_auth_headers(self, headers: dict[str, str]) -> None:
@@ -166,7 +264,8 @@ class HttpClient:
         twin = HttpClient(self.base_url, rate_limit=self.rate_limit,
                           timeout=self.timeout, verify_tls=self.verify_tls,
                           scope=self.scope, governor=self.governor,
-                          budget=self.budget)
+                          budget=self.budget,
+                          probe_cache=self.probe_cache)
         try:
             twin.session.cookies.update(
                 _copy.deepcopy(self.session.cookies))
@@ -227,6 +326,29 @@ class HttpClient:
             print(f"    [deception] suspicious response ({score}/100): "
                   f"{reasons[0] if reasons else ''} — {method} {url}")
 
+    def _cache_key(self, final_url: str, merged: dict) -> tuple | None:
+        """Cache key or None when this GET must hit the wire."""
+        if _TIMING_PAYLOAD_RE.search(final_url):
+            return None
+        try:
+            cookies = sorted(
+                (c.name, c.value) for c in self.session.cookies)
+        except Exception:
+            cookies = []
+        identity = hashlib.sha256(repr(
+            (sorted((k.lower(), v) for k, v in merged.items()),
+             cookies)).encode()).hexdigest()
+        return (final_url, identity)
+
+    @staticmethod
+    def _copy_response(resp):
+        """Shallow copy so a module mutating its response (encoding,
+        headers) cannot corrupt the cached/shared original."""
+        import copy as _copy
+        twin = _copy.copy(resp)
+        twin.headers = resp.headers.copy()
+        return twin
+
     def request(
         self,
         method: str,
@@ -263,10 +385,42 @@ class HttpClient:
                              error=f"scope egress refused: {reason}",
                              body=body_text)
                 return None
+        # Probe cache (duplicate-GET coalescing). Any write invalidates;
+        # auth-retry and body-carrying GETs always hit the wire.
+        cache_key = None
+        cache_leader = False
+        cache_generation = None
+        if method.upper() not in ("GET", "HEAD", "OPTIONS"):
+            self.probe_cache.invalidate()
+        elif not retry_auth and data is None and json is None \
+                and files is None and not allow_redirects:
+            cache_key = self._cache_key(final_url, merged)
+            if cache_key is not None:
+                for _ in range(3):
+                    hit = self.probe_cache.get(cache_key)
+                    if hit is not None:
+                        resp = self._copy_response(hit)
+                        self._record(method, final_url, merged, resp,
+                                     body=body_text)
+                        return resp
+                    cache_leader, event, cache_generation = \
+                        self.probe_cache.claim(cache_key)
+                    if cache_leader:
+                        break
+                    # Another worker is fetching this exact GET; wait
+                    # for it instead of sending a duplicate.
+                    event.wait(timeout=self.timeout + 5)
+                else:
+                    cache_key = None
         if self.budget is not None:
             # Raises BudgetExceeded when spent — the agent wraps up with
             # a report instead of firing one more request.
-            self.budget.consume_request()
+            try:
+                self.budget.consume_request()
+            except Exception:
+                if cache_key is not None and cache_leader:
+                    self.probe_cache.release(cache_key)
+                raise
         self._throttle(final_url)
         self._last_request = time.monotonic()
         try:
@@ -283,9 +437,21 @@ class HttpClient:
                 allow_redirects=allow_redirects,
             )
         except requests.RequestException as e:
+            if cache_key is not None and cache_leader:
+                self.probe_cache.release(cache_key)
             self._record(method, final_url, merged, None, error=str(e),
                          body=body_text)
             return None
+        if cache_key is not None and cache_leader:
+            # Force body download before sharing: followers/other modules
+            # read .text/.content from the cached copy.
+            try:
+                _ = resp.content
+            except Exception:
+                pass
+            self.probe_cache.put(cache_key, resp,
+                                 generation=cache_generation)
+            self.probe_cache.release(cache_key)
         self._record(method, final_url, merged, resp, body=body_text)
         if self.governor is not None and resp is not None:
             self.governor.note_response(final_url, resp.status_code,
