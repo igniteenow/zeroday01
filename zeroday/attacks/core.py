@@ -58,7 +58,8 @@ class SSRF(AttackModule):
     default_severity = "medium"
 
     def run(self, ctx: AttackContext) -> list[Finding]:
-        return probes.probe_ssrf_surface(ctx.client, ctx.surface)
+        return probes.probe_ssrf_surface(ctx.client, ctx.surface,
+                                         oast=getattr(ctx, 'oast', None))
 
 
 @register

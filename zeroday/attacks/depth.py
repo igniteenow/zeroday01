@@ -165,6 +165,47 @@ class XXEUpload(AttackModule):
                         tags=["xxe", "injection", "file-upload", "single-use"],
                     ))
                     return findings  # one proof is enough
+        # Blind XXE via upload: entity -> OAST canary, confirmed only on
+        # a token-matched callback from the parser itself.
+        oast = getattr(ctx, "oast", None)
+        if oast is not None:
+            probes = {}
+            try:
+                for path in _upload_candidates(ctx)[:4]:
+                    url = f"{base}{path}"
+                    token, callback_url = oast.new_probe(
+                        label=f"blind xxe upload {path}")
+                    doc = _xxe_doc(callback_url)
+                    resp = ctx.client.post(
+                        url, files={"file": ("canary.xml", doc, "text/xml")})
+                    probes[token] = (url, path, doc, resp)
+                matched = oast.wait_any(list(probes), timeout=2.0)
+            except Exception:
+                matched = {}
+            for token, cb in matched.items():
+                url, path, doc, resp = probes[token]
+                findings.append(Finding(confidence="confirmed",
+                    title="XXE — blind external entity via XML upload (confirmed via OAST canary callback)",
+                    severity="critical",
+                    category="injection",
+                    endpoint=url,
+                    description=(
+                        f"An XML upload to `{path}` resolved an external "
+                        "entity pointing at the OAST canary and phoned home "
+                        f"with this probe's unique token (from {cb.source} "
+                        f"at {cb.timestamp}) — blind XXE proven out-of-band."
+                    ),
+                    remediation="Disable DTD/external-entity resolution in the XML parser; prefer JSON.",
+                    evidence=Evidence(
+                        method="POST", url=url, request_body=doc,
+                        status=resp.status_code if resp is not None else None,
+                        response_body=(
+                            f"canary callback received: token matched for "
+                            f"blind xxe upload {path} from {cb.source} at "
+                            f"{cb.timestamp} ({cb.method} {cb.path})")),
+                    tags=["xxe", "injection", "file-upload", "blind",
+                          "oast", "oob", "single-use"],
+                ))
         return findings
 
 

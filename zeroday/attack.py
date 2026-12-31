@@ -51,6 +51,7 @@ class AttackContext:
     config: dict = field(default_factory=dict)
     browser: Any | None = None  # lazily-shared headless browser (fail-closed)
     session: Any | None = None  # authenticated session state (cookies/JWT)
+    oast: Any | None = None  # OastServer canary for blind-class proof
 
 
 class AttackModule:

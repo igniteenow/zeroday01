@@ -150,6 +150,24 @@ def _classify(f) -> tuple[str, str | None]:
     # response body cannot carry a confirmed finding, whatever claimed it.
     if "quote-mismatch" in (getattr(f, "tags", []) or []):
         return "lead", "medium"
+    # Blind outbound-fetch classes (SSRF/XXE): confirmed ONLY on a
+    # token-matched OAST canary callback or direct content proof
+    # (metadata/file markers in the body). A differential, a 200, or a
+    # module's say-so is a lead.
+    _tags = set(getattr(f, "tags", []) or [])
+    if "blind-differential" in _tags:
+        return "lead", "medium"
+    _cat = (getattr(f, "category", "") or "").lower()
+    _conf = (getattr(f, "confidence", "") or "").lower()
+    if _conf == "confirmed" and (_cat == "ssrf" or "blind" in _tags
+                                 and _tags & {"ssrf", "xxe"}):
+        _ev = getattr(f, "evidence", None)
+        _body = (getattr(_ev, "response_body", "") or "") if _ev else ""
+        _proof = bool(_tags & {"oast", "metadata"}) or \
+            "canary callback" in _body or "callback hit" in _body or \
+            any(m in _body for m in _PROOF_MARKERS)
+        if not _proof:
+            return "lead", "medium"
     for pat, cap in _HARDENING:
         if re.search(pat, hay):
             return "hardening", cap

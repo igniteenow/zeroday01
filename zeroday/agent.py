@@ -145,6 +145,17 @@ class PentestAgent:
                 extra_allowed = []
         self.scope = Scope.from_target(target, extra_allowed=extra_allowed)
         self.client.scope = self.scope
+        # Built-in OAST canary: blind SSRF/XXE confirm ONLY on a
+        # token-matched callback. Loopback listener; external base via
+        # ZERODAY_OAST_BASE_URL for real engagements. Started lazily on
+        # first probe (new_probe), callbacks stream to the live feed.
+        self.oast = None
+        try:
+            from .oast import OastServer, oast_enabled
+            if oast_enabled():
+                self.oast = OastServer(on_callback=self._oast_callback)
+        except Exception:
+            self.oast = None
         self.wordlist = wordlist
         self.enable_smuggling = enable_smuggling
         self.enable_race = enable_race
@@ -516,6 +527,7 @@ class PentestAgent:
                 config={"enable_race": self.enable_race},
                 browser=self.browser,
                 session=self.session,
+                oast=self.oast,
             )
 
         result = run_fleet(make_ctx,
@@ -648,7 +660,14 @@ class PentestAgent:
             config={"enable_race": self.enable_race},
             browser=self.browser,
             session=self.session,
+            oast=self.oast,
         )
+
+    def _oast_callback(self, cb) -> None:
+        self._emit({"type": "canary",
+                    "text": f"🪤 canary callback received — {cb.label or 'probe'} "
+                            f"from {cb.source} at {cb.timestamp} "
+                            f"(token matched)"})
 
     def _run_modules(self, names: list[str], ctx: AttackContext, label: str = "attack") -> list[Finding]:
         engine = AttackEngine()
@@ -923,6 +942,11 @@ class PentestAgent:
         from .validation import calibrate_all, counts as _gate_counts
         calibrate_all(self.findings)
         self.info["validation"] = _gate_counts(self.findings)
+        if self.oast is not None:
+            try:
+                self.info["oast"] = self.oast.status()
+            except Exception:
+                pass
         self.info["coverage"] = self.coverage_ledger()
         # Deception warnings: any response that smelled like a honeypot fake
         # win lands here so the report can say the target fought back.

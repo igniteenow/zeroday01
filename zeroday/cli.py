@@ -401,6 +401,46 @@ def _run_replay(argv: list[str]) -> int:
     return {"still-reproducible": 0, "fixed": 1}.get(result.verdict, 2)
 
 
+def _run_oast(argv: list[str]) -> int:
+    """`zeroday oast status|serve [--port N]` — the OAST canary listener."""
+    cmd = argv[0] if argv else "status"
+    if cmd == "status":
+        from .oast import status_text
+        print(status_text())
+        return 0
+    if cmd == "serve":
+        import argparse as _ap
+        from .oast import OastServer
+        ap = _ap.ArgumentParser(prog="zeroday oast serve")
+        ap.add_argument("--port", type=int, default=None,
+                        help="loopback port (default: ZERODAY_OAST_PORT or ephemeral)")
+        args = ap.parse_args(argv[1:])
+        server = OastServer(
+            port=args.port,
+            on_callback=lambda cb: print(
+                f"🪤 canary callback received — {cb.label or 'probe'} "
+                f"from {cb.source} at {cb.timestamp} (token matched)",
+                flush=True)).start()
+        print(f"[*] OAST canary listening on 127.0.0.1:{server.port} "
+              f"· base {server.base_url}")
+        print("    blind SSRF/XXE confirm only on a token-matched callback; "
+              "Ctrl+C stops.")
+        if server.external_base_url:
+            print(f"    external base: {server.external_base_url} "
+                  "(must route back to this listener)")
+        try:
+            import time as _t
+            while True:
+                _t.sleep(3600)
+        except KeyboardInterrupt:
+            print("\n[*] canary stopped")
+        finally:
+            server.stop()
+        return 0
+    print("usage: zeroday oast status|serve [--port N]")
+    return 2
+
+
 def _run_schedule(argv: list[str]) -> int:
     """`zeroday schedule add|list|cancel` — 24/7 recurring hunts."""
     import argparse as _ap
@@ -499,6 +539,8 @@ def _main_impl(argv: list[str] | None = None) -> int:
         from .dashboard import main as dashboard_main
         return dashboard_main(argv[1:])
     # `zeroday watch <target> ...` runs the 24/7 autonomous watch daemon.
+    if argv and argv[0] == "oast":
+        return _run_oast(argv[1:])
     if argv and argv[0] == "replay":
         return _run_replay(argv[1:])
     if argv and argv[0] == "schedule":

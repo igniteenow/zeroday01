@@ -208,63 +208,18 @@ def probe_sqli(client: HttpClient, surface: list[dict]) -> list[Finding]:
 # SSRF surface + out-of-band verification
 # ---------------------------------------------------------------------------
 
-import os
-import secrets
-import threading
-import time as _time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
 URL_PARAMS = ("url", "uri", "image", "src", "file", "path", "endpoint", "target")
 
 
-class _CallbackHandler(BaseHTTPRequestHandler):
-    """Records every request path so we can detect an SSRF callback."""
+def probe_ssrf_surface(client: HttpClient, surface: list[dict],
+                       oast=None) -> list[Finding]:
+    """Blind SSRF: confirmed ONLY on a token-matched OAST canary callback.
 
-    def _handle(self) -> None:
-        self.server.seen.append(self.path)
-        self.send_response(200)
-        self.send_header("Content-Length", "0")
-        self.end_headers()
-
-    def do_GET(self) -> None:  # noqa: N802
-        self._handle()
-
-    def do_POST(self) -> None:  # noqa: N802
-        self._handle()
-
-    def do_HEAD(self) -> None:  # noqa: N802
-        self._handle()
-
-    def log_message(self, *args) -> None:
-        pass
-
-
-class _CallbackServer:
-    """A throwaway loopback listener used to prove SSRF on localhost targets.
-
-    For remote targets the loopback is wrong (it would probe the *target's* own
-    machine); set ``PENTEST_CALLBACK_URL`` to a public collaborator URL instead.
+    Each URL-accepting parameter gets its own unguessable token; the
+    target fetching that exact URL is the proof. No callback => the
+    internal differential sweep may still raise a *lead* (never a
+    confirmed blind claim), and a bare surface note otherwise.
     """
-
-    def __init__(self) -> None:
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _CallbackHandler)
-        self.httpd.seen = []
-        self.port = self.httpd.server_address[1]
-        self.url = f"http://127.0.0.1:{self.port}"
-        self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
-        self._thread.start()
-
-    def hit(self, token: str) -> bool:
-        return any(token in p for p in self.httpd.seen)
-
-    def close(self) -> None:
-        try:
-            self.httpd.shutdown()
-        except Exception:
-            pass
-
-
-def probe_ssrf_surface(client: HttpClient, surface: list[dict]) -> list[Finding]:
     findings: list[Finding] = []
     base = client.base_url.rstrip("/")
     sinks: list[tuple[dict, str]] = []
@@ -275,63 +230,58 @@ def probe_ssrf_surface(client: HttpClient, surface: list[dict]) -> list[Finding]
     if not sinks:
         return findings
 
-    # Prefer an explicit collaborator URL (remote targets); otherwise a local
-    # loopback callback can only prove SSRF against a localhost target.
-    callback_url = os.environ.get("PENTEST_CALLBACK_URL", "").rstrip("/")
-    server: _CallbackServer | None = None
-    if not callback_url:
+    own_oast = False
+    if oast is None:
+        from .oast import OastServer, oast_enabled
+        if oast_enabled():
+            oast = OastServer()
+            own_oast = True
+    probes: dict[int, tuple[str, str, str]] = {}  # id(sink) -> token,url,req
+    matched: dict[str, object] = {}
+    if oast is not None:
         try:
-            server = _CallbackServer()
-            callback_url = server.url
-        except OSError:
-            server = None
-
-    # Per-sink token: each URL-accepting parameter gets its own unique token so
-    # we can attribute the callback to exactly one sink (no cross-sink FPs).
-    tokens: dict[int, str] = {}
-    seen: set[str] = set()
-    if callback_url:
-        for sink, k in sinks:
-            t = secrets.token_hex(8)
-            tokens[id(sink)] = t
-            url = f"{base}{sink['path']}?{urlencode({k: f'{callback_url}/{t}'})}"
-            client.get(url)
-        # Give any server-side fetch a moment to arrive.
-        _time.sleep(0.8)
-        if server is not None:
-            seen = set(server.httpd.seen)
-            server.close()
+            for sink, k in sinks:
+                token, callback_url = oast.new_probe(
+                    label=f"ssrf {sink['path']}?{k}=")
+                req = f"{base}{sink['path']}?{urlencode({k: callback_url})}"
+                probes[id(sink)] = (token, callback_url, req)
+                client.get(req)
+            matched = oast.wait_any([t for t, _, _ in probes.values()],
+                                    timeout=2.0)
+        except Exception:
+            matched = {}
+        finally:
+            if own_oast:
+                oast.stop()
 
     for sink, k in sinks:
-        t = tokens.get(id(sink))
-        hit = bool(t) and any(t in p for p in seen)
-        full = f"{callback_url}/{t}" if (callback_url and t) else ""
-        if hit:
+        token, callback_url, req = probes.get(id(sink), ("", "", ""))
+        cb = matched.get(token) if token else None
+        if cb is not None:
             findings.append(
-                Finding(confidence="confirmed", 
-                    title="Server-side request forgery (confirmed via OOB callback)",
+                Finding(confidence="confirmed",
+                    title="Server-side request forgery (confirmed via OAST canary callback)",
                     severity="critical",
                     category="ssrf",
                     endpoint=f"{base}{sink['path']}",
                     description=(
-                        f"Parameter `{k}` caused the server to fetch an attacker-controlled "
-                        f"URL; our callback received the unique token `{t}` — the server "
-                        "performs a request on our behalf (SSRF)."
+                        f"Parameter `{k}` caused the server to fetch an "
+                        f"attacker-controlled URL; the OAST canary received "
+                        f"the unique token for this sink from {cb.source} at "
+                        f"{cb.timestamp} — blind SSRF proven out-of-band."
                     ),
                     remediation="Allow-list schemes/hosts for any server-side fetch; block internal/metadata addresses.",
                     evidence=Evidence(
-                        method="GET", url=f"{base}{sink['path']}?{urlencode({k: full})}",
-                        status=None,
-                        response_body=f"callback hit: /{t} on {callback_url}",
+                        method="GET", url=req, status=None,
+                        response_body=(
+                            f"canary callback received: token matched for "
+                            f"{sink['path']}?{k}= from {cb.source} at "
+                            f"{cb.timestamp} ({cb.method} {cb.path})"),
                     ),
-                    tags=["ssrf", "oob", "confirmed"],
+                    tags=["ssrf", "oob", "oast", "confirmed"],
                 )
             )
         else:
-            # No OOB callback — go deeper than a bare surface note: a blind
-            # internal sweep. A closed-port control is compared against real
-            # internal services and the cloud-metadata endpoint; a materially
-            # different response proves the server fetched it for us.
             sweep = _ssrf_internal_sweep(client, base, sink, k)
             if sweep is not None:
                 findings.append(sweep)
@@ -344,8 +294,8 @@ def probe_ssrf_surface(client: HttpClient, surface: list[dict]) -> list[Finding]
                         endpoint=f"{base}{sink['path']}",
                         description=(
                             f"Parameter `{k}` appears to accept a URL value and may reach a "
-                            "server-side fetcher (SSRF). No out-of-band callback was observed, "
-                            "so it is reported as a surface, not a confirmed flaw."
+                            "server-side fetcher (SSRF). No OAST canary callback was "
+                            "observed, so it is reported as a surface, not a confirmed flaw."
                         ),
                         remediation="Allow-list schemes/hosts for any server-side fetch; block internal addresses.",
                         evidence=Evidence(method=sink["method"], url=f"{base}{sink['path']}", status=None),
@@ -381,13 +331,15 @@ def _resp_sig(resp) -> tuple | None:
 
 def _ssrf_internal_sweep(client: HttpClient, base: str,
                          sink: dict, param: str) -> Finding | None:
-    """Blind SSRF confirmation via differential internal probing.
+    """Blind SSRF lead via differential internal probing.
 
     Fires a closed-port control plus a small set of internal targets through
     the URL-accepting parameter. Cloud-metadata markers in the body are
     instant proof; otherwise a response that materially differs from the
     control (an internal service answered where a dead port could not)
-    confirms blind SSRF. Returns a Finding or None.
+    raises an unverified lead (confirmation requires an OAST callback;
+    cloud-metadata content in the body is direct proof and confirms).
+    Returns a Finding or None.
     """
     path = sink["path"]
     url_for = lambda u: f"{base}{path}?{urlencode({param: u})}"
@@ -434,22 +386,24 @@ def _ssrf_internal_sweep(client: HttpClient, base: str,
             )
         sig = (resp.status_code, len(resp.text or ""))
         if _differs(sig):
-            return Finding(confidence="confirmed",
-                title=f"SSRF — internal service reachable: {label} (confirmed, blind)",
-                severity="high",
+            # Differential alone is NOT blind proof: without a token-matched
+            # OAST callback this is a lead for manual confirmation.
+            return Finding(confidence="suspected",
+                title=f"SSRF — internal service reachable: {label} (blind differential, unverified)",
+                severity="medium",
                 category="ssrf",
                 endpoint=f"{base}{path}",
                 description=(
                     f"Parameter `{param}` produced a materially different response for "
                     f"`{probe_url}` ({label}) than for dead-port and nonexistent-host "
                     "negative controls — the server fetches internal addresses on "
-                    "our behalf, and the internal network can be mapped blind "
-                    "through this differential."
+                    "our behalf. No OAST canary callback was observed, so "
+                    "this differential is a lead, not confirmed blind SSRF."
                 ),
                 remediation="Allow-list schemes/hosts for any server-side fetch; block internal address ranges.",
                 evidence=Evidence(method="GET", url=f"{base}{path}?{urlencode({param: probe_url})}",
                                   status=resp.status_code, response_body=body[:300]),
-                tags=["ssrf", "internal", "blind", "confirmed"],
+                tags=["ssrf", "internal", "blind", "blind-differential"],
             )
     return None
 

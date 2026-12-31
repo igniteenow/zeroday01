@@ -75,6 +75,7 @@ Talk to me in plain words — I drive the whole engine from here:
   findings · summarize findings       what we have so far
   replay finding 3                    re-send finding 3's payload, verdict
                                       still-reproducible / fixed / changed
+  canary status                       OAST listener + callbacks (blind proof)
   report                              write JSON/MD/HTML reports
   schedule <url> every 2h · jobs      24/7 recurring watch
   doctor · skills · modules · status  environment / library / state
@@ -294,6 +295,10 @@ def parse_intent(text: str, session: AgentChatSession | None = None) -> Intent:
     m = re.match(r"(?:cancel|remove|delete|unschedule)\s+(?:job\s+)?(\S+)", blow)
     if m:
         return Intent("cancel_job", {"job_id": m.group(1)})
+    if low in ("canary status", "oast status", "canary", "oast",
+               "/canary", "/oast") or re.search(
+                   r"\b(canary|oast)\b.*\b(status|callbacks?|hits?)\b", blow):
+        return Intent("canary_status")
     if low in ("doctor", "/doctor", "check yourself", "self check",
                "self-check", "environment check"):
         return Intent("doctor")
@@ -735,6 +740,14 @@ class AgentChat:
                 return {"error": f"no such directory: {path}"}
             self.session.source_root = path
             return {"source_root": path}
+        if name == "canary_status":
+            oast = getattr(self._agent, "oast", None) if self._agent else None
+            if oast is not None and oast.running:
+                return AgentChatResult(oast.status_text(),
+                                       intent="canary_status",
+                                       data=oast.status())
+            from .oast import status_text as _oast_status
+            return AgentChatResult(_oast_status(), intent="canary_status")
         if name == "doctor":
             from .doctor import format_text, run_checks
             return {"report": format_text(run_checks(ping=False))}
@@ -1341,6 +1354,14 @@ class AgentChat:
             j = r["removed"]
             return AgentChatResult(f"Cancelled job **{j.get('id')}** ({j.get('target')}).",
                                    intent="cancel_job", data=r)
+        if name == "canary_status":
+            oast = getattr(self._agent, "oast", None) if self._agent else None
+            if oast is not None and oast.running:
+                return AgentChatResult(oast.status_text(),
+                                       intent="canary_status",
+                                       data=oast.status())
+            from .oast import status_text as _oast_status
+            return AgentChatResult(_oast_status(), intent="canary_status")
         if name == "doctor":
             r = self._execute_tool("doctor", {}, on_event)
             return AgentChatResult(f"```\n{r.get('report', '')}\n```",

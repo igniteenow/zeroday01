@@ -279,6 +279,37 @@ origin) and asks for approval before re-sending a payload to any
 non-loopback host (`--yes` skips the prompt; only for targets you are
 authorized to test).
 
+### Step 10 — The canary (blind SSRF/XXE proof)
+
+Some bugs are **blind**: the server fetches a URL or resolves an XML entity
+but shows you nothing back. zeroday proves those with a built-in **OAST
+canary** — a tiny listener on `127.0.0.1` that hands every probe a unique
+unguessable token URL. If the target itself phones home with that exact
+token, the live feed shows `🪤 canary callback received` and the finding is
+**confirmed**. No callback = it stays an unverified lead. Never a guess.
+
+It starts automatically during a hunt — nothing to configure for local
+targets (the demo's SSRF is confirmed this way). Check it any time:
+
+```bash
+zeroday oast status     # listener, base URL, probes/callbacks
+zeroday oast serve      # standalone canary (Ctrl+C stops)
+# in the chat box:  ❯ canary status
+```
+
+For a real (authorized) remote target, the canary must be reachable from
+the target: run `zeroday oast serve --port 8899`, expose that loopback port
+through your own tunnel/reverse proxy, and tell zeroday the public base:
+
+```bash
+export ZERODAY_OAST_BASE_URL="https://canary.your-domain.example"
+export ZERODAY_OAST_PORT=8899        # optional: pin the loopback port
+# ZERODAY_OAST=off                   # disable (blind classes stay leads)
+```
+
+The listener itself only ever binds `127.0.0.1` — exposing it is your
+explicit choice. Legacy `PENTEST_CALLBACK_URL` still works as the base URL.
+
 ### Approval prompts — why it sometimes asks yes/no
 
 Before running a shell command, creating a tool, or hunting a
@@ -1007,13 +1038,17 @@ checklist.
 
 ### Out-of-band SSRF proof
 
-SSRF is proven, not guessed: the agent injects a unique callback URL into every
-URL-accepting parameter and confirms the flaw only when the callback receives
-that token. Against a localhost target it spins up a loopback listener; for
-remote targets set a public collaborator URL:
+Blind SSRF/XXE are proven, not guessed: the built-in OAST canary
+(`zeroday/oast.py`, baby-steps Step 10) injects a unique-token callback URL
+into every URL-accepting parameter and XML external entity, and confirms
+only when the target phones home with that exact token. A differential
+response without a callback is an unverified lead, enforced by the
+validation gate. For remote targets set a public base URL that routes back
+to the loopback listener:
 
 ```bash
-export PENTEST_CALLBACK_URL="https://your-collaborator.example"  # unique token is appended
+export ZERODAY_OAST_BASE_URL="https://canary.your-domain.example"
+zeroday oast status   # or: canary status in chat
 ```
 
 ## Demo (proof-of-concept target)
