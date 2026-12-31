@@ -200,13 +200,11 @@ CHALLENGE_SIGNATURES: dict[str, dict] = {
     "geoStalkingVisualChallenge": {"patterns": [r"reset pwned: emma"], "note": "Emma reset via geo answer"},
     "manipulateClockChallenge": {"patterns": [r"self-minted coupon"], "note": "Minted coupon"},
     "yamlBombChallenge": {"patterns": [r"yaml bomb accepted"], "note": "YAML bomb"},
+    # Juice key svgInjectionChallenge is the "Cross-Site Imaging"
+    # challenge (external profile image); there is no separate key.
     "svgInjectionChallenge": {
-        "patterns": [r"svg injection|svg.*(?:upload|xss|script)"],
-        "note": "SVG injection",
-    },
-    "crossSiteImagingChallenge": {
-        "patterns": [r"cross-site imaging"],
-        "note": "Cross-site imaging (external profile image fetch, OAST-confirmed)",
+        "patterns": [r"cross-site imaging", r"svg injection|svg.*(?:upload|xss|script)"],
+        "note": "Cross-site imaging (external profile image fetch, OAST-confirmed); SVG injection",
     },
     # "Vulnerable Infrastructure": access the misplaced IaC files — our
     # Terraform/IaC exposure finding is exactly that proof.

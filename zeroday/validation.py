@@ -169,13 +169,23 @@ def _classify(f) -> tuple[str, str | None]:
         if not _proof:
             return "lead", "medium"
     # Cross-site imaging: stored external image URL alone is hardening,
-    # but a token-matched OAST callback proves the profile render fetched
-    # across the boundary — that is a confirmed (low) finding.
+    # but a token-matched OAST callback proves a fetch across the
+    # boundary, and DOM image hrefs carrying a redirect-wrapped
+    # cross-domain decal (with the redirect's Location in evidence)
+    # prove the page renders it — both are confirmed (low) findings.
     if "cross-site imaging" in hay:
         _ev = getattr(f, "evidence", None)
         _body = (getattr(_ev, "response_body", "") or "") if _ev else ""
+        _headers = (getattr(_ev, "response_headers", None) or {}) if _ev \
+            else {}
+        _decal_proof = ("decal" in _tags
+                        and "dom image hrefs" in _body.lower()
+                        and "redirect?to=http" in _body.lower()
+                        and str(_headers.get("Location", ""))
+                        .startswith("http"))
         if _conf == "confirmed" and ("oast" in _tags
-                                     or "callback" in _body.lower()):
+                                     or "callback" in _body.lower()
+                                     or _decal_proof):
             return "confirmed", "low"
         return "hardening", "low"
     for pat, cap in _HARDENING:

@@ -9,6 +9,7 @@ field stored raw, one-pass feedback sanitizer). No live target.
 from __future__ import annotations
 
 import json
+import re
 import urllib.parse
 
 from zeroday.attack import AttackContext, get_module
@@ -30,11 +31,12 @@ class FakeApp:
     """Stateful fake: users, profile image/username, CSP-from-image-URL."""
 
     def __init__(self, base, *, sink=True, csp_injectable=True,
-                 external_images=True):
+                 external_images=True, sanitize_username=False):
         self.base_url = base
         self.sink = sink
         self.csp_injectable = csp_injectable
         self.external_images = external_images
+        self.sanitize_username = sanitize_username
         self.users = {}          # email -> record
         self.tokens = {}         # token -> email
         self.feedback = []
@@ -95,6 +97,14 @@ class FakeApp:
             return FakeResp(body, headers={
                 "Content-Type": "text/html",
                 "Content-Security-Policy": csp})
+        if path == "/redirect":
+            # Substring allowlist (live behaviour): any `to` containing an
+            # allowlisted URL redirects, even to a cross-domain prefix.
+            to = urllib.parse.parse_qs(
+                urllib.parse.urlsplit(url).query).get("to", [""])[0]
+            if "github.com/juice-shop/juice-shop" in to:
+                return FakeResp("", 302, {"Location": to})
+            return FakeResp({"error": "not acceptable"}, 406)
         if path.startswith("/rest/track-order/"):
             tid = urllib.parse.unquote(path.rsplit("/", 1)[1])
             return FakeResp({"data": {"id": tid, "status": "shipped"}})
@@ -134,13 +144,22 @@ class FakeApp:
                     or value.startswith("//")):
                 return FakeResp({"error": "blocked"}, 400)
             user["imageUrl"] = value
-            return FakeResp({"status": "success"})
+            # Live endpoint redirects (302) on success — and can 500
+            # when its server-side fetch fails — yet stores the value.
+            # Modules must verify storage by readback, not status.
+            return FakeResp("", 302, {"Location": "/profile"})
         if path == "/profile":
             user = self._user(headers)
             if not user:
                 return FakeResp({"error": "unauth"}, 401)
-            user["username"] = self._field(kw, "username") or ""
-            return FakeResp({"status": "success"})
+            value = self._field(kw, "username") or ""
+            if self.sanitize_username:
+                # Live one-pass stripper: eats "<tag" + next two chars
+                # ("<script>alert" -> "lert", "<b>hello" -> "ello").
+                value = re.sub(r"<[A-Za-z0-9][^\s>]*..", "", value,
+                               flags=re.S)
+            user["username"] = value
+            return FakeResp("", 302, {"Location": "/profile"})
         return FakeResp({"error": "not found"}, 404)
 
 
@@ -319,3 +338,48 @@ def test_csp_bypass_browser_execution_confirmed():
 def test_csp_bypass_not_injectable_no_finding():
     app = FakeApp("http://csp3.local", csp_injectable=False)
     assert get_module("username_csp_xss").run(_ctx(app)) == []
+
+
+def test_csp_bypass_sanitizer_reformation_confirmed():
+    # Username stripper eats "<tag"+2 chars; the sacrificial-prefix
+    # variant must re-form the script tag and execute.
+    app = FakeApp("http://csp4.local", sanitize_username=True)
+    findings = get_module("username_csp_xss").run(
+        _ctx(app, browser=FakeBrowser(app=app)))
+    assert findings and findings[0].confidence == "confirmed"
+    assert "<<abc xscript>" in findings[0].evidence.request_body
+
+
+class DecalBrowser(FakeBrowser):
+    """Deluxe page whose SVG image hrefs carry the testDecal value."""
+
+    def evaluate(self, js):
+        if "querySelectorAll('image')" in js:
+            for url in self.visited:
+                if "testDecal=" in url:
+                    decal = urllib.parse.unquote(
+                        url.split("testDecal=", 1)[1])
+                    return ["assets/public/images/deluxe/blankBoxes.png",
+                            "assets/public/images/" + decal]
+            return []
+        return super().evaluate(js)
+
+
+def test_cross_site_imaging_decal_chain_confirmed():
+    app = FakeApp("http://img4.local")
+    findings = get_module("cross_site_imaging").run(
+        _ctx(app, browser=DecalBrowser(app=app), oast=FakeOast(app)))
+    assert findings and findings[0].confidence == "confirmed"
+    assert "decal" in findings[0].title
+    assert "cataas.com/cat" in findings[0].evidence.response_headers["Location"]
+
+
+def test_cross_site_imaging_decal_passes_validation_gate():
+    from zeroday.validation import calibrate
+    app = FakeApp("http://img5.local")
+    findings = get_module("cross_site_imaging").run(
+        _ctx(app, browser=DecalBrowser(app=app)))
+    assert findings
+    calibrate(findings[0])
+    assert findings[0].confidence == "confirmed"
+    assert findings[0].classification == "confirmed"

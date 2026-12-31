@@ -250,14 +250,43 @@ class Browser:
 
     # ------------------------------------------------------------ primitives
 
-    def _goto(self, url: str, settle_ms: int = 2000, fresh: bool = False) -> bool:
-        return self._dispatch(self._goto_sync, url, settle_ms, fresh)
+    # Default execution-canary poll: either flag slot our payloads set.
+    # Sink writes alone are NOT an early-exit signal — frameworks write
+    # innerHTML during bootstrap, before the payload sink renders, so
+    # exiting on sinks would trade detection for speed.
+    _CANARY_POLL_JS = ("() => !!(window.__zd_xss_hit || "
+                       "window.__ROBO_XSS_HIT__)")
 
-    def _goto_sync(self, url: str, settle_ms: int = 2000, fresh: bool = False) -> bool:
+    def _goto(self, url: str, settle_ms: int = 2000, fresh: bool = False,
+              poll_js: str | None = None) -> bool:
+        return self._dispatch(self._goto_sync, url, settle_ms, fresh,
+                              poll_js)
+
+    def _goto_sync(self, url: str, settle_ms: int = 2000, fresh: bool = False,
+                   poll_js: str | None = None) -> bool:
+        # Launch on first use: modules that visit pages directly (profile
+        # CSP/imaging) may run before any detect_* call ensured the
+        # browser, and navigating a never-launched page silently no-ops
+        # while returning True — execution/fetch proof then never happens.
+        if not self._ensure_sync():
+            return False
         try:
             self._page.add_init_script(_INSTRUMENT)
         except Exception:
             pass
+        # Reset canary state before navigating: a same-document (hash)
+        # navigation does not rerun the init script, so a previous probe's
+        # flag/sinks would leak into this one and fake an early exit (and,
+        # for sink reads, a false reflection). Best-effort — about:blank
+        # and cross-origin pages reject evaluate.
+        try:
+            self._page.evaluate(
+                "() => { window.__zd_xss_hit = 0;"
+                " window.__ROBO_XSS_HIT__ = null;"
+                " window.__ROBO_SINKS__ = []; }")
+        except Exception:
+            pass
+        console_at = len(self._console)
         if fresh:
             # Force a full unload first: an SPA treats a change of only the URL
             # hash as a same-document navigation, so `window` state (our canary
@@ -272,12 +301,30 @@ class Browser:
             # Navigation may have partially succeeded (e.g. networkidle timeout);
             # still worth reading whatever rendered.
             pass
-        # Client-side JS (Angular/React) hydrates after domcontentloaded; give
-        # it a bounded settle before reading sinks/console.
-        try:
-            self._page.wait_for_timeout(settle_ms)
-        except Exception:
-            pass
+        # Client-side JS (Angular/React) hydrates after domcontentloaded.
+        # Poll for the execution canary (or a caller-supplied instrument
+        # hit, e.g. a taint marker reaching a sink) and return as soon as
+        # it fires instead of always burning the full settle; only a
+        # negative visit pays the whole bounded wait. Live Juice Shop:
+        # search payload flag lands ~0.4s after domcontentloaded, so a
+        # positive visit returns in well under half the old fixed 2s.
+        poll = poll_js or self._CANARY_POLL_JS
+        waited = 0
+        while waited < settle_ms:
+            try:
+                if self._page.evaluate(poll):
+                    return True
+            except Exception:
+                pass
+            if any("__ROBO_XSS_CONFIRMED_" in m
+                   for m in self._console[console_at:]):
+                return True
+            step = min(50, settle_ms - waited)
+            try:
+                self._page.wait_for_timeout(step)
+            except Exception:
+                break
+            waited += step
         return True
 
     def evaluate(self, js: str):
@@ -359,9 +406,18 @@ class Browser:
             markers = {p: f"__ROBO_MARK_{_token()}__" for p in params[:8]}
             qs = urlencode(markers)
             route = path.lstrip("/")
+            # Early-exit as soon as any marker reaches a sink; a negative
+            # route pays only the reduced 900ms settle (was a fixed 2s).
+            marker_poll = (
+                "() => { const d = (window.__ROBO_SINKS__ || [])"
+                ".map(x => x.data || '').join(''); return "
+                + " || ".join(f"d.includes({m!r})"
+                              for m in markers.values()) + "; }"
+                if markers else None)
             for form in (f"/#/{route}", f"/{route}"):
                 self._console.clear()
-                self._goto_sync(f"{self.base_url}{form}?{qs}")
+                self._goto_sync(f"{self.base_url}{form}?{qs}",
+                                settle_ms=900, poll_js=marker_poll)
                 sinks = self._evaluate_sync("window.__ROBO_SINKS__") or []
                 data = "".join((x.get("data") or "") for x in sinks if isinstance(x, dict))
                 hits = [p for p, m in markers.items()
@@ -385,7 +441,10 @@ class Browser:
                 qs = urlencode({param: payload})
                 for form in (f"/#/{route}", f"/{route}"):
                     self._console.clear()
-                    self._goto_sync(f"{self.base_url}{form}?{qs}")
+                    # Canary-flag poll returns on execution; negatives
+                    # pay 700ms, not the old fixed 2s.
+                    self._goto_sync(f"{self.base_url}{form}?{qs}",
+                                    settle_ms=700)
                     fired = f"__ROBO_XSS_CONFIRMED_{tok}__" in "\n".join(self._console)
                     flag = self._evaluate_sync("window.__ROBO_XSS_HIT__")
                     if fired or flag == tok:
@@ -449,7 +508,7 @@ class Browser:
         findings: list[Finding] = []
         targets = pages or [self.base_url + "/"]
         for url in targets[:10]:
-            self._goto_sync(url)
+            self._goto_sync(url, settle_ms=900)
             store = self._storage()
             blobs: list[tuple[str, str]] = []
             for scope, obj in (("localStorage", store.get("localStorage", {})),
@@ -502,7 +561,7 @@ class Browser:
                     continue
                 seen.add(key)
                 url = f"{self.base_url}{path}?{urlencode({p: evil})}"
-                self._goto_sync(url)
+                self._goto_sync(url, settle_ms=700)
                 try:
                     final = self._page.url
                 except Exception:

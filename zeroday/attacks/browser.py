@@ -124,17 +124,30 @@ def bypass_payload(template: str, js: str = CANARY_JS) -> str:
     return template.replace("__ZD_JS__", js)
 
 
-def _browser_goto(browser, url: str) -> bool:
+def _browser_goto(browser, url: str, settle_ms: int = 700,
+                  poll_js: str | None = None) -> bool:
     """Navigate the shared browser (duck-typed); fresh document each time so
-    SPA hash changes cannot leak the canary flag across probes."""
+    SPA hash changes cannot leak the canary flag across probes.
+
+    Payload visits settle 700ms by default (the browser polls the canary
+    flag and returns on execution, so positives are faster still; live
+    Juice Shop search execution lands ~0.4s after domcontentloaded).
+    The old fixed 2s settle made every negative payload visit cost 2s+.
+    """
     goto = getattr(browser, "_goto", None) or getattr(browser, "goto", None)
     if goto is None:
         return False
     try:
-        return bool(goto(url, fresh=True))
+        return bool(goto(url, settle_ms=settle_ms, fresh=True,
+                         poll_js=poll_js))
     except TypeError:
         try:
-            return bool(goto(url))
+            return bool(goto(url, fresh=True))
+        except TypeError:
+            try:
+                return bool(goto(url))
+            except Exception:
+                return False
         except Exception:
             return False
     except Exception:
@@ -156,7 +169,9 @@ def browser_authenticate(browser, base: str, token: str | None) -> None:
     authenticated client routes render as that user. Best-effort."""
     if not token:
         return
-    _browser_goto(browser, base.rstrip("/") + "/")
+    # Only needs an origin document to plant storage in — no payload
+    # execution to wait for, so don't pay a payload-visit settle.
+    _browser_goto(browser, base.rstrip("/") + "/", settle_ms=250)
     evaluate = getattr(browser, "evaluate", None)
     if evaluate is None:
         return
