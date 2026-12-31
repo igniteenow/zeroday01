@@ -185,7 +185,18 @@ def run_checks(ping: bool = False) -> dict:
                     "console": "loopback-only web UI (zeroday console)"}
     except Exception:
         mcp_info = {}
+    try:
+        from .agent_chat import (approval_mode_label,
+                                 normalize_approval_mode)
+        _mode = normalize_approval_mode(
+            os.environ.get("ZERODAY_APPROVAL_MODE")) or "autonomous"
+        approvals = {"mode": _mode, "label": approval_mode_label(_mode),
+                     "env": "ZERODAY_APPROVAL_MODE"}
+    except Exception:
+        approvals = {"mode": "autonomous",
+                     "label": "autonomous (dangerous only)"}
     report = {
+        "approvals": approvals,
         "mcp": mcp_info,
         "browser": browser_info,
         "traffic": traffic_info,
@@ -304,6 +315,10 @@ def format_text(report: dict) -> str:
     lines.append("  benchmark  published FP/recall/speed/cost numbers "
                  "(zeroday benchmark; --ci-gate fails on benign "
                  "confirmed > 0; see BENCHMARKS.md)")
+    _appr = report.get("approvals") or {}
+    lines.append(f"  approvals  {_appr.get('label', 'autonomous')} "
+                 "(chat: approval mode autonomous|smart|manual, /yolo; "
+                 "env ZERODAY_APPROVAL_MODE; --approval-mode/--yolo)")
     lines.append("  sandbox    shell/tool creation: env scrubbed of keys, "
                  "cwd jail, clamped timeout, approval hook "
                  "(limits in SECURITY.md)")

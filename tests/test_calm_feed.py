@@ -70,7 +70,9 @@ def test_demo_stream_chat_is_bounded_and_grouped():
     assert sum("FOUND" in ln for ln in lines) == 5
     # Module/skill/decision internals collapsed to summaries.
     assert any("46 check(s) ran" in ln for ln in lines)
-    assert any("20 playbook(s)" in ln for ln in lines)
+    # Hermes compact skill lines, collapsed past 3.
+    assert any(ln.startswith("Skill s0") for ln in lines)
+    assert any("more loaded" in ln for ln in lines)
     assert any("planning decision(s)" in ln for ln in lines)
     assert not any("skill used" in ln for ln in lines)
     assert not any("Running mod" in ln for ln in lines)

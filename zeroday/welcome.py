@@ -1,12 +1,11 @@
-"""Robo/Hermes-pattern startup welcome for the zeroday deck.
+"""Hermes-pattern startup welcome for the zeroday deck.
 
-What the reference interfaces actually show (see deliverable reference
-notes): a giant gradient block wordmark, a tagline, a two-column info
-grid (model/provider/workspace | session/loaded tools+skills/version),
-a divider + hint line, collapsible Tools/Skills sections, and a rich
-status bar. This module renders that, zeroday-branded, as Rich markup
-for the Textual deck — pure functions, width-aware, NO_COLOR safe
-(markup colours are stripped by the caller when NO_COLOR is set).
+Giant gradient block wordmark, then ONE boxed panel: ASCII mark on
+the left; model/provider, Available Tools (real tool names),
+Available Skills grouped by category (+N more), counts, approvals
+mode, scope/target/session and /help on the right. One welcome line
+under the box. No Activity side pane by default (F2 toggles it).
+Pure functions, width-aware, NO_COLOR safe.
 """
 
 from __future__ import annotations
@@ -46,7 +45,8 @@ def _esc(s: str) -> str:
 
 def collect_info(*, brain_label: str, brain_on: bool, session_id: str,
                  target: str | None, source_root: str | None = None,
-                 scope: str | None = None) -> dict:
+                 scope: str | None = None,
+                 approvals: str | None = None) -> dict:
     """Live startup facts; every probe is fail-soft so the deck always opens."""
     from . import __version__
     provider, _, model = brain_label.partition(" · ")
@@ -54,14 +54,25 @@ def collect_info(*, brain_label: str, brain_on: bool, session_id: str,
         provider, model = ("—", brain_label)
     tools: list[str] = []
     try:
-        from .agent_shell import build_tool_schemas
-        tools = [s["function"]["name"] for s in build_tool_schemas()]
+        from .agent_chat import AgentChat
+        tools = [t["function"]["name"]
+                 for t in AgentChat(session_dir=False)._tool_schemas()]
     except Exception:
-        pass
+        try:
+            from .agent_shell import build_tool_schemas
+            tools = [t["function"]["name"]
+                     for t in build_tool_schemas()]
+        except Exception:
+            pass
     skills: list[str] = []
+    skills_by_category: dict[str, list[str]] = {}
     try:
         from .skills import SkillLibrary
-        skills = [s.name for s in SkillLibrary().list()]
+        for sk in SkillLibrary().list():
+            skills.append(sk.name)
+            skills_by_category.setdefault(
+                getattr(sk, "category", "general") or "general",
+                []).append(sk.name)
     except Exception:
         pass
     jobs, daemon = 0, "off"
@@ -79,8 +90,9 @@ def collect_info(*, brain_label: str, brain_on: bool, session_id: str,
         "version": __version__, "provider": provider, "model": model,
         "brain_on": brain_on, "session": session_id, "target": target,
         "source_root": source_root, "workspace": cwd, "tools": tools,
-        "scope": scope,
-        "skills": skills, "jobs": jobs, "daemon": daemon,
+        "scope": scope, "approvals": approvals,
+        "skills": skills, "skills_by_category": skills_by_category,
+        "jobs": jobs, "daemon": daemon,
     }
 
 
@@ -88,8 +100,42 @@ def _kv(label: str, value: str) -> str:
     return f"[{_LABEL}]{label:<10}[/][{TEXT}]{_esc(value)}[/]"
 
 
+_MARK = [
+    "        ▄██████▄        ",
+    "      ██▀      ▀██      ",
+    "     ██   ▄▄▄▄   ██     ",
+    "    ██   █    █   ██    ",
+    "    ██   █ ▄▄ █   ██    ",
+    "     ██  █    █  ██     ",
+    "      ██▄ ▀▀▀▀ ▄██      ",
+    "        ▀██████▀        ",
+    "     ════╪════╪════     ",
+    "        zeroday         ",
+    "   autonomous pentest   ",
+    "        ◆ ◆ ◆           ",
+]
+
+
+def _vis(s: str) -> int:
+    import re
+    return len(re.sub(r"\[/?[^\]]*\]", "", s).replace("\\[", "["))
+
+
+def _wrap_words(words: list[str], width: int) -> list[str]:
+    lines, cur = [], ""
+    for w in words:
+        if cur and len(cur) + 1 + len(w) > width:
+            lines.append(cur)
+            cur = w
+        else:
+            cur = f"{cur} {w}" if cur else w
+    if cur:
+        lines.append(cur)
+    return lines or [""]
+
+
 def welcome_markup(info: dict, width: int = 120) -> str:
-    """The full startup block as Rich markup (plain text if NO_COLOR)."""
+    """Wordmark + boxed Hermes panel + one welcome line (Rich markup)."""
     lines: list[str] = []
     if width >= 52:
         for row, colour in zip(wordmark_lines(), _GRADIENT):
@@ -98,56 +144,74 @@ def welcome_markup(info: dict, width: int = 120) -> str:
         lines.append(f"[bold {ACCENT}]ZERODAY[/]")
     lines.append(f"[{MUTED}]autonomous pentest agent  ◆  by Ignitee Now"
                  f"  ·  v{info['version']}[/]")
-    lines.append("")
     brain = "on — LLM driving" if info["brain_on"] else \
         "deterministic — zeroday setup"
-    left = [
-        _kv("model", info["model"]),
-        _kv("provider", info["provider"]),
-        _kv("brain", brain),
-        _kv("workspace", info["workspace"]),
-        _kv("target", info["target"] or "none — say hunt <url>"),
-        _kv("scope", info.get("scope")
-            or "authorized only · approval gate on"),
-    ]
-    right = [
-        _kv("session", str(info["session"])),
-        _kv("loaded", f"{len(info['tools'])} tools · {len(info['skills'])} skills"),
-        _kv("attack", "46 modules · 12 bug classes"),
-        _kv("engines", "reasoning · decision · attack — ready"),
-        _kv("scheduler", f"daemon {info['daemon']} · {info['jobs']} job(s)"),
-        _kv("version", str(info["version"])),
-    ]
-    if width >= 100:
-        # Two columns like Robo: pad left column to a fixed visible width.
-        import re
-        def vis(s: str) -> int:
-            return len(re.sub(r"\[/?[^\]]*\]", "", s).replace("\\[", "["))
-        col = 46
-        for l, r in zip(left, right):
-            lines.append("◆ " + l + " " * max(2, col - vis(l)) + "◆ " + r)
-    else:
-        lines += ["◆ " + x for x in left + right]
-    lines.append(f"[{MUTED}]" + "─" * max(20, min(width - 4, 110)) + "[/]")
-    lines.append(f"[{TEXT}]›[/] [{MUTED}]Describe a hunt · [/]"
-                 f"[{PRIMARY}]hunt https://target[/][{MUTED}] · [/]"
-                 f"[{PRIMARY}]read the source in ./app[/][{MUTED}] · [/]"
-                 f"[{PRIMARY}]schedule <url> every 2h[/][{MUTED}] · /help[/]")
-    tools = info["tools"]
-    shown = " · ".join(tools[:10]) + (" · …" if len(tools) > 10 else "")
-    lines.append(f"[{ACCENT}]▸ Tools[/] [{MUTED}]({len(tools)})  {_esc(shown)}[/]")
-    skills = info["skills"]
-    lines.append(f"[{ACCENT}]▸ Skills[/] [{MUTED}]({len(skills)})  "
-                 f"{_esc(' · '.join(skills[:6]))}[/]")
-    lines.append(f"[{ACCENT}]▸ Engines[/] [{MUTED}]reasoning ✓ · decision ✓ · "
-                 f"attack ✓ — evidence + PoC per finding, UNKNOWN never safe[/]")
-    lines.append("")
+    tools = info.get("tools") or []
+    skills = info.get("skills") or []
+    by_cat = info.get("skills_by_category") or {}
+    box_w = max(60, min(width - 2, 152))
+    mark_w = 26 if box_w >= 100 else 0
+    right_w = box_w - mark_w - 7   # borders + padding + divider
+    right: list[str] = []
+    right.append(f"[bold {TEXT}]{_esc(info['model'])}[/]"
+                 f"[{MUTED}] · {_esc(info['provider'])} · {brain}[/]")
+    right.append(f"[{_LABEL}]approvals[/] [{TEXT}]"
+                 f"{_esc(info.get('approvals') or 'autonomous (dangerous only)')}[/]"
+                 f"[{MUTED}] · scope: "
+                 f"{_esc(info.get('scope') or 'authorized only')}[/]")
+    right.append(f"[{_LABEL}]target[/] [{TEXT}]"
+                 f"{_esc(info.get('target') or 'none — say hunt <url>')}[/]"
+                 f"[{MUTED}] · session {_esc(str(info['session']))}"
+                 f" · {info.get('workspace', '')}[/]")
+    right.append("")
+    right.append(f"[bold {ACCENT}]Available Tools[/]"
+                 f"[{MUTED}] ({len(tools)})[/]")
+    for chunk in _wrap_words([f"{t}," for t in tools], right_w):
+        right.append(f"[{MUTED}]{_esc(chunk.rstrip(','))}[/]")
+    right.append(f"[bold {ACCENT}]Available Skills[/]"
+                 f"[{MUTED}] ({len(skills)})[/]")
+    shown_cats = 0
+    for cat in sorted(by_cat):
+        names = by_cat[cat]
+        head = ", ".join(names[:4])
+        more = f" +{len(names) - 4} more" if len(names) > 4 else ""
+        line = f"{cat}: {head + more}"
+        if len(line) > right_w:
+            line = line[:right_w - 1] + "…"
+        right.append(f"[{_LABEL}]{_esc(cat)}:[/] "
+                     f"[{MUTED}]{_esc(line[len(cat) + 2:])}[/]")
+        shown_cats += 1
+        if shown_cats >= 8:
+            rest = sum(len(v) for k, v in by_cat.items()
+                       if k not in sorted(by_cat)[:8])
+            if rest:
+                right.append(f"[{MUTED}]… +{rest} more skills[/]")
+            break
+    if not by_cat and skills:
+        for chunk in _wrap_words([f"{t}," for t in skills], right_w)[:3]:
+            right.append(f"[{MUTED}]{_esc(chunk.rstrip(','))}[/]")
+    right.append(f"[{MUTED}]{len(tools)} tools · {len(skills)} skills · "
+                 f"46 attack modules · scheduler daemon "
+                 f"{info.get('daemon', 'off')} · {info.get('jobs', 0)} "
+                 f"job(s) · [/][{PRIMARY}]/help[/]")
+    # Assemble the box.
+    inner = box_w - 2
+    lines.append(f"[{PRIMARY}]╭{'─' * inner}╮[/]")
+    rows = max(len(right), len(_MARK) if mark_w else 0)
+    for i in range(rows):
+        r = right[i] if i < len(right) else ""
+        if mark_w:
+            mark = _MARK[i] if i < len(_MARK) else " " * mark_w
+            left = f"[{ACCENT}]{mark:<{mark_w}}[/][{MUTED}]│[/] "
+            pad = inner - mark_w - 3 - _vis(r)
+        else:
+            left = " "
+            pad = inner - 1 - _vis(r)
+        lines.append(f"[{PRIMARY}]│[/]{left}{r}"
+                     f"{' ' * max(0, pad)}[{PRIMARY}]│[/]")
+    lines.append(f"[{PRIMARY}]╰{'─' * inner}╯[/]")
     lines.append(f"[{TEXT}]Hey — I'm zeroday, healthy and ready. "
                  f"[/][bold {PRIMARY}]What are we hunting today?[/]")
-    lines.append(f"[{MUTED}]Say [/][{PRIMARY}]hunt http://target[/]"
-                 f"[{MUTED}] and I'll go to work, or just talk to me — "
-                 f"recon, audit ./app, attack injection, summarize findings "
-                 f"all work in plain words too.[/]")
     out = "\n".join(lines)
     if os.environ.get("NO_COLOR") is not None:
         import re

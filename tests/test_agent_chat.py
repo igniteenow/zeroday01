@@ -200,11 +200,14 @@ def test_help_and_status():
 
 
 # --------------------------------------------------------------------------- #
-# Approval gate
+# Approval modes (autonomous default; manual = old baby gate)
 # --------------------------------------------------------------------------- #
 
 def test_non_loopback_hunt_requires_approval_then_runs():
-    ctl = make_ctl()
+    # Default autonomous: operator order runs immediately.
+    assert make_ctl().handle("hunt https://example.com").ok
+    # Manual mode: the old gate, opt-in only.
+    ctl = make_ctl(approval_mode="manual")
     r = ctl.handle("hunt https://example.com")
     assert r.needs_approval and r.approval.action == "hunt"
     assert ctl.pending_approval is not None
@@ -214,7 +217,7 @@ def test_non_loopback_hunt_requires_approval_then_runs():
 
 
 def test_approval_denied_skips_action():
-    ctl = make_ctl()
+    ctl = make_ctl(approval_mode="manual")
     ctl.handle("hunt https://example.com")
     r = ctl.handle("no")
     assert "not run" in r.text
@@ -223,7 +226,8 @@ def test_approval_denied_skips_action():
 
 def test_approve_callback_and_no_approval_mode():
     seen = []
-    ctl = make_ctl(approve=lambda req: seen.append(req.action) or True)
+    ctl = make_ctl(approval_mode="manual",
+                   approve=lambda req: seen.append(req.action) or True)
     r = ctl.handle("hunt https://example.com")
     assert r.ok and seen == ["hunt"]
     ctl2 = make_ctl(require_approval=False)
@@ -231,13 +235,20 @@ def test_approve_callback_and_no_approval_mode():
 
 
 def test_llm_run_command_is_gated():
+    # Safe command runs immediately in autonomous (no baby gate).
     llm = FakeLLM(script=[tool_call("run_command", {"command": "id"}),
                            final("uid shown")])
     ctl = make_ctl(llm=llm, target="http://127.0.0.1:5001")
     r = ctl.handle("run id on the box for me")
-    assert r.needs_approval and r.approval.action == "run_command"
-    r = ctl.handle("yes")
-    assert "uid=1000" in r.text
+    assert not r.needs_approval
+    # Dangerous command gates in every mode.
+    llm2 = FakeLLM(script=[tool_call("run_command",
+                                     {"command": "rm -rf /"}),
+                            final("no")])
+    ctl2 = make_ctl(llm=llm2, target="http://127.0.0.1:5001")
+    r2 = ctl2.handle("clean the box for me")
+    assert r2.needs_approval and r2.approval.action == "run_command"
+    assert "Dangerous command" in r2.text
 
 
 # --------------------------------------------------------------------------- #
@@ -378,7 +389,7 @@ def test_config_check_delegates_to_assistant(tmp_path):
 
 
 def test_stop_clears_pending_approval():
-    ctl = make_ctl()
+    ctl = make_ctl(approval_mode="manual")
     ctl.handle("hunt https://example.com")
     assert ctl.pending_approval is not None
     r = ctl.handle("stop")
@@ -512,7 +523,7 @@ def test_deck_agent_chat_reads_source(tmp_path):
     (app_dir / "auth.py").write_text("def login(u, p):\n    return True\n")
 
     async def go():
-        ctl = make_ctl()
+        ctl = make_ctl(approval_mode="manual")
         app = Deck(agent_chat=ctl)
         app._chat_llm = type("B", (), {"enabled": False})()
         async with app.run_test(size=(120, 32)) as pilot:
@@ -534,7 +545,7 @@ def test_deck_agent_chat_approval_flow():
     from zeroday.tui import Deck
 
     async def go():
-        ctl = make_ctl()
+        ctl = make_ctl(approval_mode="manual")
         app = Deck(agent_chat=ctl)
         app._chat_llm = type("B", (), {"enabled": False})()
         async with app.run_test(size=(120, 32)) as pilot:
@@ -543,7 +554,8 @@ def test_deck_agent_chat_approval_flow():
             box.text = "hunt https://example.com"
             await pilot.press("enter")
             await _pump(pilot)
-            assert "Approval needed" in _text(app)
+            assert "[y] run once" in _text(app)
+            assert "Reply yes" not in _text(app)
             box.text = "yes"
             await pilot.press("enter")
             await _pump(pilot)

@@ -701,14 +701,15 @@ def main(argv: list[str] | None = None) -> int:
     """`zeroday chat` — agent chat by default, pure conversation with --pure.
 
     Agent mode opens the operations deck wired to the unified AgentChat
-    controller (every module reachable in plain words, approval-gated).
+    controller (every module reachable in plain words; autonomous approvals by default — dangerous only).
     ``--pure`` preserves the original tool-less conversation surface above.
     Optional positional target / ``--source DIR`` pin the session context.
     """
     argv = list(argv or [])
     if argv and argv[0] in ("-h", "--help", "help"):
         print("usage: zeroday chat [target] [--source DIR] "
-              "[--session ID] [--pure]")
+              "[--session ID] [--approval-mode "
+              "autonomous|smart|manual] [--yolo] [--pure]")
         return 0
     if "--pure" in argv:
         ChatApp().run()  # pragma: no cover - interactive entry point
@@ -716,6 +717,7 @@ def main(argv: list[str] | None = None) -> int:
     target = None
     source = None
     session_id = "default"
+    approval_mode = None
     rest: list[str] = []
     i = 0
     while i < len(argv):
@@ -734,6 +736,15 @@ def main(argv: list[str] | None = None) -> int:
         elif a.startswith("--session="):
             session_id = a.split("=", 1)[1]
             i += 1
+        elif a in ("--yolo", "--no-approval"):
+            approval_mode = "autonomous"
+            i += 1
+        elif a == "--approval-mode" and i + 1 < len(argv):
+            approval_mode = argv[i + 1]
+            i += 2
+        elif a.startswith("--approval-mode="):
+            approval_mode = a.split("=", 1)[1]
+            i += 1
         else:
             rest.append(a)
             i += 1
@@ -744,6 +755,6 @@ def main(argv: list[str] | None = None) -> int:
     from .config import apply_llm_config, load_config
     apply_llm_config(load_config())
     from .tui import Deck
-    Deck(target=target, source_root=source,
-         session_id=session_id).run()  # pragma: no cover - interactive
+    Deck(target=target, source_root=source, session_id=session_id,
+         approval_mode=approval_mode).run()  # pragma: no cover
     return 0

@@ -90,14 +90,21 @@ def test_deck_boots_three_areas_focused():
             # info grid + Tools/Skills sections, information at a glance.
             assert "██████" in _text(app)
             assert "autonomous pentest agent" in _text(app)
-            assert "▸ Tools" in _text(app) and "▸ Skills" in _text(app)
+            assert "Available Tools" in _text(app)
+            assert "Available Skills" in _text(app)
+            assert "approvals" in _text(app)
             assert "What are we hunting today?" in _text(app)
             activity = app.query_one("#activity")
-            assert activity.display                     # wide: tree beside chat
+            # Hermes: NO Activity side pane by default; F2 toggles.
+            assert not activity.display
+            await pilot.press("f2")
+            await pilot.pause()
+            assert activity.display
             assert app.focused is app.query_one("#composer")
             footer = str(app.query_one("#footer").render())
-            assert "Enter send" in footer and "Ctrl+J" in footer
-            assert "Tab activity" in footer and "^C quit" in footer
+            assert "enter send" in footer and "tab queue" in footer
+            assert "F2 activity" in footer and "ctrl+c" in footer
+            assert "approvals" in footer and "ctx" in footer
     _run(go())
 
 
@@ -267,11 +274,14 @@ def test_draft_survives_while_busy():
             await pilot.press("enter")
             await pilot.pause()
             assert app._busy is True
-            box.text = "second draft\nwith newline"
-            await pilot.press("enter")          # ignored while busy
+            # Hermes: Tab queues mid-turn (draft preserved in queue),
+            # Enter redirects. Queue first, then let it run after.
+            box.text = "second draft"
+            await pilot.press("tab")
             await pilot.pause()
-            assert box.text == "second draft\nwith newline"  # draft intact
-            await _pump(pilot)
+            assert app._queued == ["second draft"]
+            assert box.text == ""
+            await _pump(pilot, rounds=120)
             assert app._busy is False
             assert "slow answer" in _text(app)
     _run(go())
@@ -307,7 +317,8 @@ def test_ctrl_c_is_the_quit_binding():
     keys = {b.key: b.action for b in tui.Deck.BINDINGS}
     assert keys.get("ctrl+c") == "quit"
     assert "ctrl+q" not in keys
-    assert keys.get("tab") == "toggle_activity"
+    assert keys.get("tab") == "tab_key"        # queue mid-turn
+    assert keys.get("f2") == "toggle_activity"  # Activity hidden default
 
 
 # --------------------------------------------------------------------------- #
@@ -329,10 +340,10 @@ def test_welcome_wide_has_wordmark_info_and_sections():
     txt = welcome_plain(_info(), width=120)
     assert "██████" in txt and "autonomous pentest agent" in txt
     for needle in ("deepseek-chat", "deepseek", "session", "3 tools",
-                   "1 skills", "46 modules", "scheduler", "daemon off",
-                   "2 job(s)", "▸ Tools", "▸ Skills", "▸ Engines",
-                   "What are we hunting today?", "hunt https://target",
-                   "authorized only"):
+                   "1 skills", "46 attack modules", "scheduler",
+                   "daemon off", "2 job(s)", "Available Tools",
+                   "Available Skills", "approvals", "/help",
+                   "What are we hunting today?", "authorized only"):
         assert needle in txt, needle
 
 

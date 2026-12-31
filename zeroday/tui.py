@@ -1,4 +1,4 @@
-"""zeroday deck — Chat · Activity · composer. The screen `zeroday` opens.
+"""zeroday deck — Hermes shell: Chat + composer, Activity hidden (F2).
 
 Layout (Hermes-pattern palette, three visible areas):
 
@@ -7,8 +7,9 @@ Layout (Hermes-pattern palette, three visible areas):
   ``You`` / ``Assistant``; the user's message appears immediately and the
   reply streams into a single assistant turn. Hunt findings arrive as
   severity-dotted rows.
-* **Activity** — a tree (Textual ``Tree``) beside Chat on wide terminals,
-  toggled with Tab on narrow ones. One expandable entry per submitted
+* **Activity** — a tree (Textual ``Tree``) hidden by default
+  (Hermes parity; F2 toggles it, Tab queues a message mid-turn).
+  One expandable entry per submitted
   message; each child row is an observable step with a state (Queued,
   Running, Waiting, Completed, Failed, Skipped, Cancelled), elapsed time,
   and a short result. Driven by REAL events: chat steps track the actual
@@ -158,7 +159,9 @@ class Deck(ScrollFollow, App):
     BINDINGS = [
         Binding("ctrl+c", "quit", "quit", show=False),
         Binding("ctrl+l", "clear_chat", "clear", show=False),
-        Binding("tab", "toggle_activity", "activity", show=False),
+        Binding("tab", "tab_key", "queue/activity", show=False),
+        Binding("f2", "toggle_activity", "activity", show=False),
+        Binding("escape", "escape_key", "deny", show=False),
         Binding("pageup", "scroll_up", "scroll up", show=False),
         Binding("pagedown", "scroll_down", "scroll down", show=False),
         Binding("ctrl+home", "scroll_top", "scroll top", show=False),
@@ -189,7 +192,68 @@ class Deck(ScrollFollow, App):
         self._user_scroll(self._transcript(), event.action)
         self._paint_footer()
 
+    async def on_event(self, event) -> None:
+        # Capture-phase approval keys: ChatBox stops printable key
+        # events, so y/n/↑↓ must be seen BEFORE the composer when a
+        # dangerous/manual prompt is pending and composer is empty.
+        try:
+            from textual.events import Key as _Key
+            if isinstance(event, _Key) and event.key == "tab" \
+                    and self._busy:
+                box = self.query_one("#composer", ChatBox)
+                if box.text.strip():
+                    event.prevent_default(); event.stop()
+                    self.action_tab_key()
+                    return
+            if isinstance(event, _Key) and self._agent_chat is not None \
+                    and self._agent_chat.pending_approval is not None \
+                    and not self._busy:
+                box = self.query_one("#composer", ChatBox)
+                if not box.text.strip():
+                    if event.key in ("y", "n"):
+                        event.prevent_default(); event.stop()
+                        self._add_turn("user", event.key)
+                        self._run_agent_chat(
+                            "1" if event.key == "y" else "4")
+                        return
+                    if event.key in ("up", "down"):
+                        event.prevent_default(); event.stop()
+                        cur = self._approval_choice + (
+                            -1 if event.key == "up" else 1)
+                        self._approval_choice = max(1, min(5, cur))
+                        box.text = str(self._approval_choice)
+                        self._paint_footer()
+                        return
+        except Exception:
+            pass
+        await super().on_event(event)
+
     def on_key(self, event) -> None:
+        # Approval keys (pending dangerous/manual prompt, empty
+        # composer): y approves once, n denies, ↑↓ cycle 1-5 and
+        # Enter confirms (digit+Enter also works via chat parsing).
+        try:
+            box = self.query_one("#composer", ChatBox)
+            pending = (self._agent_chat.pending_approval
+                       if self._agent_chat is not None else None)
+            if pending is not None and not self._busy:
+                text = box.text.strip()
+                if event.key in ("y", "n") and text == event.key:
+                    box.text = ""
+                    self._add_turn("user", event.key)
+                    self._run_agent_chat("1" if event.key == "y" else "4")
+                    return
+                if event.key in ("up", "down") and text in (
+                        "", "1", "2", "3", "4", "5"):
+                    cur = int(text) if text else 1
+                    cur = cur - 1 if event.key == "up" else cur + 1
+                    cur = max(1, min(5, cur))
+                    box.text = str(cur)
+                    self._approval_choice = cur
+                    self._paint_footer()
+                    return
+        except Exception:
+            pass
         # Bubble-phase belt: heal any mouse fragment that reached the
         # composer (the stateful recognizer in ChatBox is layer one;
         # this catches assembly by any other route, hunt running or not).
@@ -197,6 +261,31 @@ class Deck(ScrollFollow, App):
             self.query_one("#composer", ChatBox)._heal()
         except Exception:
             pass
+
+    def action_escape_key(self) -> None:
+        if self._agent_chat is not None and \
+                self._agent_chat.pending_approval is not None \
+                and not self._busy:
+            self._add_turn("user", "n")
+            self._run_agent_chat("4")
+
+    def action_tab_key(self) -> None:
+        """Tab mid-turn queues the composer text for after this turn
+        (Hermes); idle Tab toggles Activity (F2 also does)."""
+        try:
+            box = self.query_one("#composer", ChatBox)
+        except Exception:
+            return
+        text = box.text.strip()
+        if self._busy and text:
+            self._queued.append(text)
+            box.text = ""
+            self._say(f"[{MUTED}]⏳ queued for after this turn: "
+                      f"{text[:80]}[/]")
+            self._paint_footer()
+            return
+        if not self._busy:
+            self.action_toggle_activity()
 
     def on_mouse_scroll_up(self, event) -> None:
         self._wheel(event, "line_up")
@@ -222,12 +311,19 @@ class Deck(ScrollFollow, App):
 
     def __init__(self, target: str | None = None,
                  source_root: str | None = None, agent_chat=None,
-                 session_id: str = "default"):
+                 session_id: str = "default",
+                 approval_mode: str | None = None):
         super().__init__()
         self.target: str | None = target
         self.source_root = source_root
         self._agent_chat = agent_chat  # unified AgentChat (lazy if None)
         self._session_id = session_id
+        self._approval_mode = approval_mode
+        self._queued: list[str] = []     # Tab-queued messages
+        self._redirect: str | None = None  # Enter-redirect mid-turn
+        self._approval_choice = 1
+        self._task_title = "New hunt mission"
+        self._branch_cache: str | None = None
         self.state = "idle"
         self.hunts_done = 0
         self._scheduler = Scheduler(on_event=self._sched_event)
@@ -238,7 +334,7 @@ class Deck(ScrollFollow, App):
         self._pre_routed = None        # handler route decided in _handle
         self._busy = False
         self._turn_n = 0
-        self._activity_open = False    # Tab override on narrow terminals
+        self._activity_open = False    # hidden by default (F2 shows)
         self._wide = True
         self._last_footer = ""
         self._hunt_steps: dict[int, object] = {}  # turn node id -> live step node
@@ -293,12 +389,25 @@ class Deck(ScrollFollow, App):
             pass
         return "deterministic"
 
+    def _approvals_label(self) -> str:
+        if self._agent_chat is not None:
+            try:
+                return self._agent_chat.approval_label()
+            except Exception:
+                pass
+        from .agent_chat import approval_mode_label
+        return approval_mode_label(self._approval_mode or "autonomous")
+
     def _paint_header(self) -> None:
         hunting = self.state == "hunting"
         state = f"[{STATUS_WARN}]● HUNTING[/]" if hunting \
             else f"[{STATUS_GOOD}]● READY[/]"
-        left = (f"[bold {TEXT}]zeroday[/]  [{MUTED}]New hunt mission · "
-                f"{self._brain_label()} · session {self._session_id}[/]")
+        left = (f"[bold {TEXT}]zeroday[/]  [{MUTED}]"
+                f"{self._brain_label()} · session {self._session_id} · "
+                f"◆ approvals — {self._approvals_label()}[/]")
+        # Right-aligned current task title (Hermes).
+        title = self._task_title or "New hunt mission"
+        state = f"[{MUTED}]{title[:48]}[/]  " + state
         try:
             width = self.size.width
         except Exception:
@@ -323,21 +432,23 @@ class Deck(ScrollFollow, App):
                 scope = None
         return collect_info(brain_label=self._brain_label(), brain_on=brain_on,
                             session_id=self._session_id, target=self.target,
-                            source_root=self.source_root, scope=scope)
+                            source_root=self.source_root, scope=scope,
+                            approvals=self._approvals_label())
 
     def _mount_welcome(self) -> None:
-        """Robo/Hermes startup block: wordmark + info grid + sections."""
+        """Hermes startup: wordmark + boxed panel + one welcome line."""
         t = self._transcript()
         if t is None:
             return
         from .welcome import welcome_markup, welcome_plain
         try:
-            width = max(40, self.size.width - (48 if self._wide else 4))
+            width = max(40, self.size.width
+                        - (48 if self._activity_open else 4))
         except Exception:
             width = 110
         info = self._welcome_info()
         self._welcome_info_cache = info
-        body = Static(Text.from_markup(welcome_markup(info, width), justify="left"),
+        body = Static(Text.from_markup(welcome_markup(info, width)),
                       id="welcome", classes="sys-row")
         body._raw = welcome_plain(info, width)  # type: ignore[attr-defined]
         t.mount(body)
@@ -360,7 +471,7 @@ class Deck(ScrollFollow, App):
             (f"▸ {len(info['tools'])} tools loaded", TEXT),
             (f"▸ {len(info['skills'])} skills loaded", TEXT),
             ("◆ scope gate — authorized only", PRIMARY),
-            ("◆ approval gate — on (yes/no in chat)", PRIMARY),
+            (f"◆ approvals — {self._approvals_label()}", PRIMARY),
             (f"◆ scheduler — daemon {info['daemon']} · {info['jobs']} job(s)",
              MUTED),
             (f"◎ target — {info['target'] or 'none yet'}", MUTED),
@@ -385,55 +496,119 @@ class Deck(ScrollFollow, App):
             elapsed = f" · {(d.get('ended') or time.monotonic()) - d['started']:.0f}s"
         return f"{icon} {d.get('name', '?')}{elapsed}"
 
+    _THINK_VERBS = ("Working", "formulating", "ruminating",
+                    "brainstorming", "reasoning")
+
+    def _ctx_estimate(self) -> tuple[int, int]:
+        """(approx tokens, window) from session history chars/4 —
+        labelled approx in the footer, never presented as exact."""
+        chars = 0
+        if self._agent_chat is not None:
+            try:
+                chars = sum(len(h.get("content") or "")
+                            for h in self._agent_chat.session.history)
+            except Exception:
+                chars = 0
+        model = self._brain_label().lower()
+        window = 200_000 if "claude" in model else 128_000
+        return max(0, chars // 4), window
+
+    def _cwd_branch(self) -> str:
+        import os
+        cwd = os.getcwd()
+        home = os.path.expanduser("~")
+        shown = "~" + cwd[len(home):] if cwd.startswith(home) else cwd
+        if len(shown) > 34:
+            shown = "…/" + shown.rstrip("/").rsplit("/", 1)[-1]
+        if self._branch_cache is None:
+            self._branch_cache = ""
+            try:
+                import subprocess
+                out = subprocess.run(
+                    ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                    capture_output=True, text=True, timeout=2)
+                if out.returncode == 0:
+                    self._branch_cache = out.stdout.strip()
+            except Exception:
+                pass
+        return shown + (f" ({self._branch_cache})"
+                        if self._branch_cache else "")
+
     def _paint_footer(self) -> None:
-        activity = self._current_activity()
-        if self._live_since is not None:
-            from .livefeed import SPINNER, tally_text
-            self._spin_i += 1
-            spin = SPINNER[self._spin_i % len(SPINNER)]
-            elapsed = time.monotonic() - self._live_since
-            tally = tally_text(self._live_findings) if self._live_findings else ""
-            activity = (f"{spin} {self._live_phase or 'working'} · "
-                        f"{elapsed:.0f}s" + (f" · {tally}" if tally else "")
-                        + (f" · {activity}" if activity else ""))
-        info = getattr(self, "_welcome_info_cache", {}) or {}
-        state = "hunting" if self.state == "hunting" else "ready"
-        if self._live_since is not None and activity:
-            # Live hunt: spinner/phase/elapsed/tally FIRST, never truncated.
-            from rich.markup import escape as _esc
-            text = (f"[{ACCENT}]{_esc(activity)}[/] [{MUTED}]| target "
-                    f"{self.target or 'none'} · wheel/PgUp/PgDn scroll · "
-                    f"stop = cancel · ^C quit[/]")
+        from rich.markup import escape as _esc
+        tokens, window = self._ctx_estimate()
+        pct = min(100, int(tokens * 100 / window)) if window else 0
+        filled = int(pct / 10)
+        bar = "█" * filled + "░" * (10 - filled)
+        elapsed = (f" · {time.monotonic() - self._live_since:.0f}s"
+                   if self._live_since is not None else "")
+        pending = (self._agent_chat.pending_approval
+                   if self._agent_chat is not None else None)
+        if pending is not None and not self._busy:
+            remain = ""
+            if pending.expires_at:
+                remain = (f" · auto-deny in "
+                          f"{max(0, int(pending.expires_at - time.time()))}s")
+            text = (f"[{STATUS_WARN}]⚠ approval [{self._approval_choice}]"
+                    f"[/] [{MUTED}]1 allow once · 2 session · "
+                    f"3 permanent · 4 deny · 5 full · ↑↓/number + Enter"
+                    f" · y/n{remain} | ◆ approvals — "
+                    f"{self._approvals_label()}[/]")
+        elif self._busy or self._live_since is not None:
+            verb = self._THINK_VERBS[
+                int(time.monotonic() / 2) % len(self._THINK_VERBS)]
+            queued = (f" · {len(self._queued)} queued"
+                      if self._queued else "")
+            text = (f"[{ACCENT}]{verb}…{elapsed}[/] [{MUTED}]· "
+                    f"{self._brain_label()} · ctx [{bar}] {pct}% · "
+                    f"~{tokens:,} tok · {_esc(self._cwd_branch())}"
+                    f"{queued} | enter interrupt · tab queue · "
+                    f"ctrl+c stop[/]")
         else:
-            text = (f"[{STATUS_GOOD}]● {state}[/] [{MUTED}]· {self._brain_label()} "
-                    f"· target {self.target or 'none'} · jobs {info.get('jobs', 0)} "
-                    f"· daemon {info.get('daemon', 'off')}  |  Enter send · "
-                    f"Ctrl+J newline · Tab activity · ^C quit · ^L clear · /help[/]")
-            if activity:
-                text += f"  [{ACCENT}]{activity}[/]"
+            state = "hunting" if self.state == "hunting" else "ready"
+            text = (f"[{STATUS_GOOD}]● {state}[/] [{MUTED}]· "
+                    f"{self._brain_label()} · ctx [{bar}] {pct}% · "
+                    f"~{tokens:,} tok · {_esc(self._cwd_branch())} · "
+                    f"◆ approvals — {self._approvals_label()} | "
+                    f"enter send · tab queue · F2 activity · "
+                    f"ctrl+c stop · /help[/]")
         if not self._follow_tail and self._new_steps:
             text += (f"  [{STATUS_WARN}]▼ {self._new_steps} new step(s) "
                      f"below — PgDn/End to follow[/]")
         if text != self._last_footer:
             self._last_footer = text
-            self.query_one("#footer", Static).update(text)
+            try:
+                self.query_one("#footer", Static).update(text)
+            except Exception:
+                pass
 
     def _tick(self) -> None:
         self._sync_follow(self._transcript())
         if self._live is not None and self._live_since is not None:
             from .livefeed import SPINNER, tally_text
             spin = SPINNER[int(time.monotonic() * 8) % len(SPINNER)]
+            verb = self._THINK_VERBS[
+                int(time.monotonic() / 2) % len(self._THINK_VERBS)]
             elapsed = time.monotonic() - self._live_since
             tally = tally_text(self._live_findings)
             self._live.update(Text(
-                f"{spin} working — {self._live_phase or 'thinking'} · "
-                f"{elapsed:.0f}s elapsed · {tally}", style=ACCENT))
-        # Keep elapsed timers moving on live steps even when no event arrives.
+                f"{spin} {verb}… {elapsed:.0f}s"
+                + (f" · {tally}" if tally else "")
+                + "\nType to redirect this turn · Tab queues it for after",
+                style=ACCENT))
+        # Approval countdown expiry = deny (Hermes box).
+        pending = (self._agent_chat.pending_approval
+                   if self._agent_chat is not None else None)
+        if pending is not None and pending.expires_at is not None and \
+                time.time() > pending.expires_at and not self._busy:
+            self._say(f"[{STATUS_WARN}]⛔ approval timed out — denied[/]")
+            self._run_agent_chat("4")
         for node in self._walk_steps():
             d = node.data or {}
             if d.get("state") in ("running", "waiting"):
                 self._render_step(node)
         self._paint_footer()
+        self._paint_header()
 
     # ------------------------------------------------------------ activity tree
 
@@ -530,7 +705,7 @@ class Deck(ScrollFollow, App):
             panel = self.query_one("#activity", Tree)
         except Exception:
             return
-        panel.display = self._wide or self._activity_open
+        panel.display = self._activity_open
 
     def on_resize(self, event) -> None:
         self._wide = event.size.width >= 100
@@ -633,7 +808,10 @@ class Deck(ScrollFollow, App):
         t = self._transcript()
         if t is not None:
             self._before_row(t)
-        body.update(RichMarkdown(text or "…"))
+        if "╭" in text or "⚠ Dangerous" in text:
+            body.update(Text(text))   # box/one-liner: keep newlines
+        else:
+            body.update(RichMarkdown(text or "…"))
         if t is not None:
             self._maybe_follow(t)
 
@@ -677,19 +855,48 @@ class Deck(ScrollFollow, App):
     def on_chat_box_submitted(self, event: ChatBox.Submitted) -> None:
         text = event.box.text.strip()
         if not text:
+            # Enter in empty composer confirms the approval choice.
+            if self._agent_chat is not None and \
+                    self._agent_chat.pending_approval is not None \
+                    and not self._busy:
+                choice = str(self._approval_choice)
+                self._add_turn("user", choice)
+                self._run_agent_chat(choice)
             return
         if self._busy:
-            # The one message allowed mid-task: stop/cancel the agent.
+            # Hermes: Enter mid-turn REDIRECTS — cancel the current
+            # turn cooperatively, run the new instruction next.
+            # (Tab queues instead; see action_tab_key.)
+            event.box.text = ""
+            self._add_turn("user", text)
             if text.lower() in ("stop", "cancel", "/stop", "/cancel"):
-                event.box.text = ""
-                self._add_turn("user", text)
                 if self._agent_chat is not None:
                     self._agent_chat.cancel()
                 self._say(f"[{STATUS_WARN}]⊘ cancelling…[/]")
-            return  # other drafts stay in the box; current turn finishes first
+                return
+            self._redirect = text
+            if self._agent_chat is not None:
+                self._agent_chat.cancel()
+            self._say(f"[{STATUS_WARN}]↪ redirecting — cancelling "
+                      f"current turn, then: {text[:80]}[/]")
+            return
         self._add_turn("user", text)       # the user sees it immediately
         event.box.text = ""
         self._handle(text)
+
+    def _drain_pending(self) -> None:
+        """After a turn finishes: redirect first, then Tab queue."""
+        if self._busy:
+            return
+        nxt = self._redirect
+        self._redirect = None
+        if nxt:
+            self._handle(nxt)   # user turn already shown at redirect
+            return
+        if self._queued:
+            text = self._queued.pop(0)
+            self._add_turn("user", text)
+            self._handle(text)
 
     # ------------------------------------------------------------ agent chat
 
@@ -700,6 +907,7 @@ class Deck(ScrollFollow, App):
             self._agent_chat = AgentChat(
                 llm=self._try_brain(), target=self.target,
                 source_root=self.source_root, session_id=self._session_id,
+                approval_mode=self._approval_mode,
                 out_dir="./reports/deck")
         else:
             # Keep the controller's brain in sync with the deck's.
@@ -711,6 +919,10 @@ class Deck(ScrollFollow, App):
         return self._agent_chat
 
     def _run_agent_chat(self, text: str) -> None:
+        if text.strip().lower() not in ("1", "2", "3", "4", "5",
+                                        "y", "n", "yes", "no"):
+            self._task_title = text.strip()[:64]
+            self._paint_header()
         body = self._add_turn("assistant")
         turn = self._a_begin(f"Agent: {text[:38]}", anchor=body)
         s1 = self._a_step(turn, "Message received")
@@ -773,7 +985,7 @@ class Deck(ScrollFollow, App):
             done = self._a_step(turn, "Reply complete")
             self._a_set(done, "waiting" if result.needs_approval else
                         "completed" if result.ok else "failed",
-                        "approval needed — reply yes/no"
+                        "waiting: [y] run once · [n] skip"
                         if result.needs_approval else result.intent)
             self.call_from_thread(self._update_turn, body, result.text)
             findings = (result.data or {}).get("findings") or []
@@ -812,7 +1024,9 @@ class Deck(ScrollFollow, App):
                 f"[{MUTED}]summarize this report ...   findings recap from a report[/]\n"
                 f"[{MUTED}]/demo /demo-fail           local activity demo (no network)[/]\n"
                 f"[{MUTED}]/schedule <url> every 2h   24/7 recurring watch[/]\n"
-                f"[{MUTED}]/jobs /status /clear /quit[/]")
+                f"[{MUTED}]approval mode autonomous|smart|manual · /yolo[/]\n"
+                f"[{MUTED}]enter interrupt · tab queue · F2 activity · "
+                f"/jobs /status /clear /quit[/]")
             return
         if low in ("/status", "status"):
             jobs = load_jobs()
@@ -860,7 +1074,9 @@ class Deck(ScrollFollow, App):
         if _early.name in ("task_plan", "set_scope", "download",
                            "visit", "fuzz_dirs", "install_tool",
                            "tool_status", "write_file", "run_code",
-                           "status") or _early.args.get("scope"):
+                           "status", "approval_mode", "whitebox",
+                           "specialists", "build_tool") \
+                or _early.args.get("scope"):
             self._run_agent_chat(text)
             return
         target = _extract_target(text)
@@ -1047,11 +1263,14 @@ class Deck(ScrollFollow, App):
 
     def _set_idle(self) -> None:
         self._busy = False
+        self.state = "idle"
         self._paint_header()
+        self._paint_footer()
         try:
             self.query_one("#composer", ChatBox).focus()
         except Exception:
             pass
+        self._drain_pending()
 
     # ------------------------------------------------------------ demo task
 

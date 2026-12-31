@@ -42,7 +42,8 @@ def test_finding_severity_lines():
 def test_thinking_decision_approval_tool():
     assert "💭 Thinking…" in format_plain({"type": "thinking", "text": "modeling"})
     assert "🧭 Decision:" in format_plain({"type": "decision", "text": "pivot"})
-    assert "Approval needed" in format_plain({"type": "approval", "text": "hunt x"})
+    assert format_plain({"type": "approval", "text": "hunt x"}) == \
+        "⚠ Dangerous: hunt x — [y] run once · [n] skip"
     tool = format_plain({"type": "tool", "name": "recon", "state": "running",
                          "detail": "target=http://127.0.0.1"})
     assert "Running recon" in tool and "127.0.0.1" in tool

@@ -61,6 +61,7 @@ class Objective:
     strategy: str = "primary"         # retry changes path/strategy
     model_name: str = ""              # alloy slot assigned by coordinator
     serial: bool = False              # timing/browser/raw: never parallel
+    agent: str = ""                   # specialist owner (specialists.py)
     index: int = -1                   # dispatch order (alloy slot)
 
     @property
@@ -83,7 +84,7 @@ class WorkerResult:
 class Coordinator:
     """Assign -> run bounded fresh workers -> retire -> retry -> cover."""
 
-    def __init__(self, max_workers: int = 4, max_retries: int = 1,
+    def __init__(self, max_workers: int = 5, max_retries: int = 1,
                  models: list | None = None, on_event=None):
         """``models``: [(name, llm)] alloy roster. Two enabled models
         alternate objectives (retry swaps model); one model is the
@@ -99,6 +100,7 @@ class Coordinator:
                       "retired_budget": 0, "errors": 0,
                       "models_used": {}}
         self.proven_facts: list[str] = []
+        self._agents_seen: set = set()
 
     # -- alloy ------------------------------------------------------------ #
     def _model_for(self, index: int, attempt: int = 1):
@@ -246,8 +248,22 @@ class Coordinator:
                 self.coverage.add((objective.module, path))
         self._emit({"type": "worker", "name": objective.module,
                     "state": "running", "attempt": objective.attempt,
-                    "model": model_name,
+                    "model": model_name, "agent": objective.agent,
                     "text": f"worker {objective.key}: {objective.title}"})
+        if objective.agent:
+            with self._lock:
+                first = objective.agent not in self._agents_seen
+                self._agents_seen.add(objective.agent)
+            if first:
+                from .specialists import SPECIALISTS
+                spec = SPECIALISTS.get(objective.agent, {})
+                self._emit({
+                    "type": "agent", "agent": objective.agent,
+                    "state": "running",
+                    "objective": spec.get("objective", ""),
+                    "text": f"Agent {objective.agent}: "
+                            f"{spec.get('verb', 'working')}… "
+                            f"({spec.get('objective', '')})"})
         started = time.monotonic()
         try:
             out = executor(objective, llm)

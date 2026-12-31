@@ -278,8 +278,11 @@ def test_chat_browse_and_status(tmp_path, monkeypatch):
         httpd.shutdown()
     assert result.intent == "browse" and result.ok
     assert "/search" in result.text
-    # Non-loopback browse asks approval first.
-    result = chat.handle("browse https://example.com/")
+    # Manual mode: non-loopback browse asks first (autonomous runs
+    # the operator's order; library CLI gate above is unchanged).
+    chat_m = AgentChat(session_dir=tmp_path / "sessions-m",
+                       approval_mode="manual")
+    result = chat_m.handle("browse https://example.com/")
     assert result.needs_approval
 
 

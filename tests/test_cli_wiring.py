@@ -524,9 +524,13 @@ def test_chat_planner_flow_and_kill_approval(tmp_path):
 
 def test_chat_kill_no_approval_mode_and_callback(tmp_path):
     hi, lo = seed_planner()
+    # Planner kill is dangerous: prompts in EVERY mode, including
+    # autonomous (require_approval=False legacy alias).
     ctl = make_ctl(tmp_path, require_approval=False)
     r = ctl.handle(f"kill intent {hi.id}")
-    assert r.ok and not r.needs_approval
+    assert r.needs_approval
+    r = ctl.handle("yes")
+    assert r.ok
 
     ctl = make_ctl(tmp_path, approve=lambda req: False)
     r = ctl.handle(f"kill intent {lo.id}")
@@ -547,8 +551,11 @@ def test_chat_graph_export(tmp_path):
         .read_text().startswith("digraph")
 
     explicit = tmp_path / "mine.json"
+    # Explicit export path prompts (dangerous category) in every mode.
     r = ctl.handle(f"export graph to {explicit}")
-    assert r.ok and not r.needs_approval and explicit.exists()
+    assert r.needs_approval and not explicit.exists()
+    r = ctl.handle("yes")
+    assert r.ok and explicit.exists()
 
 
 def test_chat_proxy_rules_approval(tmp_path):

@@ -29,11 +29,19 @@ Safety model (production defaults):
 
 * The scope gate in ``ToolExecutor``/``PentestAgent`` stays enforced on
   every request/command — chat adds no bypass.
-* **Approval gate**: ``run_command``, ``create_tool``, starting a hunt
-  on a non-loopback target, killing a planner intent and adding/removing
-  a live proxy intercept rule require explicit operator approval in chat
-  (reply ``yes``/``no``), or an ``approve`` callback, or
-  ``require_approval=False`` / ``ZERODAY_AGENT_CHAT_APPROVAL=off``.
+* **Approval modes** (Hermes/OpenClaw-shaped): ``autonomous`` (default)
+  and ``smart`` treat the operator's explicit order as authorization —
+  in-scope hunt/recon/fuzz/download/visit/retest/browse/run-code and safe
+  shell run immediately, no yes/no prompt. Only genuinely dangerous or
+  out-of-scope actions prompt, as ONE inline line (destructive shell
+  patterns, credential-file access, scope expansion, external data send,
+  planner kill, proxy-rule change, write outside the workspace, graph
+  export to an explicit path, agent-initiated installs; ``smart`` also
+  asks before agent-initiated ``run_code``). ``manual`` prompts for
+  everything the old gate covered. Say ``approval mode
+  autonomous|smart|manual``, ``/yolo`` (toggles autonomous<->smart), or
+  set ``ZERODAY_APPROVAL_MODE`` / ``--approval-mode`` / ``--yolo``.
+  Legacy ``require_approval=False`` = autonomous, ``True`` = manual.
 * Source reading is confined to the operator-named source root and the
   secret-file denylist from ``agent_shell`` is honoured.
 * API keys, cookies and Authorization headers are redacted from chat text,
@@ -62,7 +70,8 @@ __all__ = [
     "AgentChat", "AgentChatResult", "AgentChatSession", "ApprovalRequest",
     "HELP_TEXT", "parse_intent", "parse_scope_statement",
     "has_task_content", "redact", "is_loopback_target",
-    "default_session_dir",
+    "default_session_dir", "APPROVAL_MODES", "normalize_approval_mode",
+    "approval_mode_label", "dangerous_command_reason",
 ]
 
 HELP_TEXT = """\
@@ -92,9 +101,9 @@ Talk to me in plain words — I drive the whole engine from here:
   planner list                        queued planner intents (steerable)
   steer intent 3 priority 90          reprioritize / annotate an intent
   pause/resume intent 3               hold / release a planner intent
-  kill intent 3                       cancel an intent (asks approval)
+  kill intent 3                       cancel an intent (dangerous: asks)
   proxy rules                         live proxy intercept rules
-  add/remove proxy rule <id> ...      edit live rules (asks approval)
+  add/remove proxy rule <id> ...      edit live rules (dangerous: asks)
   proxy verify [sha|exchange|file]    verify evidence blobs offline
   traffic                             recorded proxy/HAR/browser traffic
   repeater · replay exchange 3        list traffic / edit+resend one
@@ -138,19 +147,31 @@ Talk to me in plain words — I drive the whole engine from here:
     live targets/endpoints
   plan of attack for <target> ·       playbook: ranked hypotheses,
     what would you check next         chains, UNKNOWNs, lessons
-  install ffuf · tool status          external tools (approval-gated
-                                      install, dry-run plan available)
+  install ffuf · tool status          external tools (your order runs
+                                      it; dry-run plan available)
   write script.py with content: …     write/edit files in the workspace
-  run python code: print(1)           sandboxed code (asks approval)
+  run python code: print(1)           sandboxed code (runs at once)
   what are you doing · why did        real task state: phase, last
     you stop · where did you stop     action, blocker, stop reason
   set target <url> · set source <dir> pin the session context
+  approval mode                       show approval mode
+  approval mode autonomous|smart|manual
+                                      autonomous (default) + smart:
+                                      your order IS authorization —
+                                      in-scope work runs immediately,
+                                      only dangerous/out-of-scope
+                                      actions ask (one inline line);
+                                      manual asks before everything
+  /yolo                               toggle autonomous <-> smart
   stop                                cancel the running task
 
 Follow-ups work: "now attack xss", "read that file", "summarize it".
-Shell commands, tool creation and non-loopback hunts ask for approval first
-(reply yes/no). Authorized targets only; findings are confirmed only with
-reproducible evidence — suspected is never reported as proven.\
+Your explicit order is authorization: in autonomous/smart mode in-scope
+hunts, recon, fuzzing, downloads and safe shell/code run immediately —
+only dangerous or out-of-scope actions ask, in one line
+([y] run once · [n] skip). Manual mode asks before everything.
+Authorized targets only; findings are confirmed only with reproducible
+evidence — suspected is never reported as proven.\
 """
 
 # --------------------------------------------------------------------------- #
@@ -189,6 +210,222 @@ def _redact_obj(obj):
     return obj
 
 
+
+# --------------------------------------------------------------------------- #
+# Approval modes (Hermes approvals.mode / OpenClaw exec modes, zeroday-shaped)
+# --------------------------------------------------------------------------- #
+#
+# autonomous (DEFAULT) — the operator's explicit order IS authorization.
+#   In-scope hunt/recon/enumerate/fuzz/download/visit/browse/retest/
+#   repeater/identity-diff, workspace reads/writes, sandboxed run_code,
+#   user-ordered installs and safe shell run immediately. Only genuinely
+#   dangerous or out-of-scope actions prompt (one inline line).
+# smart — same, plus agent/LLM-initiated run_code asks first (the model
+#   executing code nobody ordered is assessed, Hermes-smart style).
+#   Agent-initiated installs ask in autonomous AND smart (system change).
+# manual — prompts for everything the old baby gate covered.
+#
+# Dangerous in EVERY mode: destructive shell patterns (below), credential
+# file access via shell, out-of-scope expansion (download/visit), external
+# data send, planner_kill, proxy-rule change, write outside the workspace,
+# graph export to an explicit path. Scope refusal is separate and is
+# never overridden by approval for active probing (hunt/fuzz/recon).
+
+APPROVAL_MODES = ("autonomous", "smart", "manual")
+
+_MODE_ALIASES = {
+    "autonomous": "autonomous", "auto": "autonomous", "yolo": "autonomous",
+    "off": "autonomous", "full": "autonomous", "none": "autonomous",
+    "smart": "smart", "manual": "manual", "ask": "manual",
+    "on": "manual", "always": "manual",
+}
+
+
+def normalize_approval_mode(value) -> str | None:
+    """Map a mode word/alias to a canonical mode, or None if unknown."""
+    if value is None:
+        return None
+    return _MODE_ALIASES.get(str(value).strip().lower())
+
+
+def approval_mode_label(mode: str) -> str:
+    mode = normalize_approval_mode(mode) or "autonomous"
+    return {
+        "autonomous": "autonomous (dangerous only)",
+        "smart": "smart (dangerous + agent code/install asks)",
+        "manual": "manual (asks before everything)",
+    }[mode]
+
+
+# Destructive / credential / exfiltration shell patterns. Matched against
+# run_command / create_tool / run_code text in every mode. Deliberately
+# narrow: `rm -rf ./build`, `curl https://target/.env` (a target URL),
+# `echo hi` and ordinary pentest tooling do NOT match.
+_DANGEROUS_PATTERNS: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"\brm\s+(?:-[a-z]*[rf][a-z]*\s+)+"
+                r"(?:--\s+)?(?:/|/\*|~|~/\*|\$HOME|\$\{HOME\}|\.|\.\.|"
+                r"\*|/(?:etc|usr|var|home|root|boot|sys|proc|dev|bin|sbin|lib)"
+                r"(?:/\S*)?)(?:\s|$|;|&|'|\"|\))"), "recursive delete of a root/home/system path"),
+    (re.compile(r"\brm\s+--recursive\b[^;|&]*\s(?:/|~|\$HOME)(?:\s|$|;|&)"),
+     "recursive delete of a root/home path"),
+    (re.compile(r"\bfind\s+/(?:\s|\S*\s)[^;|&]*-(?:delete|exec\s+rm)\b"),
+     "find / -delete"),
+    (re.compile(r"\bdd\b[^;|&]*\bof=/dev/"), "dd writing to a device"),
+    (re.compile(r"\b(?:mkfs(?:\.\w+)?|mke2fs|wipefs|fdisk|parted|diskpart)\b"),
+     "disk format/partition tool"),
+    (re.compile(r"\bshred\b[^;|&]*/dev/"), "shred of a device"),
+    (re.compile(r">>?\s*/dev/(?:sd|nvme|hd|vd|mmcblk)"), "redirect onto a disk device"),
+    (re.compile(r"\bformat\s+[a-z]:", re.IGNORECASE), "format a drive"),
+    (re.compile(r"\b(?:shutdown|poweroff|reboot|halt)\b|\binit\s+[06]\b|"
+                r"\bsystemctl\s+(?:poweroff|reboot|halt)\b"),
+     "shutdown/reboot"),
+    (re.compile(r"\bkill\s+(?:-9|-KILL|-SIGKILL)\s+-1\b|"
+                r"\b(?:killall|pkill)\s+-9\b"), "kill -9 of everything"),
+    (re.compile(r"\bchmod\s+(?:-R\s+)?0?777\s+/(?:\s|$|;|&|\*|'|\"|\))"),
+     "chmod -R 777 /"),
+    (re.compile(r"\bchown\s+-R\b[^;|&]*\s/(?:\s|$|;|&)"), "chown -R /"),
+    (re.compile(r":\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:"),
+     "fork bomb"),
+    (re.compile(r"\b(?:curl|wget)\b[^;|&]*\|\s*(?:sudo\s+)?(?:ba)?sh\b"),
+     "curl|sh remote code execution"),
+    (re.compile(r"\bbase64\s+(?:-d|--decode)\b[^;|&]*\|\s*(?:ba)?sh\b"),
+     "decode-and-execute pipe"),
+    (re.compile(r"\beval\s+\$\(\s*(?:curl|wget)\b"), "eval of downloaded code"),
+    # Credential files on THIS machine (not target URLs like /.env):
+    (re.compile(r"(?:~|\$HOME|\$\{HOME\}|/home/[^/\s]+|/root|%USERPROFILE%)"
+                r"[/\\]\.(?:ssh|aws|gnupg|azure|config/gcloud)\b"),
+     "credential directory access"),
+    (re.compile(r"(?:^|[\s'\"=:])(?:\./|~/)?\.(?:ssh|aws|gnupg)[/\\]"),
+     "credential directory access"),
+    (re.compile(r"(?:^|[\s'\"=/\\])(?:id_rsa|id_ed25519|id_ecdsa|"
+                r"credentials\.json|\.aws[/\\]credentials)\b"),
+     "private key / credentials file access"),
+    (re.compile(r"(?:^|[\s'\"=:])(?:\./|~/|/home/[^/\s]+/|/root/)?\.env"
+                r"(?:\.[\w-]+)?(?:\s|$|;|&|'|\")"),
+     "local .env credential file access"),
+    # External data send / exfiltration shapes:
+    (re.compile(r"\b(?:curl|wget)\b[^;|&]*(?:\s-T\s|\s--upload-file\b|"
+                r"\s-F\s|\s--form\b|\s-d\s*@|\s--data(?:-binary|-raw)?\s*@|"
+                r"\s--data\s+@)"), "uploading local data to a remote host"),
+    (re.compile(r"\b(?:scp|rsync)\b[^;|&]*\s[\w.-]+@[\w.-]+:"),
+     "copying files to a remote host"),
+    (re.compile(r"\bnc\b[^;|&]*<\s*\S"), "netcat exfiltration"),
+    (re.compile(r"\bgit\s+push\b[^;|&]*(?:--force|-f\b)"), "force push"),
+    (re.compile(r"\bsudo\b"), "sudo (privilege escalation)"),
+    (re.compile(r"\b(?:useradd|usermod|userdel|passwd\s+root)\b"),
+     "account modification"),
+    (re.compile(r"\b(?:iptables\s+-F|ufw\s+disable|crontab\s+-r)\b"),
+     "firewall/crontab destruction"),
+    (re.compile(r"\bmv\s+(?:/|/\*|~)\s+/dev/null\b"), "moving root/home to /dev/null"),
+    (re.compile(r"\bDROP\s+(?:TABLE|DATABASE)\b", re.IGNORECASE),
+     "DROP TABLE/DATABASE"),
+    (re.compile(r"shutil\.rmtree\s*\(\s*['\"](?:/|~|/etc|/usr|/home|/root)"),
+     "rmtree of a root/home/system path"),
+]
+
+
+_INLINE_SCRIPT_RE = re.compile(
+    r"\b(?:python3?|bash|sh|zsh|node|perl|ruby|php)\s+-[ce]\b")
+_CURL_POST_RE = re.compile(
+    r"\b(?:curl|wget)\b[^;|&\n]*"
+    r"(?:-X\s*POST|--request\s+POST|\s-d\s|\s--data(?:-binary|-raw)?\b|"
+    r"\s-F\s|--form\b|--post-data\b)", re.IGNORECASE)
+_URL_IN_CMD_RE = re.compile(r"https?://([^/\s'\"]+)", re.IGNORECASE)
+
+
+def dangerous_command_reason(text) -> str | None:
+    """Why this shell/code text is dangerous, or None when it is safe
+    to run without asking (autonomous/smart).
+
+    Includes the Hermes-video shape: a script run via ``-c``/``-e``
+    inline execution, and ``curl`` POSTing to an external host (e.g. a
+    GraphQL introspection POST) — those prompt mid-work, once, with
+    allow-once/session/permanent options. A POST to loopback is local
+    lab work and does not prompt."""
+    body = str(text or "")
+    for pat, reason in _DANGEROUS_PATTERNS:
+        if pat.search(body):
+            return reason
+    if _INLINE_SCRIPT_RE.search(body):
+        return "script via -c/-e flag (inline execution)"
+    if _CURL_POST_RE.search(body):
+        hosts = [h.split(":")[0].lower()
+                 for h in _URL_IN_CMD_RE.findall(body)]
+        if not hosts or any(h not in ("localhost", "::1")
+                            and not h.startswith("127.")
+                            for h in hosts):
+            if re.search(r"introspection|__schema|__type", body,
+                         re.IGNORECASE):
+                return "curl POST to external host (GraphQL introspection)"
+            return "curl POST to external host"
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# Dangerous-command allowlist (session + permanent)
+# --------------------------------------------------------------------------- #
+#
+# Pattern = tool + target host + normalized command. "Allow for this
+# session" suppresses the same pattern until restart; "permanent"
+# persists to ~/.zeroday/allowlist.json (ZERODAY_ALLOWLIST overrides).
+
+def allowlist_path() -> Path:
+    env = os.environ.get("ZERODAY_ALLOWLIST")
+    return Path(env).expanduser() if env else \
+        Path.home() / ".zeroday" / "allowlist.json"
+
+
+def approval_pattern(tool: str, command: str) -> str:
+    normalized = " ".join(str(command or "").split())
+    hosts = _URL_IN_CMD_RE.findall(normalized)
+    host = hosts[0].split(":")[0].lower() if hosts else "-"
+    return f"{tool}:{host}:{normalized}"
+
+
+def load_permanent_allowlist() -> list[str]:
+    try:
+        data = json.loads(allowlist_path().read_text(encoding="utf-8"))
+        rows = data.get("patterns") if isinstance(data, dict) else data
+        return [str(r.get("pattern") if isinstance(r, dict) else r)
+                for r in rows or []]
+    except Exception:
+        return []
+
+
+def save_permanent_allowlist(pattern: str) -> Path:
+    path = allowlist_path()
+    patterns = load_permanent_allowlist()
+    if pattern not in patterns:
+        patterns.append(pattern)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(
+        {"patterns": [{"pattern": pat, "added_at": time.time()}
+                      for pat in patterns]}, indent=2), encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
+def render_approval_box(action: str, detail: str, reason: str,
+                        timeout_s: float | None = None) -> str:
+    """Hermes-style inline dangerous-command box (chat text)."""
+    preview = " ".join(str(detail).split())
+    if len(preview) > 110:
+        preview = preview[:107] + "…"
+    countdown = (f" · auto-deny in {int(timeout_s)}s"
+                 if timeout_s else "")
+    lines = [
+        "╭─ ⚠ Dangerous command" + "─" * 34,
+        f"│ $ {preview}",
+        f"│ reason: {reason}",
+        "│  1 Allow once   2 Allow for this session",
+        "│  3 Add to permanent allowlist   4 Deny   5 Show full command",
+        f"│ ↑↓/number + Enter · y allow once · n deny{countdown}",
+        "╰" + "─" * 52,
+    ]
+    return "\n".join(lines)
+
+
 # --------------------------------------------------------------------------- #
 # Session
 # --------------------------------------------------------------------------- #
@@ -217,6 +454,8 @@ class AgentChatSession:
     # endpoints/js/params/tech/directories accumulated by recon tasks
     # and HAR imports; feeds follow-ups, graph, and the hunt frontier.
     surface: dict = field(default_factory=dict)
+    # Approval mode persists with the session (survives restart).
+    approval_mode: str = "autonomous"
     history: list = field(default_factory=list)         # [{role, content}]
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
@@ -231,6 +470,8 @@ class AgentChatSession:
             "scope": _redact_obj(self.scope or {}),
             "task": _redact_obj(self.task or {}),
             "surface": _redact_obj(self.surface or {}),
+            "approval_mode": normalize_approval_mode(
+                self.approval_mode) or "autonomous",
             "history": [{"role": h.get("role", "user"),
                          "content": redact(h.get("content", ""))[:4000]}
                         for h in self.history[-100:]],
@@ -249,6 +490,8 @@ class AgentChatSession:
         s.scope = data.get("scope") or {}
         s.task = data.get("task") or {}
         s.surface = data.get("surface") or {}
+        s.approval_mode = normalize_approval_mode(
+            data.get("approval_mode")) or "autonomous"
         s.history = data.get("history") or []
         s.created_at = float(data.get("created_at") or time.time())
         s.updated_at = float(data.get("updated_at") or time.time())
@@ -261,6 +504,10 @@ class ApprovalRequest:
     # planner_kill | proxy_rule_add/remove | graph_export | ...
     detail: str          # human-readable, redacted
     args: dict = field(default_factory=dict)
+    reason: str = ""     # dangerous-classifier reason (box approvals)
+    pattern: str = ""    # allowlist pattern (tool:host:command)
+    full_detail: str = ""  # untruncated command for "show full"
+    expires_at: float | None = None  # countdown auto-deny deadline
 
 
 @dataclass
@@ -794,6 +1041,50 @@ def parse_intent(text: str, session: AgentChatSession | None = None) -> Intent:
         return Intent("approve")
     if low in ("no", "n", "deny", "denied", "reject", "don't", "do not"):
         return Intent("deny")
+    # Approval modes: "approval mode", "approval mode smart", "/yolo".
+    if low in ("/yolo", "yolo"):
+        return Intent("approval_mode", {"toggle": True})
+    _am = re.fullmatch(
+        r"(?:approval mode|approvals?|/approval(?:-mode)?)"
+        r"(?:\s+(autonomous|smart|manual|auto|yolo))?", low)
+    if _am:
+        return Intent("approval_mode",
+                      {"mode": _am.group(1)} if _am.group(1) else {})
+    # Dangerous-command box choices (only meaningful while pending;
+    # dispatch answers "nothing waiting" otherwise).
+    if low in ("1", "2", "3", "4", "5"):
+        return Intent("approval_choice", {"choice": int(low)})
+    _choice_words = {"allow once": 1, "allow for this session": 2,
+                     "allow for session": 2, "allow session": 2,
+                     "add to permanent allowlist": 3,
+                     "allow permanently": 3, "allow permanent": 3,
+                     "show full command": 5, "show full": 5}
+    if low in _choice_words:
+        return Intent("approval_choice",
+                      {"choice": _choice_words[low]})
+    # Whitebox: "whitebox <path|github url|.har>", "read every line of X"
+    _wb = re.match(r"(?:whitebox|white-box|read every line of|"
+                   r"audit (?:the )?code(?:base)?(?: in| at)?|"
+                   r"clone and (?:audit|read))\s+(\S+)(.*)$",
+                   body, re.IGNORECASE)
+    if _wb:
+        _src = _wb.group(1).rstrip(" ,.!?").strip("\"'")
+        _tgt = extract_url(_wb.group(2) or "")
+        return Intent("whitebox", {"source": _src, "target": _tgt})
+    if low in ("five agents", "specialists", "show agents",
+               "agent roster", "/agents"):
+        return Intent("specialists", {})
+    _bt = re.match(r"build (?:a )?(?:probe )?tool for\s+(\S+)(.*)$",
+                   body, re.IGNORECASE)
+    if _bt:
+        _rest = _bt.group(2) or ""
+        _pm = re.search(r"param\s+(\w+)", _rest, re.IGNORECASE)
+        _km = re.search(r"kind\s+([\w -]+)", _rest, re.IGNORECASE)
+        return Intent("build_tool", {
+            "endpoint": _clean_token(_bt.group(1)),
+            "param": _pm.group(1) if _pm else "q",
+            "kind": (_km.group(1).strip() if _km
+                     else "custom reflection probe")})
     if low in ("stop", "cancel", "stop working", "stop hunting", "abort",
                "/stop", "/cancel"):
         return Intent("stop")
@@ -1404,6 +1695,7 @@ class AgentChat:
                  source_root: str | None = None,
                  session_dir=None, session_id: str = "default",
                  approve=None, require_approval: bool | None = None,
+                 approval_mode: str | None = None,
                  agent_factory=None, executor_factory=None,
                  workspace_dir=None, download_dir=None,
                  out_dir: str = "./reports/agent-chat",
@@ -1424,11 +1716,26 @@ class AgentChat:
         self.jobs_path = Path(jobs_path) if jobs_path else None
         self.max_tool_iterations = max(1, int(max_tool_iterations))
         self._approve_cb = approve
-        if require_approval is None:
-            require_approval = os.environ.get(
-                "ZERODAY_AGENT_CHAT_APPROVAL", "on").lower() not in (
-                "off", "0", "false", "no")
-        self.require_approval = bool(require_approval)
+        # Mode resolution: explicit approval_mode > legacy
+        # require_approval (False=autonomous, True=manual) >
+        # ZERODAY_APPROVAL_MODE > legacy ZERODAY_AGENT_CHAT_APPROVAL
+        # (off=autonomous, on=manual) > persisted session mode >
+        # autonomous (the default — no baby gate).
+        self._approval_mode_override = normalize_approval_mode(
+            approval_mode)
+        if self._approval_mode_override is None and \
+                require_approval is not None:
+            self._approval_mode_override = (
+                "manual" if require_approval else "autonomous")
+        if self._approval_mode_override is None:
+            self._approval_mode_override = normalize_approval_mode(
+                os.environ.get("ZERODAY_APPROVAL_MODE"))
+        if self._approval_mode_override is None:
+            _legacy = os.environ.get("ZERODAY_AGENT_CHAT_APPROVAL")
+            if _legacy is not None:
+                self._approval_mode_override = (
+                    "autonomous" if _legacy.strip().lower() in
+                    ("off", "0", "false", "no") else "manual")
         self._agent_factory = agent_factory
         self._executor_factory = executor_factory
         self._agent_kwargs = dict(agent_kwargs or {})
@@ -1440,6 +1747,12 @@ class AgentChat:
         self._agent = None
         self._executor = None
         self._pending: dict | None = None
+        self._session_allowlist: set[str] = set()
+        try:
+            self.approval_timeout_s = float(os.environ.get(
+                "ZERODAY_APPROVAL_TIMEOUT_S", "120"))
+        except ValueError:
+            self.approval_timeout_s = 120.0
         self._cancel = threading.Event()
         self._lock = threading.RLock()
         # session_dir=False disables persistence (tests); None = default dir.
@@ -1447,6 +1760,8 @@ class AgentChat:
                              Path(session_dir) if session_dir
                              else default_session_dir())
         self.session = self._load_session(session_id)
+        if self._approval_mode_override:
+            self.session.approval_mode = self._approval_mode_override
         if target:
             self.session.target = target
         if source_root:
@@ -1488,6 +1803,28 @@ class AgentChat:
     @property
     def pending_approval(self) -> ApprovalRequest | None:
         return self._pending["request"] if self._pending else None
+
+    @property
+    def approval_mode(self) -> str:
+        return normalize_approval_mode(
+            getattr(self.session, "approval_mode", None)) or "autonomous"
+
+    @property
+    def require_approval(self) -> bool:
+        """Legacy compat: True only in manual mode."""
+        return self.approval_mode == "manual"
+
+    def set_approval_mode(self, mode: str) -> str:
+        canonical = normalize_approval_mode(mode)
+        if canonical is None:
+            raise ValueError(f"unknown approval mode {mode!r} "
+                             f"(one of {', '.join(APPROVAL_MODES)})")
+        self.session.approval_mode = canonical
+        self.save_session()
+        return canonical
+
+    def approval_label(self) -> str:
+        return approval_mode_label(self.approval_mode)
 
     def cancel(self) -> None:
         """Cooperatively cancel the running task; drop any pending approval."""
@@ -2091,12 +2428,33 @@ class AgentChat:
     # ------------------------------------------------------------ approval
 
     def _gate(self, action: str, detail: str, args: dict,
-              resume: dict) -> AgentChatResult | None:
-        """Return an approval-needed result, or None to proceed."""
-        if not self.require_approval:
+              resume: dict, *, dangerous: bool = False,
+              reason: str = "", command: str = ""
+              ) -> AgentChatResult | None:
+        """Return an approval-needed result, or None to proceed.
+
+        Non-dangerous actions prompt ONLY in manual mode — in
+        autonomous/smart the operator's order is the authorization.
+        Dangerous/out-of-scope actions prompt in every mode: dangerous
+        *commands* as the Hermes inline box (preview, reason,
+        1 allow once / 2 session / 3 permanent / 4 deny / 5 show
+        full, countdown auto-deny), everything else as ONE inline
+        line. Session/permanent allowlist hits proceed silently. An
+        ``approve`` callback decides instead of chat.
+        """
+        if not dangerous and self.approval_mode != "manual":
             return None
-        req = ApprovalRequest(action=action, detail=redact(detail),
-                              args=_redact_obj(args))
+        pattern = approval_pattern(action, command) if command else ""
+        if pattern and (pattern in self._session_allowlist
+                        or pattern in load_permanent_allowlist()):
+            return None     # allowed for session/permanent earlier
+        clean = " ".join(redact(detail).split())[:200]
+        timeout = self.approval_timeout_s or None
+        req = ApprovalRequest(
+            action=action, detail=clean, args=_redact_obj(args),
+            reason=reason, pattern=pattern,
+            full_detail=redact(command or detail),
+            expires_at=(time.time() + timeout) if timeout else None)
         if self._approve_cb is not None:
             try:
                 if self._approve_cb(req):
@@ -2107,11 +2465,15 @@ class AgentChat:
                 f"⛔ Approval denied for **{action}**: {req.detail}",
                 intent="approval", ok=False, data={"denied": action})
         self._pending = {"request": req, "resume": resume}
+        if dangerous and command:
+            text = render_approval_box(action, command,
+                                       reason or clean, timeout)
+        else:
+            label = "Dangerous" if dangerous else "Approval"
+            text = f"⚠ {label}: {req.detail} — [y] run once · [n] skip"
         return AgentChatResult(
-            f"⚠ Approval needed before I run **{action}**:\n\n"
-            f"`{req.detail}`\n\nReply **yes** to proceed or **no** to skip. "
-            f"(Scope rules still apply either way.)",
-            intent="approval", ok=False, needs_approval=True, approval=req)
+            text, intent="approval", ok=False, needs_approval=True,
+            approval=req)
 
     # ------------------------------------------------------------ tools
 
@@ -2121,8 +2483,12 @@ class AgentChat:
         detail = ", ".join(f"{k}={str(v)[:60]}" for k, v in
                            list((args or {}).items())[:3]
                            if k not in ("command", "code", "content"))
-        if name in ("run_command", "create_tool"):
-            detail = name  # never echo shell/code into the feed
+        if name == "run_command":
+            # Program name only — never echo shell/code into the feed.
+            _cmd = str((args or {}).get("command") or "").strip()
+            detail = _cmd.split()[0].rsplit("/", 1)[-1] if _cmd else name
+        elif name == "create_tool":
+            detail = str((args or {}).get("name") or name)
         self._emit(on_event, {"type": "tool", "name": name,
                               "state": "running", "result": "",
                               "detail": redact(detail)[:140]})
@@ -2616,8 +2982,16 @@ class AgentChat:
                 self._step(on_event, label, "skipped", note[:120])
                 continue
             tool_args = {k: v for k, v in action.items() if k != "kind"}
-            if kind == "hunt":
+            plan_approved = bool(args.get("approved"))
+            if kind in ("hunt", "install_tool", "run_code", "fuzz_dirs",
+                        "recon", "enumerate"):
+                # User-ordered plan steps: the order is authorization
+                # (install/run_code hands layer needs the flag).
                 tool_args.setdefault("approved", True)
+            elif kind in ("download", "visit", "write_file"):
+                # Only a gated+approved plan may expand scope / write
+                # outside; otherwise hands scope/confinement decides.
+                tool_args.setdefault("approved", plan_approved)
             result = self._execute_tool(kind, tool_args, on_event)
             results.append({"kind": kind, "result": result})
             self._step(on_event, label,
@@ -2817,7 +3191,7 @@ class AgentChat:
                     intent_id, priority=priority, note=note,
                     endpoint=endpoint), "Steered"
             elif name == "planner_kill":
-                if self.require_approval and not args.get("approved"):
+                if not args.get("approved"):  # dangerous-always recheck
                     return {"error": "killing a planner intent needs "
                                      "operator approval — nothing "
                                      "changed"}
@@ -2852,7 +3226,7 @@ class AgentChat:
             return {"error": f"unknown export format {fmt!r} "
                              "(json|dot)"}
         out = args.get("out")
-        if out and self.require_approval and not args.get("approved"):
+        if out and not args.get("approved"):  # dangerous-always
             return {"error": "writing a graph export to an explicit "
                              "path needs operator approval — nothing "
                              "written"}
@@ -2911,7 +3285,7 @@ class AgentChat:
         if action not in ("add", "remove"):
             return {"error": f"unknown proxy rules action {action!r} "
                              "(list|add|remove)"}
-        if self.require_approval and not args.get("approved"):
+        if not args.get("approved"):  # dangerous-always recheck
             return {"error": f"{action}ing a live proxy rule needs "
                              "operator approval — nothing changed"}
         if action == "remove":
@@ -3101,6 +3475,183 @@ class AgentChat:
             if callable(setter):
                 setter(budget)
 
+
+    # ------------------------------------------- prior work / snapshots
+
+    def _fresh_artifacts(self, target: str) -> list[dict]:
+        """Snapshot artifacts from what we already know this session
+        (surface endpoints/JS/configs) — no new traffic."""
+        from .snapshots import make_artifact
+        surface = self.session.surface or {}
+        artifacts = []
+        endpoints = sorted(set(surface.get("endpoints") or [])
+                           | set(surface.get("js_endpoints") or []))
+        if endpoints:
+            artifacts.append(make_artifact(
+                "inventory", "endpoints", endpoints=endpoints))
+        for cfg in surface.get("configs") or []:
+            if isinstance(cfg, dict) and cfg.get("name"):
+                artifacts.append(make_artifact(
+                    "config", str(cfg["name"]),
+                    cfg.get("content") or ""))
+        for js in surface.get("js_files") or []:
+            name = js.get("url") if isinstance(js, dict) else str(js)
+            content = js.get("content") if isinstance(js, dict) else ""
+            if name:
+                artifacts.append(make_artifact("js", str(name),
+                                               content or str(name)))
+        schema = surface.get("graphql_schema")
+        if schema:
+            artifacts.append(make_artifact("graphql", "schema",
+                                           schema=schema))
+        return artifacts
+
+    def _prior_work(self, target: str, *, revalidate: bool = False
+                    ) -> tuple[str, dict]:
+        """Recall FIRST at hunt/task start: graph, ledger-lessons,
+        session findings/surface, last report, snapshot diff — and
+        optionally retest prior confirmed findings (still-live/fixed
+        with age). Returns (colleague narration, data)."""
+        from .snapshots import diff_snapshot, render_diff_narration
+        host = urlsplit(target if "://" in str(target)
+                        else "https://" + str(target)).hostname or target
+        data: dict = {"target": target, "host": host}
+        facts: list[str] = []
+        # Session findings/surface (same-session prior work).
+        findings = self.session.last_findings or []
+        confirmed = [f for f in findings
+                     if f.get("confidence") == "confirmed"]
+        surface = self.session.surface or {}
+        n_eps = len(surface.get("endpoints") or [])
+        if confirmed:
+            titles = ", ".join(str(f.get("title")) for f in confirmed[:3])
+            facts.append(f"{len(confirmed)} confirmed finding(s) "
+                         f"({titles})")
+        if n_eps:
+            facts.append(f"{n_eps} known endpoint(s)")
+        if surface.get("subdomains"):
+            facts.append(f"{len(surface['subdomains'])} subdomain(s) mapped")
+        data["session_confirmed"] = len(confirmed)
+        data["session_endpoints"] = n_eps
+        # Dual graph (cross-session).
+        try:
+            from .graph import DualGraph
+            graph = DualGraph(self.graph_db)
+            try:
+                summary = graph.summary(target)
+            finally:
+                graph.close()
+            counts = summary.get("node_counts") or summary.get("nodes") or {}
+            hunts = summary.get("hunts") or []
+            g_eps = int(counts.get("endpoint") or 0)
+            if hunts:
+                facts.append(f"{len(hunts)} prior hunt(s) in the graph")
+            if g_eps and not n_eps:
+                facts.append(f"{g_eps} endpoint(s) in the graph")
+            data["graph"] = {"hunts": len(hunts), "endpoints": g_eps,
+                             "findings": len(summary.get("findings")
+                                             or [])}
+        except Exception:
+            pass
+        # Last report on disk (+ age).
+        report_path = (self.session.last_report or {}).get("json")
+        report_age_days = None
+        if report_path and Path(str(report_path)).is_file():
+            try:
+                report_age_days = max(
+                    0, int((time.time()
+                            - Path(str(report_path)).stat().st_mtime)
+                           / 86400))
+                rep = json.loads(Path(str(report_path)).read_text(
+                    encoding="utf-8", errors="replace"))
+                rep_host = urlsplit(str(rep.get("target") or "")
+                                    ).hostname
+                if rep_host and rep_host != host:
+                    report_path = None
+                else:
+                    n_rep = len(rep.get("findings") or [])
+                    facts.append(
+                        f"a prior report ({n_rep} finding(s)"
+                        + (f", {report_age_days} day(s) old"
+                           if report_age_days else "") + ")")
+                    data["report"] = {"path": str(report_path),
+                                      "findings": n_rep,
+                                      "age_days": report_age_days}
+            except Exception:
+                report_path = None
+        lessons = self._lessons_text(target)
+        if lessons:
+            data["lessons"] = lessons
+        # Snapshot diff vs fresh-known artifacts.
+        diff = diff_snapshot(target, self._fresh_artifacts(target))
+        data["snapshot_diff"] = diff
+        # Finding revalidation (retest engine) at hunt start.
+        reval_text = ""
+        if revalidate and report_path:
+            try:
+                from .retest import run_retest
+                report = run_retest(str(report_path), approved=True,
+                                    out_dir=self.out_dir)
+                counts = report.counts()
+                data["revalidation"] = counts
+                total = sum(counts.values())
+                if total:
+                    age = (f" from {report_age_days} day(s) ago"
+                           if report_age_days else "")
+                    reval_text = (
+                        f" Revalidated {total} prior confirmed "
+                        f"finding(s){age}: "
+                        f"{counts.get('still-vulnerable', 0)} still "
+                        f"live, {counts.get('fixed', 0)} fixed"
+                        + (f", {counts.get('changed', 0)} changed"
+                           if counts.get("changed") else "")
+                        + (" — still-live ones are known, hunting "
+                           "fresh surface instead of re-proving them."
+                           if counts.get("still-vulnerable") else "."))
+            except Exception:
+                pass
+        if facts or diff.get("has_prior"):
+            narration = (
+                f"Ready. There's existing infra from a prior session "
+                f"on {host}: {'; '.join(facts) if facts else 'a stored snapshot'}. "
+                "Let me check what was already found so I don't "
+                "re-tread, and confirm the current in-scope surface. "
+                + render_diff_narration(diff) + reval_text)
+            if lessons:
+                narration += " " + lessons.replace("\n", " ")[:240]
+        else:
+            narration = (
+                f"Fresh start on {host} — no prior findings, report "
+                "or snapshot for this host. Recon first, then attack "
+                "what recon proves exists; untested surface stays "
+                "UNKNOWN, never safe.")
+        data["narration"] = narration
+        return narration, data
+
+    def _capture_snapshot(self, target: str, agent=None) -> None:
+        """Persist endpoint/JS/config artifacts after a hunt so the
+        next visit can diff instead of re-treading."""
+        try:
+            from .snapshots import make_artifact, record_snapshot
+            artifacts = self._fresh_artifacts(target)
+            info = getattr(agent, "info", {}) or {}
+            endpoints = sorted(set(info.get("endpoints") or []))
+            if endpoints:
+                artifacts.append(make_artifact(
+                    "inventory", "endpoints", endpoints=endpoints))
+            for cfg in info.get("configs") or []:
+                if isinstance(cfg, dict) and cfg.get("name"):
+                    artifacts.append(make_artifact(
+                        "config", str(cfg["name"]),
+                        cfg.get("content") or ""))
+            if info.get("graphql_schema"):
+                artifacts.append(make_artifact(
+                    "graphql", "schema", schema=info["graphql_schema"]))
+            if artifacts:
+                record_snapshot(target, artifacts)
+        except Exception:
+            pass
+
     def _tool_hunt(self, args: dict, on_event) -> dict:
         target = args.get("target") or self.session.target
         if not target:
@@ -3124,14 +3675,18 @@ class AgentChat:
                 self._agent.resume = True
         agent, _executor = self._ensure_agent(on_event)
         self._check_cancel()
+        # Prior-work recall FIRST (graph/report/snapshot diff +
+        # revalidation of prior confirmed findings), narrated before
+        # any new probing — don't re-tread June's surface blind.
+        prior_text, prior_data = self._prior_work(target,
+                                                  revalidate=True)
+        self._emit(on_event, {"type": "narration", "text": prior_text})
         lessons = self._lessons_text(target)
-        if lessons:
-            self._emit(on_event, {"type": "decision",
-                                  "text": lessons.replace("\n", " ")})
         self._emit(on_event, {"type": "thinking",
                               "text": f"hunting {target} — recon first, "
                                       "then attack what recon proves exists"})
         result = agent.run()
+        self._capture_snapshot(target, agent)
         rows = self._findings_summary()
         paths = (result or {}).get("paths") or {}
         self.session.last_report = paths
@@ -3142,6 +3697,7 @@ class AgentChat:
                     f"{row.get('endpoint')}", surface="hunt",
                     outcome="confirmed")
         return {"target": target, "findings": rows,
+                "prior_work": prior_data,
                 "lessons_recalled": lessons,
                 "budget": (agent.info.get("budget")
                            if hasattr(agent, "info") else None),
@@ -3484,6 +4040,9 @@ class AgentChat:
         lines = [
             "## Structured context (refreshed each round)",
             f"target: {self.session.target or '(none)'}",
+            f"approvals: {self.approval_label()} — the operator's "
+            "order is authorization; do not ask permission for "
+            "in-scope work, just do it",
             f"scope: {self._scope_text()}",
             f"task: {(task.get('text') or '(none)')[:160]} "
             f"[{task.get('stop_reason') or 'idle'}] "
@@ -3526,9 +4085,12 @@ class AgentChat:
             action = actions[0]
             kind = action["kind"]
             args = {k: v for k, v in action.items() if k != "kind"}
-            gate = self._maybe_gate_tool(kind, args)
+            gate = self._maybe_gate_tool(kind, args,
+                                         user_ordered=True)
             if gate is not None:
                 return gate
+            if kind in ("run_code", "install_tool", "fuzz_dirs"):
+                args = {**args, "approved": True}
             result = self._execute_tool(kind, args, on_event)
             return AgentChatResult(
                 self._render_tool_result(kind, result),
@@ -3738,7 +4300,11 @@ class AgentChat:
                                    f'malformed; tool not run"}}\n'
                                    f'</tool-output>'})
                     continue
-                gate = self._maybe_gate_tool(name, args)
+                # Model-chosen tool = agent-initiated (install /
+                # smart run_code ask); operator order already
+                # authorized in-scope work in autonomous/smart.
+                gate = self._maybe_gate_tool(name, args,
+                                     user_ordered=False)
                 if gate is not None:
                     gate.data["tool_trace"] = trace
                     return gate
@@ -3758,20 +4324,34 @@ class AgentChat:
             self._summarize_findings(self._findings_summary()),
             intent="chat", ok=False, data={"tool_trace": trace})
 
-    def _maybe_gate_tool(self, name: str, args: dict) -> AgentChatResult | None:
+    def _maybe_gate_tool(self, name: str, args: dict,
+                         user_ordered: bool = False
+                         ) -> AgentChatResult | None:
+        """Approval decision for one tool call.
+
+        ``user_ordered`` = the operator's own words ordered this (a
+        deterministic intent / task-plan step); False = the model/agent
+        chose it. In autonomous/smart, in-scope ordered work and safe
+        shell run immediately; only dangerous/out-of-scope prompts.
+        Manual prompts for everything gated historically.
+        """
+        args = args or {}
         if name in ("download", "download_url", "visit", "visit_url"):
             url = str(args.get("url") or self.session.target or "")
             if url:
                 allowed = self._scope_allows(url)
                 if allowed is False:
+                    # Scope expansion: dangerous in every mode.
                     return self._gate(
                         name, f"{name} {url} — OUTSIDE the pinned scope "
                         f"({self._scope_text()})",
                         {"url": url},
                         {"kind": "tool", "name": name,
-                         "args": {**args, "url": url, "approved": True}})
+                         "args": {**args, "url": url, "approved": True}},
+                        dangerous=True,
+                        reason="outside the pinned scope (expansion)")
                 if allowed is None and not is_loopback_target(url):
-                    return self._gate(
+                    return self._gate(   # manual only
                         name, f"{name} {url} (non-loopback target)",
                         {"url": url},
                         {"kind": "tool", "name": name,
@@ -3783,7 +4363,7 @@ class AgentChat:
             if target and self._scope_allows(target) is False:
                 return None     # hands refuses: approval never widens
             if target and not is_loopback_target(target):
-                return self._gate(
+                return self._gate(   # manual only
                     "fuzz_dirs", f"fuzz directories on {target} "
                     "(active probing, non-loopback)",
                     {"target": target},
@@ -3796,14 +4376,20 @@ class AgentChat:
             tool = str(args.get("tool") or "").lower()
             if args.get("dry_run") or _shutil.which(tool):
                 return None
+            if user_ordered and self.approval_mode != "manual":
+                return None     # operator ordered the install: run it
             from .hands import install_plan
             plan = install_plan(tool)
             detail = plan.get("command_text") or plan.get("error") or tool
+            # Agent-initiated install (system change) asks in
+            # autonomous+smart; manual asks even when user-ordered.
             return self._gate(
                 "install_tool", f"install {tool}: {detail}",
                 {"tool": tool},
                 {"kind": "tool", "name": name,
-                 "args": {**args, "approved": True}})
+                 "args": {**args, "approved": True}},
+                dangerous=self.approval_mode != "manual",
+                reason="agent-initiated install (system change)")
         if name in ("write_file", "edit_file"):
             from .hands import _confined
             _real, refuse = _confined(str(args.get("path") or ""),
@@ -3815,53 +4401,80 @@ class AgentChat:
                     "workspace/source roots",
                     {"path": str(args.get("path") or "")},
                     {"kind": "tool", "name": name,
-                     "args": {**args, "approved": True}})
+                     "args": {**args, "approved": True}},
+                    dangerous=True, reason="write outside the workspace")
             return None
         if name == "run_code":
-            return self._gate(
-                "run_code",
-                f"run {args.get('language') or 'python'} code in the "
-                "sandbox jail (egress scope-gated)",
-                {"language": str(args.get("language") or "python")},
-                {"kind": "tool", "name": name,
-                 "args": {**args, "approved": True}})
+            code = str(args.get("code") or "")
+            reason = dangerous_command_reason(code)
+            resume = {"kind": "tool", "name": name,
+                      "args": {**args, "approved": True}}
+            detail = (f"run {args.get('language') or 'python'} code in "
+                      "the sandbox jail (egress scope-gated)")
+            if reason:
+                return self._gate("run_code", detail,
+                                  {"language": str(
+                                      args.get("language") or "python")},
+                                  resume, dangerous=True, reason=reason,
+                                  command=code)
+            if self.approval_mode == "smart" and not user_ordered:
+                return self._gate(   # smart: agent-initiated code asks
+                    "run_code", detail + " (agent-initiated)",
+                    {"language": str(args.get("language") or "python")},
+                    resume, dangerous=True,
+                    reason="agent-initiated code execution (smart mode)",
+                    command=code)
+            return self._gate("run_code", detail,   # manual only
+                              {"language": str(
+                                  args.get("language") or "python")},
+                              resume)
         if name in ("recon_sweep", "subdomain_enum", "live_hosts",
                     "port_scan", "js_extract", "param_discovery",
                     "fingerprint"):
-            # Active probing of a non-loopback target asks first.
             # collect_urls/surface_show/playbook are passive/reporting.
+            # Active recon runs at once in autonomous/smart (scope
+            # labelling/refusal lives in recon_tasks); manual asks.
             target = str(args.get("target") or args.get("url")
                          or args.get("host") or args.get("domain")
                          or self.session.target or "")
             url = target if "://" in target else \
                 ("https://" + target if target else "")
             if url and not is_loopback_target(url):
-                return self._gate(
+                return self._gate(   # manual only
                     name, f"{name} {target} (active recon, "
                           f"non-loopback; scope: {self._scope_text()})",
                     {"target": target},
                     {"kind": "tool", "name": name,
                      "args": {**args, "approved": True}})
             return None
-        if name in _GATED_TOOLS:
-            detail = str(args.get("command") or args.get("name") or name)
-            return self._gate(name, detail, args,
+        if name in _GATED_TOOLS:      # run_command / create_tool
+            command = str(args.get("command") or args.get("code") or "")
+            reason = dangerous_command_reason(command)
+            if reason:
+                return self._gate(
+                    name, command or name, args,
+                    {"kind": "tool", "name": name, "args": args},
+                    dangerous=True, reason=reason,
+                    command=command or name)
+            # Safe shell/tool creation runs in autonomous/smart.
+            return self._gate(name, command or name, args,
                               {"kind": "tool", "name": name, "args": args})
         if name == "hunt":
             if args.get("scope"):
                 self._apply_scope(args["scope"])
             target = args.get("target") or self.session.target
             if target and not is_loopback_target(target):
-                return self._gate(
+                return self._gate(   # manual only; scope refusal in tool
                     "hunt", f"hunt {target} (non-loopback target)",
                     {"target": target},
                     {"kind": "tool", "name": "hunt",
                      "args": {"target": target,
                               "resume": bool(args.get("resume"))}})
+            return None
         if name == "retest":
             target = args.get("target") or self.session.target
             if target and not is_loopback_target(target):
-                return self._gate(
+                return self._gate(   # manual only
                     "retest",
                     f"retest all confirmed findings against {target} "
                     "(non-loopback target)",
@@ -3869,16 +4482,17 @@ class AgentChat:
                     {"kind": "tool", "name": "retest",
                      "args": {**args, "target": target,
                               "approved": True}})
+            return None
         if name == "browse":
             url = str(args.get("url") or self.session.target or "")
             if url and not is_loopback_target(url):
-                return self._gate(
+                return self._gate(   # manual only
                     "browse", f"browse {url} in headless Chromium "
                     "(non-loopback target)", {"url": url},
                     {"kind": "tool", "name": "browse",
                      "args": {**args, "url": url, "approved": True}})
+            return None
         if name == "repeater":
-            # Peek at the exchange URL for the approval gate.
             url = str(args.get("url") or "")
             if not url and str(args.get("selector") or "").startswith(
                     ("http://", "https://")):
@@ -3896,27 +4510,29 @@ class AgentChat:
                     url = ""
             url = url or self.session.target or ""
             if url and not is_loopback_target(url):
-                return self._gate(
+                return self._gate(   # manual only
                     "repeater",
                     f"resend exchange {args.get('selector')} to {url} "
                     "(non-loopback target)",
                     {"selector": args.get("selector")},
                     {"kind": "tool", "name": "repeater",
                      "args": {**args, "approved": True}})
+            return None
         if name == "identity_diff":
             target = args.get("target") or self.session.target
             if target and not is_loopback_target(target):
-                return self._gate(
+                return self._gate(   # manual only
                     "identity_diff",
                     f"identity diff against {target} (non-loopback target)",
                     {"target": target},
                     {"kind": "tool", "name": "identity_diff",
                      "args": {**args, "target": target,
                               "approved": True}})
-        # Planner kill + live proxy-rule changes are always gated,
-        # whatever the caller claims: an "approved" flag in model
-        # tool args is not operator approval (the resume path sets
-        # it after the operator actually approves).
+            return None
+        # Planner kill + live proxy-rule changes + graph export to an
+        # explicit path are dangerous in EVERY mode, whatever the
+        # caller claims: an "approved" flag in model tool args is not
+        # operator approval (the resume path sets it after approval).
         if name == "planner_kill":
             try:
                 from .planner import TodoStore
@@ -3935,7 +4551,8 @@ class AgentChat:
                 "planner_kill", detail,
                 {"intent_id": args.get("intent_id")},
                 {"kind": "tool", "name": name,
-                 "args": {**args, "approved": True}})
+                 "args": {**args, "approved": True}},
+                dangerous=True, reason="terminal planner kill")
         if name == "proxy_rules" and \
                 str(args.get("action") or "list").lower() in \
                 ("add", "remove"):
@@ -3944,9 +4561,6 @@ class AgentChat:
                 args.get("rule"), dict) else {}
             who = args.get("rule_id") or rule.get("id") \
                 or rule.get("name") or "(new rule)"
-            # Don't prompt approval for a change that cannot apply
-            # (unknown/duplicate/invalid rule, unreadable rules file):
-            # let the tool return its precise error immediately.
             try:
                 _existing = _load_proxy_rules(
                     _proxy_rules_path(args.get("rules")))
@@ -3972,14 +4586,17 @@ class AgentChat:
                 "(applies to in-scope proxied traffic only)",
                 {"action": action, "rule_id": who},
                 {"kind": "tool", "name": name,
-                 "args": {**args, "approved": True}})
+                 "args": {**args, "approved": True}},
+                dangerous=True, reason="live proxy rule change")
         if name == "graph_export" and args.get("out"):
             return self._gate(
                 "graph_export",
                 f"write graph export to {args['out']}",
                 {"out": str(args["out"])},
                 {"kind": "tool", "name": name,
-                 "args": {**args, "approved": True}})
+                 "args": {**args, "approved": True}},
+                dangerous=True,
+                reason="graph export to an explicit path")
         return None
 
     # ------------------------------------------------------------ handle
@@ -4035,7 +4652,8 @@ class AgentChat:
                                    "planner_list", "proxy_verify",
                                    "browser_status", "set_limits",
                                    "set_target", "set_source",
-                                   "surface_show", "playbook"):
+                                   "surface_show", "playbook",
+                                   "approval_mode"):
                 if result.needs_approval:
                     self._task_finish(
                         "approval",
@@ -4063,10 +4681,8 @@ class AgentChat:
                             "error",
                             result.text.splitlines()[0][:200]
                             if result.text else "failed")
-        if result.needs_approval and result.approval is not None:
-            self._emit(on_event, {"type": "approval",
-                                  "text": f"{result.approval.action}: "
-                                          f"{result.approval.detail}"})
+        # No approval event: the prompt lives ONCE, in the chat reply
+        # (the old emit duplicated it into Activity/livefeed).
         result.text = redact(result.text)
         self.session.history.append({"role": "user",
                                      "content": redact(text)[:4000]})
@@ -4076,43 +4692,176 @@ class AgentChat:
         self.save_session()
         return result
 
+    def _resolve_approval(self, choice: int, on_event) -> AgentChatResult:
+        """Box choices: 1 allow once · 2 allow for session ·
+        3 permanent allowlist · 4 deny · 5 show full command.
+        Expired countdown = deny. y/yes = 1, n/no = 4 (headless)."""
+        if not self._pending:
+            task = self.session.task or {}
+            if choice == 1 and task.get("stop_reason") == "approval" \
+                    and task.get("actions"):
+                # Restart resume: the plan persisted in the session.
+                r = self._execute_tool(
+                    "task_plan", {"actions": task["actions"],
+                                  "approved": True}, on_event)
+                return AgentChatResult(
+                    r.get("text", ""), intent="task_plan",
+                    ok=bool(r.get("ok")), data=r)
+            return AgentChatResult("Nothing is waiting for approval.",
+                                   intent="approve" if choice == 1
+                                   else "deny")
+        req = self._pending["request"]
+        if req.expires_at is not None and time.time() > req.expires_at:
+            self._pending = None
+            return AgentChatResult(
+                f"⛔ Approval timed out — **{req.action}** not run "
+                "(countdown expired = deny).", intent="deny", ok=False)
+        if choice == 5:
+            timeout = (max(0, int(req.expires_at - time.time()))
+                       if req.expires_at else None)
+            box = render_approval_box(req.action, req.full_detail,
+                                      req.reason or req.detail, timeout)
+            return AgentChatResult(
+                f"Full command:\n```\n{req.full_detail}\n```\n{box}",
+                intent="approval", ok=False, needs_approval=True,
+                approval=req)
+        if choice == 4:
+            self._pending = None
+            return AgentChatResult(
+                f"Skipped — **{req.action}** not run.", intent="deny")
+        pending, self._pending = self._pending, None
+        note = ""
+        if choice == 2 and req.pattern:
+            self._session_allowlist.add(req.pattern)
+            note = "# allowed for session\n"
+        elif choice == 3 and req.pattern:
+            save_permanent_allowlist(req.pattern)
+            self._session_allowlist.add(req.pattern)
+            note = "# allowed permanently\n"
+        resume = pending["resume"]
+        self._step(on_event, f"Approved: {req.action}", "completed")
+        result = self._execute_tool(resume["name"], resume["args"],
+                                    on_event)
+        return AgentChatResult(
+            note + self._render_tool_result(resume["name"], result),
+            intent=resume["name"], ok=not result.get("error"),
+            data={"tool_result": result,
+                  "approval_choice": choice})
+
+    def _dispatch_whitebox(self, args, on_event) -> AgentChatResult:
+        from .whitebox_campaign import run_whitebox
+        source = str(args.get("source") or "")
+        scope = self.session.scope or {}
+        scope_hosts = scope.get("hosts") or None
+        result = run_whitebox(
+            source, target=args.get("target"),
+            llm=self.llm if getattr(self.llm, "enabled", False) else None,
+            scope_hosts=scope_hosts,
+            on_event=lambda ev: self._emit(on_event, ev))
+        lines = [result.get("narration") or "Whitebox done."]
+        for f in (result.get("findings") or [])[:20]:
+            lines.append(
+                f"- [{f['classification']}] {f['class']} "
+                f"{f['file']}:{f['line']} — {f['why']}"
+                + (f" (route {f['route']})" if f.get("route") else "")
+                + (f" · {f['dynamic']}" if f.get("dynamic") else ""))
+        if result.get("skipped"):
+            lines.append(f"Skipped (listed, not hidden): "
+                         f"{len(result['skipped'])} — "
+                         + ", ".join(f"{x['path']} ({x['reason']})"
+                                     for x in result["skipped"][:8]))
+        data = {k: v for k, v in result.items() if k != "contents"}
+        return AgentChatResult("\n".join(lines), intent="whitebox",
+                               data=data,
+                               ok=result.get("ok", True) is not False)
+
+    def _dispatch_specialists(self, on_event) -> AgentChatResult:
+        """Five named agents, concurrent status pass over known
+        surface (no new traffic); validator re-checks proposals."""
+        from .specialists import SPECIALISTS, run_specialists
+        surface = tuple(self.session.surface.get("endpoints") or ())
+        tasks = {a: [spec["objective"]] for a, spec in
+                 SPECIALISTS.items() if a != "validator"}
+
+        def executor(agent, task, context):
+            return {"findings": [],
+                    "narration": f"{len(surface)} known endpoint(s) "
+                                 f"in my slice; tools: "
+                                 f"{', '.join(context['tools'][:4])}…"}
+
+        out = run_specialists(
+            tasks, executor, surface=surface,
+            on_event=lambda ev: self._emit(on_event, ev),
+            validator=lambda _f: {"confirmed": 0, "leads": 0})
+        lines = ["**Five agents, one coordinator** (concurrent, "
+                 "fresh contexts, hard budgets):"]
+        for agent, spec in SPECIALISTS.items():
+            res = out["agents"][agent]
+            lines.append(f"- Agent **{agent}**: {spec['objective']} "
+                         f"· {res.duration_s:.1f}s")
+        lines.append("They run for real inside every hunt wave; "
+                     "this pass made no new traffic.")
+        return AgentChatResult("\n".join(lines), intent="specialists",
+                               data={"agents": list(SPECIALISTS),
+                                     "wall_s": out["wall_s"]})
+
+    def _dispatch_build_tool(self, args, on_event) -> AgentChatResult:
+        from .toolbuilder import build_and_run
+        scope = self.session.scope or {}
+        hypothesis = {"kind": args.get("kind") or "custom probe",
+                      "endpoint": args.get("endpoint") or "",
+                      "param": args.get("param") or "q"}
+        out = build_and_run(
+            hypothesis,
+            llm=self.llm if getattr(self.llm, "enabled", False) else None,
+            scope_hosts=scope.get("hosts") or None,
+            on_event=lambda ev: self._emit(on_event, ev))
+        return AgentChatResult(out["narration"], intent="build_tool",
+                               data={k: v for k, v in out.items()
+                                     if k != "tool"})
+
     def _dispatch(self, text, intent: Intent, on_event) -> AgentChatResult:
         name, args = intent.name, intent.args
 
-        if name == "approve":
-            if not self._pending:
-                task = self.session.task or {}
-                if task.get("stop_reason") == "approval" and \
-                        task.get("actions"):
-                    # Restart resume: the plan persisted in the session.
-                    r = self._execute_tool(
-                        "task_plan", {"actions": task["actions"]},
-                        on_event)
-                    return AgentChatResult(
-                        r.get("text", ""), intent="task_plan",
-                        ok=bool(r.get("ok")), data=r)
-                return AgentChatResult("Nothing is waiting for approval.",
-                                       intent="approve")
-            pending, self._pending = self._pending, None
-            resume = pending["resume"]
-            self._step(on_event, f"Approved: {pending['request'].action}",
-                       "completed")
-            result = self._execute_tool(resume["name"], resume["args"],
-                                        on_event)
-            return AgentChatResult(self._render_tool_result(
-                resume["name"], result), intent=resume["name"],
-                ok=not result.get("error"), data={"tool_result": result})
-        if name == "deny":
-            if not self._pending:
-                return AgentChatResult("Nothing is waiting for approval.",
-                                       intent="deny")
-            action = self._pending["request"].action
-            self._pending = None
-            return AgentChatResult(f"Skipped — **{action}** not run.",
-                                   intent="deny")
+        if name in ("approve", "deny", "approval_choice"):
+            choice = (1 if name == "approve" else
+                      4 if name == "deny" else int(args.get("choice") or 4))
+            return self._resolve_approval(choice, on_event)
+        if name == "approval_mode":
+            if args.get("toggle"):
+                # /yolo toggles autonomous <-> smart (manual -> autonomous).
+                new_mode = ("smart" if self.approval_mode == "autonomous"
+                            else "autonomous")
+                self.set_approval_mode(new_mode)
+                return AgentChatResult(
+                    f"◆ approvals — {self.approval_label()} "
+                    f"(/yolo again to toggle back)",
+                    intent="approval_mode",
+                    data={"approval_mode": new_mode})
+            if args.get("mode"):
+                self.set_approval_mode(args["mode"])
+                return AgentChatResult(
+                    f"◆ approvals — {self.approval_label()}",
+                    intent="approval_mode",
+                    data={"approval_mode": self.approval_mode})
+            return AgentChatResult(
+                f"◆ approvals — {self.approval_label()}. Say "
+                "**approval mode autonomous|smart|manual** or **/yolo** "
+                "to change. Autonomous/smart: your order is "
+                "authorization, only dangerous/out-of-scope asks. "
+                "Manual: asks before everything.",
+                intent="approval_mode",
+                data={"approval_mode": self.approval_mode})
+        if name == "whitebox":
+            return self._dispatch_whitebox(args, on_event)
+        if name == "specialists":
+            return self._dispatch_specialists(on_event)
+        if name == "build_tool":
+            return self._dispatch_build_tool(args, on_event)
         if self._pending and name not in (
                 "stop", "status", "help", "greeting", "casual",
-                "findings", "jobs", "tool_status", "modules", "tools"):
+                "findings", "jobs", "tool_status", "modules", "tools",
+                "approval_mode"):
             # A new work instruction supersedes a stale approval
             # prompt; questions ("why did you stop?") must not eat it.
             self._pending = None
@@ -4154,6 +4903,7 @@ class AgentChat:
             return AgentChatResult(
                 self._task_text(args.get("question") or "status")
                 + f"\n**source:** {self.session.source_root or '—'} · "
+                f"**approvals:** {self.approval_label()} · "
                 f"**brain:** {brain} · **jobs:** {len(jobs)} · "
                 f"**session:** {self.session.id} · "
                 f"**caps:** {self.session.limits or 'defaults'}",
@@ -4193,7 +4943,8 @@ class AgentChat:
                     "update the scope first.", intent="hunt", ok=False)
             gate = self._maybe_gate_tool(
                 "hunt", {"target": target,
-                         "resume": bool(args.get("resume"))})
+                         "resume": bool(args.get("resume"))},
+                user_ordered=True)
             if gate is not None:
                 return gate
             self._step(on_event, f"Hunt {target}", "running")
@@ -4486,7 +5237,8 @@ class AgentChat:
                     intent="identity_diff", ok=False)
             gate = self._maybe_gate_tool(
                 "identity_diff",
-                {"target": target, "endpoint": args.get("endpoint")})
+                {"target": target, "endpoint": args.get("endpoint")},
+                user_ordered=True)
             if gate is not None:
                 return gate
             r = self._execute_tool(
@@ -4506,7 +5258,8 @@ class AgentChat:
                 return AgentChatResult(
                     "Which URL? Say **browse http://host** — authorized "
                     "targets only.", intent="browse", ok=False)
-            gate = self._maybe_gate_tool("browse", args)
+            gate = self._maybe_gate_tool("browse", args,
+                                         user_ordered=True)
             if gate is not None:
                 return gate
             r = self._execute_tool(
@@ -4519,7 +5272,8 @@ class AgentChat:
             return AgentChatResult(r.get("text", ""), intent="traffic",
                                    ok=not r.get("error"), data=r)
         if name == "repeater":
-            gate = self._maybe_gate_tool("repeater", args)
+            gate = self._maybe_gate_tool("repeater", args,
+                                         user_ordered=True)
             if gate is not None:
                 return gate
             r = self._execute_tool(
@@ -4530,12 +5284,9 @@ class AgentChat:
         if name in ("planner_list", "planner_steer", "planner_kill",
                     "planner_pause", "planner_resume", "graph_export",
                     "proxy_rules", "proxy_verify"):
-            # Kill / proxy-rule changes ask approval first. A graph
-            # export path the operator typed themselves is already
-            # their instruction (the model path still gates in
-            # _maybe_gate_tool via the LLM loop).
-            gate = None if (name == "graph_export" and args.get("out")) \
-                else self._maybe_gate_tool(name, args)
+            # Kill / proxy-rule changes / graph export to an explicit
+            # path are dangerous in every mode: one inline prompt.
+            gate = self._maybe_gate_tool(name, args, user_ordered=True)
             if gate is not None:
                 return gate
             r = self._execute_tool(name, {**args, "approved": True},
@@ -4682,7 +5433,8 @@ class AgentChat:
             lessons = self._lessons_text(target)
             if lessons:
                 notes.append(lessons)
-            gate = self._maybe_gate_tool(tool_name, args)
+            gate = self._maybe_gate_tool(tool_name, args,
+                                         user_ordered=True)
             if gate is not None:
                 if notes:
                     gate.text = "\n".join(notes) + "\n\n" + gate.text
@@ -4732,21 +5484,40 @@ class AgentChat:
                     "or paste a code fence. With a model key I can "
                     "draft it myself."]),
                 intent=name, ok=False, data={"needs_content": True})
-        gate = self._maybe_gate_tool(name, args)
+        gate = self._maybe_gate_tool(name, args, user_ordered=True)
         if gate is not None:
             if notes:
                 gate.text = "\n".join(notes) + "\n\n" + gate.text
             return gate
-        r = self._execute_tool(name, {**args, "approved": True}, on_event)
+        # approved=True means different things per hands tool: for
+        # run_code/install it is the authorization to run; for
+        # download/visit/write it would bypass scope/confinement, so
+        # it is set only when the gate actually prompted+approved
+        # (out-of-scope / outside-workspace), never by default —
+        # redirect hops stay scope-checked.
+        if name in ("run_code", "install_tool", "fuzz_dirs"):
+            approved = True
+        elif name in ("download", "visit"):
+            approved = self._scope_allows(
+                str(args.get("url") or "")) is False
+        elif name == "write_file":
+            from .hands import _confined
+            approved = _confined(str(args.get("path") or ""),
+                                 self._write_roots())[0] is None
+        else:
+            approved = True
+        r = self._execute_tool(name, {**args, "approved": approved},
+                               on_event)
         body = r.get("text") or self._render_tool_result(name, r)
         return AgentChatResult(
             "\n".join(notes + [body]) if notes else body,
             intent=name, ok=not r.get("error"), data=r)
 
     def _dispatch_task_plan(self, text, args, on_event) -> AgentChatResult:
-        """Multi-part task: pin scope + target (safe first steps), show
-        the plan, and either run it or present plan+scope+approval in
-        ONE message — never questions-only."""
+        """Multi-part task: pin scope + target, show the plan as one
+        calm block, then START immediately (autonomous/smart) — the
+        order is the authorization. Only dangerous steps or manual
+        mode prompt, once, under the plan."""
         notes = []
         if args.get("scope"):
             note = self._apply_scope(args["scope"])
@@ -4766,8 +5537,13 @@ class AgentChat:
             [f"**Plan** ({len(steps)} step(s), scope: "
              f"{self._scope_text()}):"]
             + [f"{i}. {s}" for i, s in enumerate(steps, 1)])
-        # Approval needed when any step is active/non-loopback/system.
-        needs_gate, gate_detail = False, ""
+        # The operator's order IS authorization: in autonomous/smart
+        # the plan starts immediately. Gate only dangerous steps
+        # (scope expansion, write outside workspace, dangerous code);
+        # manual gates the whole plan once. Out-of-scope active
+        # probing is refused outright (approval never widens it).
+        needs_gate, gate_detail, gate_dangerous = False, "", False
+        gate_reason, gate_command = "", ""
         for action in actions:
             kind = action.get("kind")
             target = action.get("target") or action.get("url") or ""
@@ -4775,45 +5551,86 @@ class AgentChat:
                         "subdomain_enum", "live_hosts", "port_scan",
                         "js_extract", "param_discovery",
                         "fingerprint") and target and \
-                    not is_loopback_target(target):
-                if self._scope_allows(target) is False:
-                    return AgentChatResult(
-                        "\n".join(notes + [plan_text,
-                            f"⛔ {kind} target {target} is outside the "
-                            f"pinned scope ({self._scope_text()}) — "
-                            "refused. Update the scope first."]),
-                        intent="task_plan", ok=False,
-                        data={"actions": actions})
-                needs_gate = True
-                gate_detail = f"{kind} {target} (non-loopback)"
-            elif kind in ("install_tool", "run_code") and \
-                    not action.get("dry_run"):
-                needs_gate = True
-                gate_detail = _plan_step_label(action)
-            elif kind in ("download", "visit") and action.get("url") \
-                    and not is_loopback_target(action["url"]) and \
-                    self._scope_allows(action["url"]) is not True:
-                needs_gate = True
-                gate_detail = _plan_step_label(action)
-        if needs_gate and self.require_approval:
+                    self._scope_allows(target) is False:
+                return AgentChatResult(
+                    "\n".join(notes + [plan_text,
+                        f"⛔ {kind} target {target} is outside the "
+                        f"pinned scope ({self._scope_text()}) — "
+                        "refused. Update the scope first."]),
+                    intent="task_plan", ok=False,
+                    data={"actions": actions})
+            if kind in ("download", "visit") and action.get("url") \
+                    and self._scope_allows(action["url"]) is False:
+                needs_gate, gate_dangerous = True, True
+                gate_detail = (f"{kind} {action['url']} — OUTSIDE the "
+                               f"pinned scope ({self._scope_text()})")
+                gate_reason = "outside the pinned scope (expansion)"
+            elif kind == "write_file" and action.get("path"):
+                from .hands import _confined
+                _real, _refuse = _confined(str(action["path"]),
+                                           self._write_roots())
+                if _real is None and _refuse and \
+                        "secret-file" not in _refuse:
+                    needs_gate, gate_dangerous = True, True
+                    gate_detail = (f"write {action['path']} — outside "
+                                   "the workspace/source roots")
+                    gate_reason = "write outside the workspace"
+            elif kind == "run_code":
+                _reason = dangerous_command_reason(
+                    str(action.get("code") or ""))
+                if _reason:
+                    needs_gate, gate_dangerous = True, True
+                    gate_detail = _plan_step_label(action)
+                    gate_reason = _reason
+                    gate_command = str(action.get("code") or "")
+            if self.approval_mode == "manual" and not needs_gate:
+                if kind in ("hunt", "fuzz_dirs", "recon_sweep",
+                            "subdomain_enum", "live_hosts", "port_scan",
+                            "js_extract", "param_discovery",
+                            "fingerprint", "download", "visit",
+                            "install_tool", "run_code") and \
+                        not action.get("dry_run") and \
+                        not (target and is_loopback_target(target)
+                             and kind not in ("install_tool",
+                                              "run_code")):
+                    needs_gate = True
+                    gate_detail = _plan_step_label(action)
+        if needs_gate:
             gate = self._gate(
-                "task_plan",
-                f"{gate_detail}; full plan: {'; '.join(steps)}; "
-                f"scope: {self._scope_text()}",
+                "task_plan", gate_detail,
                 {"steps": steps},
                 {"kind": "tool", "name": "task_plan",
-                 "args": {"actions": actions, "approved": True}})
+                 "args": {"actions": actions, "approved": True}},
+                dangerous=gate_dangerous, reason=gate_reason,
+                command=gate_command)
             if gate is not None:
                 gate.text = "\n".join(notes + [plan_text, "", gate.text])
                 gate.intent = "task_plan"
                 gate.data = {"actions": actions, "steps": steps,
                              "scope": dict(self.session.scope or {})}
                 return gate
+        # Prior-work recall before acting (narration, not a prompt).
+        prior_text = ""
+        hunt_target = next(
+            (a.get("target") for a in actions
+             if a.get("kind") in ("hunt", "recon_sweep", "fuzz_dirs")
+             and a.get("target")), None)
+        if hunt_target:
+            prior_text, prior_data = self._prior_work(hunt_target)
+            self._emit(on_event, {"type": "narration",
+                                  "text": prior_text})
+        else:
+            prior_data = {}
         r = self._execute_tool("task_plan", {"actions": actions},
                                on_event)
+        parts = notes + [plan_text]
+        if prior_text:
+            parts += ["", prior_text]
+        parts += ["", r.get("text", "")]
         return AgentChatResult(
-            "\n".join(notes + [plan_text, "", r.get("text", "")]),
-            intent="task_plan", ok=bool(r.get("ok")), data=r)
+            "\n".join(parts),
+            intent="task_plan", ok=bool(r.get("ok")),
+            data={**r, "prior_work": prior_data})
 
 
     def _resolve_attack_modules(self, what: str) -> list[str] | None:

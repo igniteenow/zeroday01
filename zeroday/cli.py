@@ -68,7 +68,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--jitter", type=float, default=0.05,
                    help="Governor jitter as a fraction of spacing "
                         "(default 0.05; 0 = metronome).")
-    p.add_argument("--workers", type=int, default=4,
+    p.add_argument("--workers", type=int, default=5,
                    help="Bounded parallel attack-module workers "
                         "(default 4; 1 = classic serial hunt). The "
                         "shared governor caps total req/s either way.")
@@ -308,7 +308,7 @@ def _run_agent_chat(argv: list[str]) -> int:
     source = None
     session_id = "default"
     message = None
-    require_approval = True
+    approval_mode = None   # None = session/env/autonomous
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -325,10 +325,18 @@ def _run_agent_chat(argv: list[str]) -> int:
         elif a.startswith("--message="):
             message, i = a.split("=", 1)[1], i + 1
         elif a == "--no-approval":
-            require_approval, i = False, i + 1
+            approval_mode, i = "autonomous", i + 1  # legacy alias
+        elif a == "--yolo":
+            approval_mode, i = "autonomous", i + 1
+        elif a == "--approval-mode" and i + 1 < len(argv):
+            approval_mode, i = argv[i + 1], i + 2
+        elif a.startswith("--approval-mode="):
+            approval_mode, i = a.split("=", 1)[1], i + 1
         elif a in ("-h", "--help"):
             print("usage: zeroday agent-chat [target] [--source DIR] "
-                  "[--session ID] [--no-approval] [--message \"...\"]")
+                  "[--session ID] [--approval-mode "
+                  "autonomous|smart|manual] [--yolo] [--no-approval] "
+                  "[--message \"...\"]")
             return 0
         elif not a.startswith("-") and target is None:
             target, i = a, i + 1
@@ -336,6 +344,14 @@ def _run_agent_chat(argv: list[str]) -> int:
             print(f"error: unknown agent-chat argument {a!r}",
                   file=sys.stderr)
             return 2
+    if approval_mode is not None:
+        from .agent_chat import normalize_approval_mode
+        if normalize_approval_mode(approval_mode) is None:
+            print(f"error: --approval-mode must be "
+                  f"autonomous|smart|manual, got {approval_mode!r}",
+                  file=sys.stderr)
+            return 2
+        approval_mode = normalize_approval_mode(approval_mode)
     if target and "://" not in target:
         target = "http://" + target
     from .config import apply_llm_config, load_config
@@ -349,7 +365,7 @@ def _run_agent_chat(argv: list[str]) -> int:
         brain = router if len(router.engines) > 1 else llm
         ctl = AgentChat(llm=brain, target=target, source_root=source,
                         session_id=session_id,
-                        require_approval=require_approval,
+                        approval_mode=approval_mode,
                         out_dir="./reports/deck")
         Deck(target=target, source_root=source, agent_chat=ctl,
              session_id=session_id).run()
@@ -361,17 +377,19 @@ def _run_agent_chat(argv: list[str]) -> int:
     brain = router if len(router.engines) > 1 else llm
     ctl = AgentChat(llm=brain, target=target, source_root=source,
                     session_id=session_id,
-                    require_approval=require_approval)
+                    approval_mode=approval_mode)
     from .livefeed import print_event
     result = ctl.handle(message, on_event=print_event)
     print(_clean(result.text))
     if result.needs_approval and sys.stdin.isatty():
         try:
-            answer = input("Approve? [y/N] ").strip().lower()
+            answer = input("Choice [1-5/y/N] ").strip().lower()
         except (EOFError, KeyboardInterrupt):
             answer = ""
-        result = ctl.handle("yes" if answer in ("y", "yes") else "no",
-                            on_event=print_event)
+        result = ctl.handle(
+            answer if answer in ("1", "2", "3", "4", "5")
+            else "yes" if answer in ("y", "yes") else "no",
+            on_event=print_event)
         print(_clean(result.text))
     return 0 if result.ok else 1
 
@@ -2065,7 +2083,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
         from .chat import main as chat_main
         return chat_main(argv[1:])
     # `zeroday agent-chat [target] [--source DIR] [--session ID]
-    #   [--no-approval] [--message "..."]` — same controller, explicit name;
+    #   [--approval-mode MODE] [--yolo] [--message "..."]` — same controller;
     # --message runs one turn headlessly (scripting/tests) and prints it.
     if argv and argv[0] == "agent-chat":
         return _run_agent_chat(argv[1:])

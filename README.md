@@ -264,14 +264,15 @@ when it starts with "hey":
 
 What to expect: `only <host>` pins **exact-host scope** (subdomains
 excluded, reported passive-only, never probed, until you say
-`include subdomains`). A multi-part order becomes a visible plan with
-plan + scope + approval in **one** message — reply `yes` to run it,
-`no` to cancel; nothing contacts the target before that. Loopback
-(local demo) hunts run immediately. Status questions answer from the
-persistent task record, even after a restart, and never eat a pending
-approval. `install <tool> dry run` shows the exact fixed command for
-your OS and runs nothing; plain `install <tool>` asks first, then
-verifies the installed version.
+`include subdomains`). **Your order is authorization** — a multi-part
+order becomes a visible plan and then **starts immediately** (default
+`autonomous` approval mode; no "reply yes" baby gate). Only genuinely
+dangerous or out-of-scope actions ask, inline, once. Status questions
+answer from the persistent task record, even after a restart.
+`install <tool> dry run` shows the exact fixed command for your OS and
+runs nothing; plain `install <tool>` (your order) runs it and verifies
+the installed version. Say `approval mode` any time to see/change how
+often it asks (table below).
 
 ### Step 8 — Run it 24/7 (autonomous, on a schedule)
 
@@ -729,13 +730,88 @@ approval checkbox and an explicit scope target**. One job runs at a
 time; scope never widens. Don't share the token URL — anyone holding
 it on your machine can drive the console until you stop it.
 
-### Approval prompts — why it sometimes asks yes/no
+### Approval modes — your order is authorization
 
-Before running a shell command, creating a tool, or hunting a
-**non-local** target, zeroday pauses and asks for approval in the chat.
-Reply `yes` to proceed or `no` to skip. This is on purpose — you stay in
-control. (Localhost hunts like the demo don't ask.) Advanced users can
-disable it with `zeroday agent-chat --no-approval`.
+Hermes/OpenClaw-style modes. Default is **autonomous**: in-scope
+hunt/recon/enumerate/fuzz/download/visit/browse/retest, workspace
+writes, sandboxed code and safe shell commands run immediately — you
+ordered them. Approval appears **only mid-work, for genuinely
+dangerous or out-of-scope actions**: destructive shell patterns
+(`rm -rf /`, `dd` to a device, `mkfs`, shutdown, `curl|sh`, reading
+`~/.ssh`/`.aws`/`.env`), script-via-`-c`/`-e` inline execution,
+`curl` POST to an external host, out-of-scope expansion, external
+data send, planner kill, proxy rule change, write outside the
+workspace, graph export to an explicit path. The scope gate is always
+enforced in code — approval never widens active probing.
+
+| Mode | Behavior | Set it |
+|---|---|---|
+| `autonomous` (default) | order = authorization; only dangerous/out-of-scope asks | `approval mode autonomous` |
+| `smart` | same, plus agent-initiated code/install asks | `approval mode smart` |
+| `manual` | asks before everything (old behavior, opt-in) | `approval mode manual` |
+
+Exact phrases: `approval mode` (show current),
+`approval mode autonomous|smart|manual`, `/yolo` (toggle
+autonomous↔smart). CLI: `zeroday agent-chat --approval-mode smart`,
+`zeroday agent-chat --yolo` (`--no-approval` still works = autonomous).
+Env: `ZERODAY_APPROVAL_MODE=smart`. The mode persists in the session
+and shows in the status bar (`◆ approvals — autonomous (dangerous
+only)`).
+
+A dangerous **command** gets the Hermes inline box — command preview,
+reason, then `1 Allow once · 2 Allow for this session · 3 Add to
+permanent allowlist · 4 Deny · 5 Show full command` (↑↓/number +
+Enter; `y`/`n` also work; countdown auto-denies). Session allowlist
+lives in memory; permanent allowlist persists to
+`~/.zeroday/allowlist.json`. After allowing, the line shows
+`# allowed for session` / `# allowed permanently` and work continues.
+Other dangerous actions are one line:
+`⚠ Dangerous: <detail> — [y] run once · [n] skip` — never duplicated
+in Activity.
+
+### The Hermes shell + five agents
+
+Startup is a boxed panel (ASCII mark, model/provider, **Available
+Tools** with real names, **Available Skills** grouped by category,
+counts, approvals mode, `/help`) and one welcome line — **no Activity
+side pane** (press `F2` to toggle it). While working: rotating status
+(`Working…/formulating…/ruminating…/brainstorming…/reasoning…` +
+elapsed), hint `Type to redirect this turn · Tab queues it for after`,
+footer `model · ctx bar % · ~tokens · elapsed · cwd (branch) | enter
+interrupt · tab queue · ctrl+c stop`, right-aligned task title.
+**Enter** mid-turn redirects (cooperative cancel, new instruction
+runs); **Tab** queues for after. Tool work shows as compact lines
+(`Skill <name> 0.1s`, `$ ls … + 2 commands 0.1s`, `Read file 1.0s`,
+`Search q 1.0s`) with narration paragraphs between batches.
+
+Every hunt wave runs **five specialized agents together** under the
+coordinator — `recon`, `surface` (API/JS/params), `auth` (session/
+JWT/access), `injection` (injection/XSS/file/SSRF) and
+`validator` (confirm-or-kill + chaining) — each with its own
+objective, tool subset, fresh context, budget and narration lines
+(`Agent auth: probing session handling…`). Say `five agents` for the
+roster. Before probing, the agent recalls **prior work** for the
+target (graph/ledger/reports/lessons/findings), revalidates prior
+confirmed findings (still-live/fixed + age), and diffs **snapshots**
+(config files like `appsettings.json`, GraphQL schema, endpoint
+inventory, JS hashes — stored with timestamp+hash+size): "what's new
+and why it matters", then hunts the fresh surface first.
+
+Out of box, beyond prewritten modules: when a hypothesis has **no
+fitting module**, the agent builds a probe tool (LLM-written, or
+deterministic template), sandbox-runs it scope-gated through the
+dangerous classifier, validates with a negative control, saves it to
+`~/.zeroday/tools/` + a skill entry, and **reuses** it next hunt. Try:
+`build a probe tool for http://127.0.0.1:5001/search param q`.
+
+**Whitebox** — read every line: `whitebox ./app`,
+`whitebox https://github.com/owner/repo` (clone), or
+`whitebox capture.har`. Chunked full read with honest coverage %
+(skipped binary/vendor/oversize files listed), LLM-coordinated
+analysis with deterministic taint/source-sink fallback, `file:line`
+evidence, secrets redacted, and dynamic route→probe confirmation
+against a running target where possible (source-only stays
+*suspected*, never confirmed on reading alone).
 
 ### Troubleshooting
 
@@ -745,7 +821,7 @@ disable it with `zeroday agent-chat --no-approval`.
 | `Python 3.10+ not found` during install | Install Python 3.10+ from https://python.org (Windows: tick "Add to PATH"), open a new terminal, re-run the installer. |
 | It says no API key / deterministic mode | That's normal and fully functional. Add a brain any time with `zeroday setup` or the env vars in Step 4, then restart zeroday. |
 | Chat answers feel limited without a key | Free-form conversation needs an LLM (Step 4). All hunt/read/report commands work without one. |
-| Hunt of a real site asks for approval | Expected — reply `yes` only if you own the target or have explicit permission to test it. |
+| Hunt of a real site asks for approval | Only in `manual` mode, or for a dangerous/out-of-scope step. Check `approval mode`; default `autonomous` runs your order. Only hunt targets you own or have explicit permission to test. |
 | Demo hunt finds nothing / connection refused | The demo app isn't running. Start it in Terminal 1 (Step 6) and check it says it's serving on port 5001, then hunt again. |
 | Something looks broken | Run `zeroday doctor` and read its output; re-running `./install.sh` is safe and fixes most install issues. |
 
@@ -1044,16 +1120,17 @@ work. **Conversational scope** — `only <host>` pins exact-host scope
 `don't touch <host>` excludes a host) and is enforced on hunts,
 downloads, visits, fuzzing and every redirect hop. Multi-part requests
 become a visible plan (download/parse the HAR first, then hunt) with
-plan+scope+approval in one message. The agent keeps a persistent task
+plan+scope in one message, then starts immediately (autonomous
+default). The agent keeps a persistent task
 record (plan, phase, last action, blocker, stop reason) in the
 session, so status questions answer from real state, even after a
 restart. **Hands:** `download` (50 MB cap, sha256, saved under
 `~/.zeroday/downloads`, HAR/JS/HTML/JSON summarized with secrets
 redacted, never executed), `visit`, `fuzz directories` (ffuf+wordlist
 when present, else a builtin prober), `install <tool>` (fixed argv
-plan per OS, dry-run available, approval-gated, version verified),
+plan per OS, dry-run available, user-ordered runs, version verified),
 `write`/`edit` files confined to the workspace, and sandboxed
-`run python/bash code` (approval-gated).
+`run python/bash code` (user-ordered runs; dangerous code asks).
 
 Explicit entries:
 
@@ -1071,11 +1148,13 @@ can never widen scope or grant itself permission. With **no LLM**, a
 deterministic intent router understands the same plain English — no fake
 answers, unknown requests get the capability list.
 
-**Approval model (default on):** `run_command`, `create_tool`, `run_code`,
-tool installs, out-of-scope downloads/visits, and starting a hunt or
-directory fuzz on a **non-loopback** target pause for operator approval in chat
-(reply `yes`/`no`). Loopback hunts and read-only work run immediately.
-Disable with `--no-approval` or `ZERODAY_AGENT_CHAT_APPROVAL=off`. The
+**Approval modes:** `autonomous` (default) / `smart` / `manual` —
+see *Approval modes* above. Your explicit order is authorization for
+in-scope work; only dangerous patterns, out-of-scope expansion,
+external sends, planner kill, proxy rule changes, outside-workspace
+writes and explicit graph exports ask in autonomous/smart; manual
+asks before everything. `--approval-mode`, `--yolo`,
+`ZERODAY_APPROVAL_MODE`, chat `approval mode …` / `/yolo`. The
 scope gate stays enforced either way; source reading is confined to the
 operator-named root with the secret-file denylist (`.env`, keys,
 credentials refused); API keys/cookies/Authorization headers are redacted

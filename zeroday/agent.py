@@ -135,7 +135,7 @@ class PentestAgent:
         graph_db: str | None = None,
         enable_graph: bool = True,
         resume: bool = False,
-        workers: int = 4,
+        workers: int = 5,
         rate_rps: float | None = None,
         burst: int | None = None,
         jitter: float = 0.05,
@@ -164,7 +164,7 @@ class PentestAgent:
         self.on_event = on_event
         self._emit_lock = threading.Lock()
         # Phase 6: bounded parallelism + noise governor + budgets.
-        # workers=1 is the classic serial hunt; default 4 overlaps module
+        # workers=1 is the classic serial hunt; default 5 = five specialists
         # latency while the SHARED governor caps total req/s per host, so
         # parallelism never multiplies noise. rate_rps overrides the
         # legacy rate_limit spacing (0.15s -> ~6.7 req/s).
@@ -1626,6 +1626,8 @@ class PentestAgent:
         Skill outcomes (success = confirmed finding from its modules)
         are recorded at finalize and persist as success stats.
         """
+        import time as _time
+        _sel_t0 = _time.monotonic()
         try:
             selected = self.skills.select_for_surface(
                 endpoints=self.info.get("endpoints"),
@@ -1663,6 +1665,9 @@ class PentestAgent:
             }
             self.info["skills_used"].append(entry)
             self._emit({"type": "skill", "name": skill.name,
+                        "duration_s": round(
+                            max(0.1, (_time.monotonic() - _sel_t0)
+                                / max(1, len(selected))), 1),
                         "text": f"🧩 skill used: {skill.name} "
                                 f"(trigger: {', '.join(matched)}) → "
                                 f"modules {', '.join(skill.modules)}"})
@@ -2399,6 +2404,7 @@ class PentestAgent:
             f"confirmed: {f.title} at {f.endpoint}"[:200]
             for f in self.findings
             if getattr(f, "confidence", "") == "confirmed")[-8:]
+        from .specialists import agent_for as _agent_for
         objectives = []
         for _i, _name in enumerate(runnable):
             _m = _meta.get(_name) or {}
@@ -2416,7 +2422,7 @@ class PentestAgent:
                 # Plan order is the priority tie-break (stable).
                 priority=float(_m.get("priority", 0.5)) - _i * 0.001,
                 budget=_Budget(),
-                proven_facts=_proven,
+                proven_facts=_proven, agent=_agent_for(_name),
                 serial=_name in _SERIAL_ONLY or not use_parallel))
         try:
             _models = _alloy_models(getattr(self, "llm", None))
@@ -3273,6 +3279,11 @@ class PentestAgent:
         if findings:
             try:
                 from .coordinator import validate_findings
+                self._emit({"type": "agent", "agent": "validator",
+                            "state": "running",
+                            "text": "Agent validator: validating and "
+                                    f"chaining… ({len(findings)} "
+                                    "proposal(s) to confirm or kill)"})
                 validate_findings(list(findings), on_event=self._emit)
             except Exception:
                 pass

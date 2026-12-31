@@ -84,7 +84,18 @@ def format_plain(event: dict) -> str:
                 f"{event.get('title', '?')} — {event.get('endpoint', '')} "
                 f"({conf}){sid}")
     if kind == "approval":
-        return f"⚠ Approval needed: {event.get('text', '')} — reply yes/no"
+        text = str(event.get("text") or "")
+        if "╭" in text or "[y]" in text:
+            return text          # box / single line already rendered
+        return f"⚠ Dangerous: {text} — [y] run once · [n] skip"
+    if kind == "agent":
+        return str(event.get("text") or
+                   f"Agent {event.get('agent', '?')}: "
+                   f"{event.get('state', '')}")
+    if kind == "skill":
+        d = event.get("duration_s")
+        dur = f" {float(d):.1f}s" if isinstance(d, (int, float)) else ""
+        return f"Skill {event.get('name') or 'skill'}{dur}"
     if kind in ("tool", "module", "step"):
         name = event.get("name", kind)
         state = event.get("state", "running")
@@ -116,7 +127,7 @@ def format_plain(event: dict) -> str:
                 f" ({intent.get('state', 'pending')})").rstrip()
     if kind in ("replay", "retest", "canary", "oast", "identity", "authz",
                 "coverage", "graph", "budget", "governor", "frontier",
-                "skill", "trace"):
+                "trace"):
         return str(event.get("text") or kind)
     if kind == "tally":
         return f"📊 {event.get('text', '')}"
@@ -267,7 +278,7 @@ _GROUP_LABELS = [
 ]
 
 _INTERNAL_TYPES = {
-    "skill", "planner", "trace", "coverage", "frontier", "budget",
+    "planner", "trace", "coverage", "frontier", "budget",
     "governor", "graph", "replay", "retest", "oast", "stream",
 }
 # Decisions a colleague would say out loud; the rest are Activity detail.
@@ -344,6 +355,7 @@ class CalmFeed:
         self._validator = {"proposed":0,"confirmed":0,"downgraded":0}
         self._leads = 0
         self._hardening = 0
+        self._compact: list[dict] = []   # buffered one-line actions
 
     # -- spinner ---------------------------------------------------------- #
     def current_activity(self) -> str:
@@ -396,12 +408,8 @@ class CalmFeed:
             if self._modules_skipped:
                 bits.append(f"{self._modules_skipped} skipped as already covered")
             parts.append("⚙ " + ", ".join(bits) + " — detail in Activity.")
-        if self._tools_done >= 3:
-            parts.append(f"⚙ {self._tools_done} tool call(s) collapsed — "
-                         "detail in Activity.")
-        if self._skills:
-            parts.append(f"🧩 {self._skills} playbook(s) matched the surface "
-                         "and reordered the plan (detail in Activity).")
+        # Tool actions already shown as compact lines; no summary dup.
+        # Skills already shown as "Skill <name> Xs" compact lines.
         if self._validator["proposed"]:
             v = self._validator
             parts.append(
@@ -426,9 +434,85 @@ class CalmFeed:
     def flush(self) -> list[dict]:
         """End-of-turn / end-of-hunt: grouped noise + work summary."""
         out: list[dict] = []
+        self._flush_compact(out)
         self._flush_groups(out)
         self._flush_work_summary(out)
         return out
+
+    # -- compact action lines (Hermes parity) ------------------------ #
+    def _compact_line(self, event: dict) -> dict | None:
+        """One compact line per action: Skill X 0.1s / $ ls … /
+        Read file 1.0s / Search q 1.0s / tool Xs."""
+        kind = str(event.get("type") or "")
+        d = event.get("duration_s")
+        dur = float(d) if isinstance(d, (int, float)) else 0.0
+        if kind == "skill":
+            return {"shell": False, "skill": True, "dur": dur,
+                    "text": f"Skill {event.get('name') or 'skill'}"
+                            + (f" {dur:.1f}s" if dur else "")}
+        if kind != "tool":
+            return None
+        name = str(event.get("name") or "tool")
+        detail = _clip(event.get("detail") or "", 60)
+        # detail for shell is the program name only (never full shell)
+        if name in ("run_command", "create_tool"):
+            prog = detail.split()[0] if detail else name
+            return {"shell": True, "dur": dur, "prog": prog,
+                    "text": f"$ {prog} …"}
+        if name in ("read_code", "list_source", "audit_source"):
+            what = detail.split("=", 1)[-1] if "=" in detail else detail
+            return {"shell": False, "dur": dur,
+                    "text": f"Read {what or name}"
+                            + (f" {dur:.1f}s" if dur else "")}
+        if "search" in name or name in ("web_research", "research"):
+            what = detail.split("=", 1)[-1] if "=" in detail else detail
+            return {"shell": False, "dur": dur,
+                    "text": f"Search {what or name}"
+                            + (f" {dur:.1f}s" if dur else "")}
+        return {"shell": False, "dur": dur,
+                "text": f"{name}" + (f" {dur:.1f}s" if dur else "")}
+
+    def _flush_compact(self, out: list[dict]) -> None:
+        """Emit buffered compact lines, collapsing consecutive shell
+        commands into '$ prog … + N commands Xs'."""
+        rows, self._compact = self._compact, []
+        i = 0
+        while i < len(rows):
+            row = rows[i]
+            if row.get("shell"):
+                j = i
+                total = 0.0
+                while j < len(rows) and rows[j].get("shell"):
+                    total += rows[j].get("dur") or 0.0
+                    j += 1
+                n = j - i
+                text = row["text"]
+                if n > 1:
+                    text += f" + {n - 1} commands"
+                if total:
+                    text += f" {total:.1f}s"
+                self._say(out, text, kind="compact", dedupe=False)
+                i = j
+            elif row.get("skill"):
+                j = i
+                while j < len(rows) and rows[j].get("skill"):
+                    j += 1
+                n = j - i
+                if n <= 3:
+                    for r in rows[i:j]:
+                        self._say(out, r["text"], kind="compact",
+                                  dedupe=False)
+                else:
+                    for r in rows[i:i + 2]:
+                        self._say(out, r["text"], kind="compact",
+                                  dedupe=False)
+                    self._say(out, f"Skill +{n - 2} more loaded",
+                              kind="compact", dedupe=False)
+                i = j
+            else:
+                self._say(out, row["text"], kind="compact",
+                          dedupe=False)
+                i += 1
 
     # -- main ingress ----------------------------------------------------- #
     def process(self, event: dict) -> list[dict]:
@@ -442,6 +526,7 @@ class CalmFeed:
         if kind == "stream":
             return out
         if kind == "phase":
+            self._flush_compact(out)
             self._flush_groups(out)
             self._flush_work_summary(out)
             key = str(event.get("key") or "")
@@ -466,6 +551,7 @@ class CalmFeed:
                     self._say(out, f"▸ {_clip(event['label'])}")
             return out
         if kind == "finding":
+            self._flush_compact(out)
             cls = str(event.get("classification") or "").lower()
             if not cls:
                 conf = str(event.get("confidence", "suspected")).lower()
@@ -512,6 +598,10 @@ class CalmFeed:
                         self._module_seconds += float(d)
                 elif state in ("completed", "failed", "skipped"):
                     self._tools_done += 1
+                    if state == "completed":
+                        line = self._compact_line(event)
+                        if line:
+                            self._compact.append(line)
             return out
         if kind == "step":
             # Legacy text steps and named milestones are chat; a running
@@ -538,8 +628,19 @@ class CalmFeed:
             if _DECISION_SAY.search(self._last_decision):
                 self._say(out, f"🧭 {_clip(self._last_decision)}")
             return out
+        if kind == "agent":
+            # Five named specialists: one line per agent start/finish.
+            self._flush_compact(out)
+            self._say(out, str(event.get("text") or
+                               f"Agent {event.get('agent', '?')}: "
+                               f"{event.get('state', '')}"),
+                      kind="agent")
+            return out
         if kind == "skill":
             self._skills += 1
+            line = self._compact_line(event)
+            if line:
+                self._compact.append(line)
             return out
         if kind in ("identity", "authz"):
             # Identity-diff lines are evidence, bounded by
@@ -559,7 +660,13 @@ class CalmFeed:
                       kind="tally", dedupe=False)
             return out
         if kind in ("narration", "grouped", "summary"):
-            self._say(out, str(event.get("text") or ""), kind=kind)
+            self._flush_compact(out)
+            # Narration paragraphs are colleague voice: keep them
+            # whole (no 300-char clip mangling the paragraph).
+            text = str(event.get("text") or "").strip()
+            if text and text not in self._seen_lines:
+                self._seen_lines.add(text)
+                self._emit(out, {"type": kind, "text": text})
             return out
         if kind == "validator" and event.get("proposed") is not None:
             # Per-batch verdicts aggregate into the phase summary.

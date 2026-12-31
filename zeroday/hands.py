@@ -72,6 +72,11 @@ class _DictScope:
     def __init__(self, scope: dict):
         self.hosts = [str(h).lower() for h in scope.get("hosts") or []]
         self.include_subdomains = bool(scope.get("include_subdomains"))
+        # Sandbox egress reads .allowed/.exact_hosts (Scope shape).
+        self.allowed = frozenset(self.hosts)
+        self.exact_hosts = frozenset(self.hosts) \
+            if scope.get("exact") else frozenset()
+        self.target_host = self.hosts[0] if self.hosts else ""
         self.excluded = [str(h).lower()
                          for h in scope.get("excluded") or []]
 
@@ -621,9 +626,16 @@ def run_code(language: str, code: str, *, jail_root: str, scope=None,
         return {"error": f"unsupported language {language!r} "
                          "(python|bash)"}
     from .sandbox import run_sandboxed
+    # Sandbox egress needs a real Scope (egress_resolved_allowed);
+    # a session-scope dict converts via scope_from_session.
+    if isinstance(scope, dict):
+        from .scope import scope_from_session
+        sandbox_scope = scope_from_session(scope)
+    else:
+        sandbox_scope = scope
     result = run_sandboxed(command, jail_root=jail_root, timeout=timeout,
                            description=f"run_code {lang}",
-                           scope=_scope_obj(scope))
+                           scope=sandbox_scope)
     out = (result.get("stdout") or "").strip()
     err = (result.get("stderr") or "").strip()
     result["language"] = lang
