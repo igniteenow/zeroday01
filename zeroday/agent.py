@@ -144,6 +144,10 @@ class PentestAgent:
         ledger_db: str | None = None,
         enable_ledger: bool = True,
         max_frontier_rounds: int = 10,
+        planner_db: str | None = None,
+        enable_planner: bool = True,
+        max_planner_dispatches: int = 24,
+        planner_debounce_s: float = 2.0,
     ) -> None:
         self.target = target
         self.rate_limit = rate_limit
@@ -293,6 +297,32 @@ class PentestAgent:
         self.max_frontier_rounds = max(1, int(max_frontier_rounds))
         self._frontier_cells: dict[tuple, str] = {}
         self._frontier_modules: list[str] = []
+        # Event-driven planner (scorecard #12): persistent todo/intent
+        # queue (~/.zeroday/planner.db, ZERODAY_PLANNER_DB / planner_db
+        # override, ZERODAY_PLANNER=off disables). Confirmed findings
+        # enqueue follow-up intents mid-hunt (SQLi->schema, auth->
+        # identity-diff, creds->login, new endpoint->frontier); the
+        # planner dispatches them between waves and vetoes termination
+        # while non-trivial intents remain. Best-effort like the graph:
+        # a planner failure never fails a hunt, and dispatch runs
+        # through the same scope-gated paths as every other phase.
+        self.planner = None
+        self._planner_trace: list[dict] = []
+        if enable_planner:
+            try:
+                from .planner import Planner, TodoStore, planner_enabled
+                if planner_enabled():
+                    self.planner = Planner(
+                        TodoStore(planner_db),
+                        self.hunt_id or "",
+                        target,
+                        debounce_s=planner_debounce_s,
+                        max_dispatches=max_planner_dispatches,
+                        on_event=self._emit)
+                    if not self.hunt_id:
+                        self.hunt_id = self.planner.hunt_id
+            except Exception:
+                self.planner = None
         self._known_paths: set[str] = set()
         self._selected_skills: list[dict] = []
         self._skill_outcomes_recorded = False
@@ -460,6 +490,16 @@ class PentestAgent:
             self._trace("frontier", "frontier",
                         f"late-discovered paths {new} added {added} cells")
             self._emit_frontier("late discovery")
+            # Planner: each late path is also a frontier intent, so
+            # the replan queue (not just the cell grid) records that
+            # termination is vetoed until it is dispatched.
+            planner = getattr(self, "planner", None)
+            if planner is not None:
+                try:
+                    for path in new:
+                        planner.observe_endpoint(path)
+                except Exception:
+                    pass
         return new
 
     def frontier_phase(self, modules: list[str] | None = None) -> dict:
@@ -530,6 +570,252 @@ class PentestAgent:
         self.info["frontier"] = snap
         return snap
 
+    # ------------------------------------------------------- planner
+
+    def _planner_observe(self, findings) -> None:
+        """Mid-hunt findings enqueue follow-up intents immediately
+        (persistent); dispatch waits for the debounced replan gate."""
+        planner = getattr(self, "planner", None)
+        if planner is None:
+            return
+        try:
+            planner.observe_findings(findings)
+        except Exception:
+            pass  # planner must never break a hunt
+
+    def planner_snapshot(self) -> dict:
+        planner = getattr(self, "planner", None)
+        if planner is None:
+            return {"enabled": False}
+        try:
+            snap = planner.snapshot()
+        except Exception:
+            return {"enabled": False}
+        snap["enabled"] = True
+        snap["trace"] = list(getattr(self, "_planner_trace", []) or [])
+        return snap
+
+    # Steer/kill API: operator control over the intent queue mid-hunt.
+    def planner_add_intent(self, kind: str, **kw):
+        planner = getattr(self, "planner", None)
+        return planner.add_intent(kind, **kw) if planner else None
+
+    def planner_cancel_intent(self, intent_id: int, **kw):
+        planner = getattr(self, "planner", None)
+        return planner.cancel_intent(intent_id, **kw) if planner else None
+
+    def planner_pause_intent(self, intent_id: int):
+        planner = getattr(self, "planner", None)
+        return planner.pause_intent(intent_id) if planner else None
+
+    def planner_resume_intent(self, intent_id: int):
+        planner = getattr(self, "planner", None)
+        return planner.resume_intent(intent_id) if planner else None
+
+    def planner_steer_intent(self, intent_id: int, **kw):
+        planner = getattr(self, "planner", None)
+        return planner.steer_intent(intent_id, **kw) if planner else None
+
+    def planner_phase(self, force: bool = False) -> dict:
+        """Event-driven replan: dispatch queued follow-up intents.
+
+        Debounce/quiet gate first (``force=True`` at the termination
+        gate so queued work is never lost to timing), then claim →
+        dispatch → done/blocked/failed until the queue drains, the
+        planner dispatch budget is spent, or the hunt budget stops
+        dispatch (BudgetExceeded propagates to the wrap-up after the
+        claimed intent is requeued — never stranded running).
+        Findings produced by a dispatch enqueue fresh intents via
+        ``_found`` and are dispatched in the same round while budget
+        remains; dedupe + caps keep the loop finite.
+        """
+        planner = getattr(self, "planner", None)
+        if planner is None:
+            return {"enabled": False}
+        try:
+            if not planner.should_replan(force=force):
+                return self.planner_snapshot()
+            planner.begin_replan()
+        except Exception:
+            return self.planner_snapshot()
+        from .governor import BudgetExceeded
+        while planner.dispatch_budget_left > 0:
+            self._raise_if_budget_exhausted()
+            intent = planner.claim_next(owner="agent")
+            if intent is None:
+                break
+            self._emit({
+                "type": "planner",
+                "text": f"🧭 planner replan: dispatch {intent.kind}"
+                        f" intent #{intent.id} → {intent.endpoint}"
+                        f" (prio {intent.priority}, attempt"
+                        f" {intent.attempts}/{intent.max_attempts},"
+                        f" from {intent.source})",
+                "intent": intent.as_dict()})
+            try:
+                status, note, new_findings = \
+                    self._dispatch_planner_intent(intent)
+            except BudgetExceeded:
+                planner.store.requeue(
+                    intent.id, "hunt budget exhausted mid-dispatch")
+                self.info["planner"] = self.planner_snapshot()
+                raise
+            except Exception as e:  # dispatch failure != hunt failure
+                out = planner.fail(
+                    intent.id, f"{type(e).__name__}: {e}")
+                status = out.state if out else "failed"
+                note = f"{type(e).__name__}: {e}"
+                new_findings = []
+            else:
+                # A kill/pause that landed mid-dispatch wins: complete()
+                # is a guarded transition and returns None then.
+                if status == "blocked":
+                    planner.block(intent.id, note)
+                else:
+                    planner.complete(intent.id, note)
+            self._planner_trace.append({
+                "intent_id": intent.id, "kind": intent.kind,
+                "endpoint": intent.endpoint, "status": status,
+                "note": note, "findings": len(new_findings or [])})
+            self._emit({
+                "type": "planner",
+                "text": f"🧭 planner replan: {intent.kind} intent"
+                        f" #{intent.id} {status} — {note}",
+                "intent": intent.as_dict()})
+            self._trace("planner", "planner",
+                        f"{intent.kind} #{intent.id} {status}: {note}",
+                        endpoint=intent.endpoint)
+            if new_findings:
+                existing = {(f.title, f.endpoint)
+                            for f in self.findings}
+                added = [f for f in new_findings
+                         if (f.title, f.endpoint) not in existing]
+                self.findings.extend(added)
+                self._found(added)
+        snap = self.planner_snapshot()
+        self.info["planner"] = snap
+        if snap.get("termination_veto"):
+            self._decide(
+                f"planner veto unresolved: {snap['pending']} pending /"
+                f" {snap['running']} running non-trivial intent(s)"
+                f" remain (dispatch budget"
+                f" {snap['dispatches']}/{snap['max_dispatches']}) —"
+                " untested follow-ups are UNKNOWN, never safe")
+        return snap
+
+    def _dispatch_planner_intent(self, intent):
+        """Run one intent through existing scope-gated machinery.
+
+        Returns ``(status, note, findings)`` with status done|blocked.
+        Scope gates are unchanged: modules go through the scoped
+        client, identity-diff through its own scope+approval gate,
+        schema extraction through the exploit escalator on the scoped
+        client. The planner queues; it never sends traffic itself.
+        """
+        kind = intent.kind
+        path = intent.endpoint or "/"
+        if kind == "schema_extract":
+            if not getattr(self, "enable_exploit", True):
+                return ("blocked",
+                        "exploitation disabled (--no-exploit)", [])
+            fid = (intent.payload or {}).get("finding_id")
+            targets = [f for f in self.findings
+                       if fid and getattr(f, "stable_id", "") == fid]
+            if not targets:
+                from .planner import path_only as _po
+                targets = [f for f in self.findings
+                           if _po(getattr(f, "endpoint", "")) == path
+                           and getattr(f, "confidence", "")
+                           == "confirmed"]
+            if not targets:
+                return ("blocked",
+                        "source SQLi finding no longer present", [])
+            from .exploit import exploit_findings
+            escalations = exploit_findings(
+                self.client, targets, session=self.session,
+                browser=self.browser)
+            if escalations:
+                # Proven here mid-hunt: the fixed exploit phase must
+                # not re-dump the same schema later.
+                for f in targets:
+                    if "planner:schema-proven" not in (f.tags or []):
+                        f.tags.append("planner:schema-proven")
+            return ("done",
+                    f"schema extraction attempted on {path}:"
+                    f" {len(escalations)} escalation(s) proven"
+                    if escalations else
+                    f"schema extraction attempted on {path}: no"
+                    " escalation landed (original finding stands)",
+                    escalations)
+        if kind == "identity_diff":
+            from .identities import (load_identities,
+                                     requests_from_endpoints,
+                                     run_authz_matrix)
+            endpoints = [path] + [p for p in
+                                  (self.info.get("endpoints") or [])
+                                  if p != path][:7]
+            requests = requests_from_endpoints(self.target, endpoints)
+            result = run_authz_matrix(
+                self.target, requests, load_identities(),
+                approved=False,
+                on_event=lambda ev: self._emit(ev))
+            if result.error:
+                return ("blocked", f"identity-diff: {result.error}", [])
+            return ("done",
+                    f"identity-diff replayed {len(requests)} request(s)"
+                    f" × {len(result.identities)} identities:"
+                    f" {len(result.findings)} finding(s)",
+                    list(result.findings))
+        if kind == "frontier_expand":
+            # Coalesce: one frontier dispatch covers every pending
+            # frontier intent's path (cells are seeded together).
+            planner = self.planner
+            siblings = [i for i in planner.store.list_intents(
+                planner.hunt_id, state="pending",
+                kind="frontier_expand") if i.id != intent.id]
+            paths = sorted({path} | {i.endpoint for i in siblings})
+            if self._frontier_modules:
+                self._frontier_seed(paths, self._frontier_modules)
+            snap = self.frontier_phase()
+            for sib in siblings:
+                claimed = planner.store.claim(sib.id, owner="agent")
+                if claimed is not None:
+                    planner.complete(
+                        sib.id, f"coalesced into frontier dispatch"
+                                f" for intent #{intent.id}")
+            return ("done",
+                    f"frontier dispatched for {len(paths)} late path(s)"
+                    f" ({', '.join(paths[:5])});"
+                    f" {snap['untested']} untested cell(s) remain", [])
+        if kind == "login_attempt":
+            if getattr(getattr(self, "session", None),
+                       "authenticated", False):
+                return ("done",
+                        "already authenticated — discovered-credential"
+                        " login not needed", [])
+            surface = [{"method": "POST", "path": path, "params": []}]
+            result = self._run_modules(
+                ["default_credentials", "login_harvest"],
+                self._make_ctx(surface=surface, endpoints=[path]),
+                label="planner")
+            return ("done",
+                    f"credential login modules dispatched at {path}:"
+                    f" {len(result)} finding(s)", result)
+        if kind in ("module", "modules"):
+            names = [str(m) for m in
+                     (intent.payload or {}).get("modules") or []]
+            if not names:
+                return ("blocked",
+                        "operator module intent names no modules", [])
+            surface = [{"method": "GET", "path": path, "params": []}]
+            result = self._run_modules(
+                names, self._make_ctx(surface=surface, endpoints=[path]),
+                label="planner")
+            return ("done",
+                    f"operator modules {', '.join(names)} dispatched"
+                    f" at {path}: {len(result)} finding(s)", result)
+        return ("blocked", f"no dispatcher for intent kind {kind!r}", [])
+
     def _governor_event(self, event: dict) -> None:
         self._emit(event)
 
@@ -597,15 +883,34 @@ class PentestAgent:
             self.attack_phase(plan)
             self._raise_if_budget_exhausted()
 
+            # Event-driven replan: confirmed wave-1 findings already
+            # queued follow-up intents mid-hunt (SQLi->schema, auth->
+            # identity-diff, creds->login, new endpoint->frontier).
+            # Dispatch them now, debounced/coalesced, instead of
+            # waiting for a fixed later phase to happen to cover them.
+            self.planner_phase()
+            self._raise_if_budget_exhausted()
+
             # Iterative loop: turn what wave 1 found into targeted follow-ups and
             # re-attack, until a wave adds no new findings or the budget is spent.
             for wave in range(2, self.max_waves + 1):
                 before = len(self.findings)
                 self._phase("pivot", f"Pivot: wave {wave} — targeted follow-ups from findings")
                 self.pivot_phase()
+                # Pivot findings enqueue intents too; replan between
+                # waves so a pivot-proven SQLi gets its schema intent
+                # dispatched while the hunt is still warm.
+                self.planner_phase()
                 if len(self.findings) == before:
                     print(f"    [pivot] wave {wave}: no new findings — converged")
                     break
+
+            # Planner termination veto: pivot convergence does NOT end
+            # the hunt while non-trivial intents remain queued. Force
+            # the replan (debounce may delay, never lose) and dispatch
+            # before the frontier gate.
+            self._raise_if_budget_exhausted()
+            self.planner_phase(force=True)
 
             # Coverage-frontier termination veto: pivot convergence does
             # NOT end the hunt while untested surface×risk cells remain
@@ -637,6 +942,17 @@ class PentestAgent:
             # frontier gets the last word before the report.
             if self.frontier_snapshot()["untested"] or \
                     self._discover_new_paths():
+                self._raise_if_budget_exhausted()
+                self.frontier_phase()
+
+            # Final planner gate: chain/exploit/frontier findings may
+            # have queued late intents. Dispatch before termination;
+            # anything left non-trivial is a recorded veto (UNKNOWN),
+            # and trivial/paused/blocked leftovers never hold the
+            # hunt open.
+            self._raise_if_budget_exhausted()
+            self.planner_phase(force=True)
+            if self.frontier_snapshot()["untested"]:
                 self._raise_if_budget_exhausted()
                 self.frontier_phase()
 
@@ -886,6 +1202,20 @@ class PentestAgent:
                 print(f"    [auth] logged in with operator credentials as {user}")
             else:
                 print("    [auth] operator credentials rejected by every login shape")
+        # Planner: an authenticated session arms an identity-diff
+        # intent — but only when operator identities are configured
+        # to diff against (otherwise it would block every hunt).
+        planner = getattr(self, "planner", None)
+        if planner is not None and getattr(
+                getattr(self, "session", None), "authenticated", False):
+            try:
+                from .identities import load_identities
+                if any(i.configured and i.role != "anon"
+                       for i in load_identities()):
+                    planner.observe_event(
+                        {"kind": "session_authenticated"})
+            except Exception:
+                pass
         # Dual graph: every enumerated endpoint/param becomes an asset;
         # enumeration itself is a fact anchored to the host.
         self.info["endpoints"] = endpoints
@@ -1244,7 +1574,11 @@ class PentestAgent:
         from .exploit import exploit_findings
         self._think("escalating confirmed findings to demonstrated impact")
         escalations = exploit_findings(
-            self.client, list(self.findings),
+            self.client,
+            # Planner already proved these schemas mid-hunt; don't
+            # re-dump them in the fixed phase.
+            [f for f in self.findings
+             if "planner:schema-proven" not in (f.tags or [])],
             session=self.session, browser=self.browser,
         )
         self.findings.extend(escalations)
@@ -2006,6 +2340,12 @@ class PentestAgent:
         self._learn()
         # Capability ledger + frontier + unlocked chains for the report.
         self.info["frontier"] = self.frontier_snapshot()
+        # Planner queue + dispatch trace for the report: what replanned
+        # mid-hunt, what dispatched, what is still vetoing/blocked.
+        try:
+            self.info["planner"] = self.planner_snapshot()
+        except Exception:
+            pass
         if self.ledger is not None:
             try:
                 from .ledger import unlocked_chains
@@ -2373,6 +2713,10 @@ class PentestAgent:
                         "classification": getattr(f, "classification", "lead"),
                         "stable_id": getattr(f, "stable_id", ""),
                         "confidence": getattr(f, "confidence", "suspected")})
+        # Event-driven planner: confirmed findings enqueue follow-up
+        # intents the moment they land, mid-hunt — dispatch is the
+        # debounced planner_phase between waves / before termination.
+        self._planner_observe(findings)
 
     def _phase(self, key: str, label: str) -> None:
         print(f"\n[=] {label}")

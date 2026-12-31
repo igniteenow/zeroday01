@@ -28,6 +28,7 @@ PHASES = {
     "reason": ("THINKING", "💭"), "decide": ("DECISION", "🧭"),
     "attack": ("ATTACK", "⚔"), "pivot": ("PIVOT", "↪"),
     "chain": ("EXPLOIT / VERIFY", "⛓"), "exploit": ("EXPLOIT / VERIFY", "💥"),
+    "planner": ("PLANNER", "🧭"), "frontier": ("FRONTIER", "🧭"),
     "report": ("REPORT", "📄"), "finalize": ("REPORT", "📄"),
 }
 
@@ -90,8 +91,19 @@ def format_plain(event: dict) -> str:
         if state == "waiting":
             return f"💭 {name}…"
         return f"▸ {name} — {state}" + (f" · {detail}" if detail else "")
+    if kind == "planner":
+        # Event-driven replanning, visible as it happens: every queued /
+        # dispatched / steered / killed intent is one transcript line.
+        if event.get("text"):
+            return str(event["text"])
+        intent = event.get("intent") or {}
+        return (f"🧭 planner replan: {intent.get('kind', 'intent')}"
+                f" #{intent.get('id', '?')} →"
+                f" {intent.get('endpoint', '')}"
+                f" ({intent.get('state', 'pending')})").rstrip()
     if kind in ("replay", "retest", "canary", "oast", "identity", "authz",
-                "coverage", "graph", "budget", "governor"):
+                "coverage", "graph", "budget", "governor", "frontier",
+                "skill", "trace"):
         return str(event.get("text") or kind)
     if kind == "tally":
         return f"📊 {event.get('text', '')}"
@@ -109,7 +121,7 @@ def format_markup(event: dict) -> str:
         return f"[bold {SEV_COLOR.get(sev, '#a8a8b8')}]{plain}[/]"
     if kind == "thinking":
         return f"[italic #c792ea]{plain}[/]"
-    if kind == "decision":
+    if kind in ("decision", "planner"):
         return f"[#64d2ff]{plain}[/]"
     if kind == "approval":
         return f"[bold #ffd60a]{plain}[/]"
