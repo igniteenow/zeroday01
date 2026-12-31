@@ -93,6 +93,20 @@ def validate_brain(brain) -> list[str]:
     return warnings
 
 
+_MOUSE_SEQ = re.compile(
+    r"(?:\x1b)?\[<\d{1,3};\d{1,4};\d{1,4}[Mm]"
+    r"|(?:\x1b)?\[M.{3}"          # legacy X10 mouse report
+    r"|(?:\x1b)?\[\d{1,3};\d{1,4};\d{1,4}[Mm]"  # SGR w/o '<'
+    r"|\d{1,3};\d{1,4}M")  # leaked fragment '129;27M'
+
+
+def strip_mouse_sequences(text: str) -> str:
+    """Remove terminal mouse-report escape sequences (SGR/X10) that some
+    terminals (Kali in Windows Terminal) leak into input as literal text
+    like '[<35;112;31M'. Mouse must never type into the composer."""
+    return _MOUSE_SEQ.sub("", text or "")
+
+
 class ChatBox(TextArea):
     """Bordered multiline composer: Enter sends, Ctrl+J inserts a newline."""
 
@@ -104,7 +118,26 @@ class ChatBox(TextArea):
     def __init__(self) -> None:
         super().__init__(id="composer", show_line_numbers=False, soft_wrap=True)
 
+    def insert(self, text, *args, **kwargs):
+        return super().insert(strip_mouse_sequences(str(text)), *args, **kwargs)
+
+    async def _on_paste(self, event) -> None:
+        text = strip_mouse_sequences(getattr(event, "text", "") or "")
+        if text != getattr(event, "text", ""):
+            event.prevent_default()
+            event.stop()
+            if text:
+                self.insert(text)
+            return
+        await super()._on_paste(event)
+
     async def _on_key(self, event) -> None:
+        # Swallow leaked mouse-report fragments whole; never type them.
+        ch = getattr(event, "character", None) or ""
+        if ch and strip_mouse_sequences(ch) != ch:
+            event.prevent_default()
+            event.stop()
+            return
         if event.key == "enter":
             event.prevent_default()
             event.stop()
@@ -119,7 +152,14 @@ class ChatBox(TextArea):
 
 
 class ChatApp(App):
-    """The zeroday chat surface."""
+    """The zeroday chat surface.
+
+    Mouse capture is OFF by default: in Kali/Windows Terminal, SGR mouse
+    reports leaked into the composer as typed numbers. Keyboard scrolls.
+    """
+
+    def run(self, *args, mouse: bool = False, **kwargs):
+        return super().run(*args, mouse=mouse, **kwargs)
 
     CSS = CSS
     TITLE = "zeroday chat"

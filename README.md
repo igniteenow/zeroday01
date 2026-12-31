@@ -161,8 +161,15 @@ Then in the chat box:
 ❯ hey, now let's start hunting on http://127.0.0.1:5001
 ```
 
-Watch the Activity panel: recon → enumeration → attack waves → findings
-appear live, each confirmed finding pushed to demonstrated impact.
+Watch the chat: **every step shows live, as it happens** — 💭 thinking,
+phase banners (🔍 RECON → 🗺 ENUMERATE → 🧭 DECISION → ⚔ ATTACK →
+💥 EXPLOIT/VERIFY → 📄 REPORT), each module running with progress
+(`⚙ Running sqli [12/46]…` then `✓ sqli done (1.2s) — 2 finding(s)`),
+and findings the moment they are found, severity-colored
+(🔴 CRITICAL / 🟠 HIGH / 🟡 MEDIUM), with a spinner + elapsed timer +
+running tally in the status bar. The Activity panel mirrors the same
+feed. Scroll with **PgUp/PgDn** (mouse capture is off on purpose, so
+mouse movement can never type into the input).
 When it finishes, keep talking in the same chat:
 
 ```

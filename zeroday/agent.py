@@ -263,9 +263,15 @@ class PentestAgent:
         rec_findings, info = recon(self.client)
         self.findings.extend(rec_findings)
         self.info.update(info)
+        self._found(rec_findings)
+        tech = ", ".join(str(t) for t in (info.get("tech") or [])[:6])
+        self._step_ev("Recon fingerprint", "completed",
+                      tech or "no stack fingerprint yet")
 
         self._phase("waf", "WAF/CDN detection")
         self.info["waf"] = detect_waf(self.client)
+        self._step_ev("WAF/CDN detection", "completed",
+                      ", ".join(self.info["waf"]) or "none detected")
 
         if self.use_toolchain:
             self._phase("toolchain", "External toolchain (nmap/nuclei/ffuf/whatweb)")
@@ -320,6 +326,7 @@ class PentestAgent:
         for note in self.research.notes[before:]:
             hits = f" — {len(note.hits)} hit(s)" if note.hits else ""
             print(f"    [research:{note.trigger}] {note.query} ({note.status}){hits}")
+            self._decide(f"researched {note.query} ({note.status}){hits}")
 
     def post_research_phase(self) -> None:
         """Research after the waves: uncharted techniques + the empty-engagement rule.
@@ -342,6 +349,9 @@ class PentestAgent:
         self._phase("enum", "Endpoint enumeration & input surface")
         enum_findings, endpoints, surface = enumerate_endpoints(self.client, max_depth=self.max_depth)
         self.findings.extend(enum_findings)
+        self._found(enum_findings)
+        self._step_ev("Endpoint enumeration", "completed",
+                      f"{len(endpoints)} endpoint(s), {len(surface)} input surface(s)")
         self.info["endpoints"] = endpoints
         self.info["surface"] = surface
 
@@ -366,6 +376,7 @@ class PentestAgent:
             from .whitebox import source_campaign
             wb = source_campaign(self)
             self.findings.extend(wb)
+            self._found(wb)
             endpoints = self.info["endpoints"]  # source_campaign feeds it
             confirmed = [f for f in wb if f.confidence == "confirmed"]
             print(f"    [whitebox] {len(wb)} lead(s), {len(confirmed)} live-verified")
@@ -375,6 +386,8 @@ class PentestAgent:
         self._phase("auth", "Authenticated session (self-register + login)")
         self.session = Session(self.client).attempt(surface, endpoints)
         if self.session.authenticated:
+            self._step_ev("Authenticated session", "completed",
+                          "logged in — auth-gated modules armed")
             self.session.apply_to_client()
             # Stateful auth-retry: any 401/403 from an auth-gated module now
             # auto-retries with the session's Bearer JWT.
@@ -382,6 +395,8 @@ class PentestAgent:
             print(f"    [auth] authenticated as {self.session.email}"
                   f"{' (JWT held)' if self.session.jwt else ''}")
         else:
+            self._decide("no authenticated session — auth modules run "
+                         "unauthenticated (UNKNOWN, never assumed safe)")
             print("    [auth] no authenticated session (auth modules run unauthenticated)")
         # Operator-supplied credentials (--auth / ZERODAY_AUTH_CREDS): log in as
         # the real user when self-registration didn't get us in.
@@ -405,6 +420,7 @@ class PentestAgent:
         this stack, (3) a warm-start recall of prior confirmed wins.
         """
         self._phase("reason", "Reasoning: build target model & hypotheses")
+        self._think(f"modeling {self.target} — stack, surface, prior findings")
         reasoner = ReasoningEngine(self.llm)
         reasoning = reasoner.analyze(self.info, self.target, prior=self.findings)
         hypotheses = reasoning["hypotheses"]
@@ -432,6 +448,8 @@ class PentestAgent:
                     for w in wins]
                 print(f"    [learn] warm start: {len(wins)} prior confirmed win(s) recalled")
 
+        self._decide(f"{len(hypotheses)} hypothesis(es): " +
+                     ", ".join(h.attack_class for h in hypotheses[:8]))
         self._phase("decide", "Decision: prioritize attack plan")
         decision = DecisionEngine()
         learned = self.learning.module_weights(self._stack_sig) if self.learning else None
@@ -452,6 +470,9 @@ class PentestAgent:
             plan = [s for s in plan if s.module in allowed]
             print(f"    [focus] deep-targeting '{self.focus}': "
                   f"{len(plan)} module(s) in scope")
+        self._decide(f"attack plan: {len(plan)} module(s) in order — " +
+                     ", ".join(s.module for s in plan[:10]) +
+                     ("…" if len(plan) > 10 else ""))
         self._store_trace(reasoning, hypotheses, plan, decision)
         return plan
 
@@ -531,6 +552,7 @@ class PentestAgent:
         impacts = run_chains(self.client, self.findings,
                              max_steps_per_finding=max_steps_per_finding)
         self.findings.extend(impacts)
+        self._found(impacts)
 
         # Impact → research: a version string pulled through a chain is ground
         # truth for a targeted CVE lookup.
@@ -544,6 +566,7 @@ class PentestAgent:
         # Composition: chains of small proven findings into big attack paths.
         composed = compose_chains(self.findings)
         self.findings.extend(composed)
+        self._found(composed)
         for c in composed:
             print(f"    [chain] composed {c.title.split('—')[0].strip()} "
                   f"({len([t for t in c.tags if t.startswith('chain:')])} links, "
@@ -571,11 +594,13 @@ class PentestAgent:
             return []
         self._phase("exploit", "Exploitation: escalate confirmed findings to impact")
         from .exploit import exploit_findings
+        self._think("escalating confirmed findings to demonstrated impact")
         escalations = exploit_findings(
             self.client, list(self.findings),
             session=self.session, browser=self.browser,
         )
         self.findings.extend(escalations)
+        self._found(escalations)
         for e in escalations:
             print(f"    [exploit] {e.title}")
         if not escalations:
@@ -584,7 +609,13 @@ class PentestAgent:
 
     def finalize(self) -> dict:
         """Dedupe, attach PoCs, write reports, and return the result dict."""
-        return self._finalize()
+        self._phase("report", "Report: dedupe, PoCs, evidence files")
+        result = self._finalize()
+        from .livefeed import tally_text
+        self._emit({"type": "tally",
+                    "text": tally_text(self.findings) +
+                            f" · reports in {self.out_dir}/"})
+        return result
 
     def _run_toolchain(self) -> None:
         split = urlsplit(self.target)
@@ -627,8 +658,28 @@ class PentestAgent:
 
         state = {"calls": 0, "misses": 0}
         collected: list[Finding] = []  # survives a TargetDown abort
+        total = len(names)
+        started: dict[str, float] = {}
+        import time as _t
+
+        def on_module_start(name: str) -> None:
+            started[name] = _t.monotonic()
+            idx = names.index(name) + 1 if name in names else None
+            self._emit({"type": "module", "name": name, "state": "running",
+                        "index": idx, "total": total,
+                        "detail": f"{label} vs {self.target}"})
 
         def on_module(name: str, findings: list[Finding]) -> None:
+            dur = _t.monotonic() - started.pop(name, _t.monotonic())
+            idx = names.index(name) + 1 if name in names else None
+            self._found(findings)
+            err = engine.errors.get(name)
+            self._emit({"type": "module", "name": name,
+                        "state": "failed" if err and not findings else "completed",
+                        "index": idx, "total": total, "duration_s": round(dur, 2),
+                        "detail": (err[:120] if err and not findings else
+                                   f"{len(findings)} finding(s)" if findings
+                                   else "no findings — not proof of safety")})
             n = len(findings)
             collected.extend(findings)
             rec = self._module_ledger.setdefault(name, {"runs": 0, "findings": 0})
@@ -656,7 +707,8 @@ class PentestAgent:
                     raise TargetDown()
 
         try:
-            result = engine.run(ctx, names=names, on_module=on_module)
+            result = engine.run(ctx, names=names, on_module=on_module,
+                                on_module_start=on_module_start)
         except TargetDown:
             # engine.run's internal list is lost on raise — return the findings
             # streamed through on_module instead.
@@ -668,6 +720,9 @@ class PentestAgent:
         retried: list[str] = []
         for name in list(engine.errors):
             retried.append(name)
+            self._decide(f"module {name} errored — retrying once before "
+                         "marking it UNKNOWN")
+            on_module_start(name)
             again = engine.run_module(name, ctx)
             result.extend(again)
             on_module(name, again)
@@ -710,8 +765,11 @@ class PentestAgent:
         reasoner = ReasoningEngine(self.llm)
         pivots = reasoner.pivot(self.info, self.target, self.findings)
         if not pivots:
+            self._decide("pivot: no follow-ups proposed — converged")
             print("    [pivot] no follow-ups proposed — converged")
             return
+        self._decide(f"pivoting on {len(pivots)} lead(s): " +
+                     ", ".join(sorted({h.attack_class for h in pivots})[:8]))
 
         # Build a narrow, targeted context from the pivot sinks so modules aim
         # at exactly the endpoint/parameter the pivot named.
@@ -1078,11 +1136,41 @@ class PentestAgent:
 
     # ------------------------------------------------------------ progress
 
+    def _emit(self, event: dict) -> None:
+        """Fine-grained live event -> UI (dict protocol; legacy (key,label)
+        callbacks still work for phase events). Never breaks a hunt."""
+        cb = getattr(self, "on_event", None)
+        if cb is None:
+            return
+        try:
+            cb(event)
+        except TypeError:
+            try:
+                cb(event.get("key", event.get("type", "step")),
+                   event.get("label") or event.get("name") or "")
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _step_ev(self, name, state, detail="", **kw):
+        self._emit({"type": "step", "name": name, "state": state,
+                    "detail": detail, **kw})
+
+    def _think(self, text):
+        self._emit({"type": "thinking", "text": text})
+
+    def _decide(self, text):
+        self._emit({"type": "decision", "text": text})
+
+    def _found(self, findings):
+        for f in findings or []:
+            self._emit({"type": "finding",
+                        "severity": getattr(f, "severity", "info"),
+                        "title": getattr(f, "title", "?"),
+                        "endpoint": getattr(f, "endpoint", ""),
+                        "confidence": getattr(f, "confidence", "suspected")})
+
     def _phase(self, key: str, label: str) -> None:
         print(f"\n[=] {label}")
-        cb = getattr(self, "on_event", None)
-        if cb is not None:
-            try:
-                cb(key, label)
-            except Exception:
-                pass  # a UI callback must never break an engagement
+        self._emit({"type": "phase", "key": key, "label": label})

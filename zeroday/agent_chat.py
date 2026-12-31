@@ -542,6 +542,8 @@ class AgentChat:
             return None, None
         if self._agent is not None and \
                 getattr(self._agent, "target", None) == target:
+            if on_event is not None:
+                self._agent.on_event = self._agent_event_forwarder(on_event)
             # Source root may have been pinned after the agent was built.
             if self.session.source_root and \
                     getattr(self._agent, "source_dir", None) != \
@@ -556,25 +558,8 @@ class AgentChat:
         kwargs.setdefault("llm", self.llm)
         kwargs.setdefault("source_dir", self.session.source_root)
         if on_event is not None:
-            seen = {"n": 0}
-
-            def _phase(key, label, _ev=on_event, _seen=seen):
-                self._check_cancel()
-                self._step(_ev, label, "running")
-                # Stream findings into chat as phases produce them, so a
-                # hunt is watched in real time, not only summarized after.
-                agent = self._agent
-                findings = getattr(agent, "findings", []) or []
-                for f in findings[_seen["n"]:]:
-                    self._emit(_ev, {
-                        "type": "finding",
-                        "severity": getattr(f, "severity", "info"),
-                        "title": redact(getattr(f, "title", "?")),
-                        "endpoint": redact(getattr(f, "endpoint", "")),
-                        "confidence": getattr(f, "confidence", "suspected"),
-                    })
-                _seen["n"] = len(findings)
-            kwargs.setdefault("on_event", _phase)
+            kwargs.setdefault("on_event",
+                              self._agent_event_forwarder(on_event))
         if self._agent_factory is not None:
             agent = self._agent_factory(target, **kwargs)
         else:
@@ -583,6 +568,33 @@ class AgentChat:
         self._agent = agent
         self._executor = self._make_executor(agent)
         return agent, self._executor
+
+    def _agent_event_forwarder(self, on_event):
+        """PentestAgent dict events -> chat on_event, redacted, live.
+        Findings arrive the moment a module produces them (agent._found),
+        not at phase boundaries."""
+        seen: set = set()
+
+        def _forward(event, label=None):
+            self._check_cancel()
+            if isinstance(event, dict):
+                if event.get("type") == "finding":
+                    seen.add((event.get("title"), event.get("endpoint")))
+                self._emit(on_event, event)
+            else:  # legacy (key, label)
+                self._emit(on_event, {"type": "phase", "key": event,
+                                      "label": label or ""})
+            # Safety net: any finding on the agent not yet shown streams now.
+            for f in getattr(self._agent, "findings", []) or []:
+                key = (getattr(f, "title", "?"), getattr(f, "endpoint", ""))
+                if key not in seen:
+                    seen.add(key)
+                    self._emit(on_event, {
+                        "type": "finding",
+                        "severity": getattr(f, "severity", "info"),
+                        "title": key[0], "endpoint": key[1],
+                        "confidence": getattr(f, "confidence", "suspected")})
+        return _forward
 
     def _make_executor(self, agent):
         if self._executor_factory is not None:
@@ -658,8 +670,15 @@ class AgentChat:
     def _execute_tool(self, name: str, args: dict, on_event=None) -> dict:
         """Run one tool (chat-level or ToolExecutor) with events + redaction."""
         self._check_cancel()
+        detail = ", ".join(f"{k}={str(v)[:60]}" for k, v in
+                           list((args or {}).items())[:3]
+                           if k not in ("command", "code", "content"))
+        if name in ("run_command", "create_tool"):
+            detail = name  # never echo shell/code into the feed
         self._emit(on_event, {"type": "tool", "name": name,
-                              "state": "running", "result": ""})
+                              "state": "running", "result": "",
+                              "detail": redact(detail)[:140]})
+        _t0 = time.monotonic()
         try:
             result = self._execute_tool_inner(name, args or {}, on_event)
         except _Cancelled:
@@ -676,7 +695,8 @@ class AgentChat:
                       result.get("count") or result.get("total") or
                       result.get("findings_so_far") or "")[:120]
         self._emit(on_event, {"type": "tool", "name": name, "state": state,
-                              "result": summary})
+                              "result": summary, "detail": summary,
+                              "duration_s": round(time.monotonic() - _t0, 2)})
         return result
 
     def _execute_tool_inner(self, name: str, args: dict, on_event) -> dict:
@@ -742,6 +762,9 @@ class AgentChat:
         self.session.target = target
         agent, _executor = self._ensure_agent(on_event)
         self._check_cancel()
+        self._emit(on_event, {"type": "thinking",
+                              "text": f"hunting {target} — recon first, "
+                                      "then attack what recon proves exists"})
         result = agent.run()
         rows = self._findings_summary()
         paths = (result or {}).get("paths") or {}
@@ -875,6 +898,8 @@ class AgentChat:
         trace: list[str] = []
         for _ in range(self.max_tool_iterations):
             self._check_cancel()
+            self._emit(on_event, {"type": "thinking",
+                                  "text": "waiting for model…"})
             self._step(on_event, "Waiting for model", "waiting")
             resp = self.llm.chat(messages, tools=schemas, temperature=0.3,
                                  max_tokens=2000)
@@ -912,6 +937,8 @@ class AgentChat:
                     gate.data["tool_trace"] = trace
                     return gate
                 trace.append(name)
+                self._emit(on_event, {"type": "decision",
+                                      "text": f"model chose tool: {name}"})
                 result = self._execute_tool(name, args, on_event)
                 wrapped = (f'<tool-output nonce="{nonce}" name="{name}">\n'
                            f'{json.dumps(result, default=str)[:8000]}\n'
@@ -960,6 +987,10 @@ class AgentChat:
             result = AgentChatResult(
                 f"⚠ {type(e).__name__}: {redact(e)[:240]}",
                 intent=intent.name, ok=False)
+        if result.needs_approval and result.approval is not None:
+            self._emit(on_event, {"type": "approval",
+                                  "text": f"{result.approval.action}: "
+                                          f"{result.approval.detail}"})
         result.text = redact(result.text)
         self.session.history.append({"role": "user",
                                      "content": redact(text)[:4000]})

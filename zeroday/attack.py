@@ -143,11 +143,14 @@ class AttackEngine:
         ctx: AttackContext,
         names: list[str] | None = None,
         on_module: Callable[[str, list[Finding]], None] | None = None,
+        on_module_start: Callable[[str], None] | None = None,
     ) -> list[Finding]:
         """Run the given modules (all by default) in order; return all findings."""
         selected = names if names is not None else self.names()
         findings: list[Finding] = []
         for name in selected:
+            if on_module_start:
+                on_module_start(name)
             result = self.run_module(name, ctx)
             findings.extend(result)
             if on_module:

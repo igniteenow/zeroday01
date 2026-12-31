@@ -331,14 +331,16 @@ def _run_agent_chat(argv: list[str]) -> int:
     ctl = AgentChat(llm=brain, target=target, source_root=source,
                     session_id=session_id,
                     require_approval=require_approval)
-    result = ctl.handle(message)
+    from .livefeed import print_event
+    result = ctl.handle(message, on_event=print_event)
     print(_clean(result.text))
     if result.needs_approval and sys.stdin.isatty():
         try:
             answer = input("Approve? [y/N] ").strip().lower()
         except (EOFError, KeyboardInterrupt):
             answer = ""
-        result = ctl.handle("yes" if answer in ("y", "yes") else "no")
+        result = ctl.handle("yes" if answer in ("y", "yes") else "no",
+                            on_event=print_event)
         print(_clean(result.text))
     return 0 if result.ok else 1
 
@@ -603,6 +605,8 @@ def _main_impl(argv: list[str] | None = None) -> int:
               f"{len(summary['cycles'])} cycle(s) completed")
         return 0
 
+    from .livefeed import print_event
+    agent_kwargs.setdefault("on_event", print_event)
     agent = PentestAgent(args.target, **agent_kwargs)
 
     if args.interactive:

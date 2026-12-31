@@ -159,7 +159,24 @@ class Deck(App):
         Binding("ctrl+c", "quit", "quit", show=False),
         Binding("ctrl+l", "clear_chat", "clear", show=False),
         Binding("tab", "toggle_activity", "activity", show=False),
+        Binding("pageup", "scroll_up", "scroll up", show=False),
+        Binding("pagedown", "scroll_down", "scroll down", show=False),
     ]
+
+    def run(self, *args, mouse: bool = False, **kwargs):
+        # Mouse capture OFF: SGR mouse reports leaked into the composer as
+        # typed numbers in Kali/Windows Terminal. PgUp/PgDn scroll chat.
+        return super().run(*args, mouse=mouse, **kwargs)
+
+    def action_scroll_up(self) -> None:
+        t = self._transcript()
+        if t is not None:
+            t.scroll_page_up(animate=False)
+
+    def action_scroll_down(self) -> None:
+        t = self._transcript()
+        if t is not None:
+            t.scroll_page_down(animate=False)
 
     def __init__(self, target: str | None = None,
                  source_root: str | None = None, agent_chat=None,
@@ -183,6 +200,11 @@ class Deck(App):
         self._wide = True
         self._last_footer = ""
         self._hunt_steps: dict[int, object] = {}  # turn node id -> live step node
+        self._live = None        # live-feed status row (spinner + tally)
+        self._live_since = None  # monotonic start of current work
+        self._live_phase = ""
+        self._live_findings: list[dict] = []
+        self._spin_i = 0
 
     # ------------------------------------------------------------ layout
 
@@ -315,19 +337,43 @@ class Deck(App):
 
     def _paint_footer(self) -> None:
         activity = self._current_activity()
+        if self._live_since is not None:
+            from .livefeed import SPINNER, tally_text
+            self._spin_i += 1
+            spin = SPINNER[self._spin_i % len(SPINNER)]
+            elapsed = time.monotonic() - self._live_since
+            tally = tally_text(self._live_findings) if self._live_findings else ""
+            activity = (f"{spin} {self._live_phase or 'working'} · "
+                        f"{elapsed:.0f}s" + (f" · {tally}" if tally else "")
+                        + (f" · {activity}" if activity else ""))
         info = getattr(self, "_welcome_info_cache", {}) or {}
         state = "hunting" if self.state == "hunting" else "ready"
-        text = (f"[{STATUS_GOOD}]● {state}[/] [{MUTED}]· {self._brain_label()} "
-                f"· target {self.target or 'none'} · jobs {info.get('jobs', 0)} "
-                f"· daemon {info.get('daemon', 'off')}  |  Enter send · "
-                f"Ctrl+J newline · Tab activity · ^C quit · ^L clear · /help[/]")
-        if activity:
-            text += f"  [{ACCENT}]{activity}[/]"
+        if self._live_since is not None and activity:
+            # Live hunt: spinner/phase/elapsed/tally FIRST, never truncated.
+            from rich.markup import escape as _esc
+            text = (f"[{ACCENT}]{_esc(activity)}[/] [{MUTED}]| target "
+                    f"{self.target or 'none'} · PgUp/PgDn scroll · "
+                    f"stop = cancel · ^C quit[/]")
+        else:
+            text = (f"[{STATUS_GOOD}]● {state}[/] [{MUTED}]· {self._brain_label()} "
+                    f"· target {self.target or 'none'} · jobs {info.get('jobs', 0)} "
+                    f"· daemon {info.get('daemon', 'off')}  |  Enter send · "
+                    f"Ctrl+J newline · Tab activity · ^C quit · ^L clear · /help[/]")
+            if activity:
+                text += f"  [{ACCENT}]{activity}[/]"
         if text != self._last_footer:
             self._last_footer = text
             self.query_one("#footer", Static).update(text)
 
     def _tick(self) -> None:
+        if self._live is not None and self._live_since is not None:
+            from .livefeed import SPINNER, tally_text
+            spin = SPINNER[int(time.monotonic() * 8) % len(SPINNER)]
+            elapsed = time.monotonic() - self._live_since
+            tally = tally_text(self._live_findings)
+            self._live.update(Text(
+                f"{spin} working — {self._live_phase or 'thinking'} · "
+                f"{elapsed:.0f}s elapsed · {tally}", style=ACCENT))
         # Keep elapsed timers moving on live steps even when no event arrives.
         for node in self._walk_steps():
             d = node.data or {}
@@ -454,6 +500,29 @@ class Deck(App):
         t.mount(Static(Text.from_markup(text), classes="sys-row"))
         t.scroll_end(animate=False)
 
+    def _feed(self, event: dict) -> None:
+        """One live step line in Chat (Robo/Hermes feed) + tally tracking."""
+        from .livefeed import format_markup, format_plain, no_color
+        if event.get("type") == "phase":
+            self._live_phase = event.get("label", "")
+        if event.get("type") == "finding":
+            self._live_findings.append(event)
+        t = self._transcript()
+        if t is None:
+            return
+        if no_color():
+            row = Static(Text(format_plain(event)), classes="sys-row feed-row")
+        else:
+            row = Static(Text.from_markup(format_markup(event)),
+                         classes="sys-row feed-row")
+        row._raw = format_plain(event)  # type: ignore[attr-defined]
+        # Keep feed above the live spinner row when present.
+        if self._live is not None:
+            t.mount(row, before=self._live)
+        else:
+            t.mount(row)
+        t.scroll_end(animate=False)
+
     def _add_turn(self, role: str, text: str = "") -> Static | None:
         """Mount a labeled You/Assistant turn; returns the body widget.
 
@@ -576,6 +645,19 @@ class Deck(App):
         steps: dict[str, object] = {}
         streamed: list[str] = []
 
+        def _begin_live():
+            self._live_findings = []
+            self._live_phase = "thinking"
+            self._live_since = time.monotonic()
+            t = self._transcript()
+            if t is not None:
+                self._live = Static(Text("⠋ working…", style=ACCENT),
+                                    classes="sys-row")
+                self._live._raw = "working…"  # type: ignore[attr-defined]
+                t.mount(self._live)
+                t.scroll_end(animate=False)
+        self.call_from_thread(_begin_live)
+
         def on_event(event: dict) -> None:
             kind = event.get("type")
             if kind == "stream":
@@ -583,25 +665,20 @@ class Deck(App):
                 self.call_from_thread(self._update_turn, body,
                                       "".join(streamed))
                 return
-            if kind == "finding":
-                from types import SimpleNamespace
-                self.call_from_thread(self.add_finding_rows, [SimpleNamespace(
-                    severity=event.get("severity", "info"),
-                    title=event.get("title", "?"),
-                    endpoint=event.get("endpoint", ""))])
-                return
-            if kind in ("step", "tool"):
-                name = event.get("name") or kind
-                if kind == "tool":
-                    name = f"tool: {name}"
-                node = steps.get(name)
-                if node is None or event.get("state") == "running" and \
-                        (node.data or {}).get("state") in (
-                            "completed", "failed", "cancelled"):
-                    node = self._a_step(turn, name)
-                    steps[name] = node
-                self._a_set(node, event.get("state") or "running",
-                            event.get("result") or None)
+            # EVERY step shows live in Chat, as it happens.
+            self.call_from_thread(self._feed, event)
+            if kind in ("step", "tool", "module", "phase", "thinking",
+                        "decision", "finding", "approval", "tally"):
+                from .livefeed import format_plain
+                name = format_plain(event)[:72]
+                node = self._a_step(turn, name)
+                state = event.get("state") or (
+                    "completed" if kind in ("finding", "decision",
+                                            "tally", "phase") else "running")
+                if kind == "approval":
+                    state = "waiting"
+                self._a_set(node, state,
+                            event.get("detail") or event.get("result") or None)
 
         buf = io.StringIO()
         try:
@@ -619,14 +696,7 @@ class Deck(App):
             findings = (result.data or {}).get("findings") or []
             if findings and result.intent == "hunt":
                 self.hunts_done += 1
-                rows = []
-                for f in findings:
-                    from types import SimpleNamespace
-                    rows.append(SimpleNamespace(
-                        severity=f.get("severity", "info"),
-                        title=f.get("title", "?"),
-                        endpoint=f.get("endpoint", "")))
-                self.call_from_thread(self.add_finding_rows, rows)
+                # Findings were already shown live, as found — no end dump.
         except Exception as e:  # a failed task restores the draft, never dies
             done = self._a_step(turn, "Reply complete")
             self._a_set(done, "failed", type(e).__name__)
@@ -634,6 +704,13 @@ class Deck(App):
                                   _actionable(f"{type(e).__name__}: {e}"))
         finally:
             self.state = "idle"
+            def _end_live():
+                self._live_since = None
+                if self._live is not None:
+                    self._live.remove()
+                    self._live = None
+                self._paint_footer()
+            self.call_from_thread(_end_live)
             self.call_from_thread(self._set_idle)
 
     def _handle(self, text: str) -> None:

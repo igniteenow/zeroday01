@@ -153,7 +153,10 @@ class WatchDaemon:
         cycle = state["cycles"] + 1
         started = time.time()
         try:
-            agent = PentestAgent(self.target, **self.agent_kwargs)
+            from .livefeed import print_event
+            kwargs = dict(self.agent_kwargs)
+            kwargs.setdefault("on_event", print_event)
+            agent = PentestAgent(self.target, **kwargs)
             result = agent.run()
             cur_sig = _signature(result["findings"])
             cur_endpoints = list(result["info"].get("endpoints") or [])
