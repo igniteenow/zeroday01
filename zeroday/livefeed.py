@@ -342,6 +342,7 @@ class CalmFeed:
         self._last_decision = ""
         self._current: tuple[str, float] | None = None  # spinner line
         self._confirmed = 0
+        self._validator = {"proposed":0,"confirmed":0,"downgraded":0}
         self._leads = 0
         self._hardening = 0
 
@@ -402,6 +403,14 @@ class CalmFeed:
         if self._skills:
             parts.append(f"🧩 {self._skills} playbook(s) matched the surface "
                          "and reordered the plan (detail in Activity).")
+        if self._validator["proposed"]:
+            v = self._validator
+            parts.append(
+                f"✓ Validator checked {v['proposed']} proposed finding(s): "
+                f"{v['confirmed']} confirmed by proof, "
+                f"{v['downgraded']} downgraded — discovery never "
+                "validates itself.")
+            self._validator = {"proposed": 0, "confirmed": 0, "downgraded": 0}
         if self._decisions >= 3:
             nxt = f" Latest: {_clip(self._last_decision, 120)}" \
                 if self._last_decision else ""
@@ -548,9 +557,14 @@ class CalmFeed:
         if kind in ("narration", "grouped", "summary"):
             self._say(out, str(event.get("text") or ""), kind=kind)
             return out
+        if kind == "validator" and event.get("proposed") is not None:
+            # Per-batch verdicts aggregate into the phase summary.
+            for k in self._validator:
+                self._validator[k] += int(event.get(k) or 0)
+            return out
         if kind in ("coordinator", "validator"):
-            # Coordinator/validator narration is already summary-shaped
-            # (one line per wave/verdict batch, never per worker).
+            # Coordinator narration is already summary-shaped (one line
+            # per wave, never per worker).
             self._say(out, str(event.get("text") or ""), kind=kind)
             return out
         if kind == "worker":

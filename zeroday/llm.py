@@ -490,6 +490,63 @@ def fallback_llm(timeout: float = 60.0) -> "LLM | None":
     )
 
 
+def secondary_llm(timeout: float = 60.0) -> "LLM | None":
+    """The alloy second model, when configured.
+
+    Env wins: ``PENTEST_LLM_SECONDARY_API_KEY`` / ``_BASE_URL`` /
+    ``_MODEL`` / ``_PROVIDER``. Otherwise the ``secondary_*`` fields of
+    ``~/.zeroday/config.json`` (key via ``secondary_api_key_env`` name
+    preferred). Returns ``None`` when unconfigured — single-model mode
+    is unchanged. A keyless local endpoint (Ollama-style base URL with
+    a model) counts as configured.
+    """
+    key = _env("PENTEST_LLM_SECONDARY_API_KEY")
+    base = _env("PENTEST_LLM_SECONDARY_BASE_URL")
+    model = _env("PENTEST_LLM_SECONDARY_MODEL")
+    provider = _env("PENTEST_LLM_SECONDARY_PROVIDER")
+    if not (key or base or model):
+        try:
+            from .config import load_config, resolve_api_key
+            cfg = load_config()
+            provider = provider or str(cfg.get("secondary_provider") or "")
+            model = model or str(cfg.get("secondary_model") or "")
+            base = base or str(cfg.get("secondary_base_url") or "")
+            key = resolve_api_key({
+                "api_key": cfg.get("secondary_api_key") or "",
+                "api_key_env": cfg.get("secondary_api_key_env") or ""})
+        except Exception:
+            pass
+    if not (key or (base and model) or provider == "ollama"):
+        return None
+    return LLM(api_key=key or "ollama", base_url=base, model=model,
+               provider=provider or "custom", timeout=timeout)
+
+
+def alloy_models(primary=None, timeout: float = 60.0) -> list:
+    """[(name, llm)] roster for the coordinator.
+
+    Primary first (a router contributes its first two enabled engines),
+    then the configured secondary. One entry = single-model mode,
+    zero = deterministic. Names are labels only, never keys.
+    """
+    roster: list = []
+    engines = getattr(primary, "engines", None)
+    if engines:
+        for i, engine in enumerate(engines):
+            if getattr(engine, "enabled", False):
+                roster.append((f"primary-{i + 1}" if i else "primary",
+                               engine))
+            if len(roster) >= 2:
+                break
+    elif primary is not None and getattr(primary, "enabled", False):
+        roster.append(("primary", primary))
+    if len(roster) < 2:
+        secondary = secondary_llm(timeout=timeout)
+        if secondary is not None and getattr(secondary, "enabled", False):
+            roster.append(("secondary", secondary))
+    return roster[:2]
+
+
 # --------------------------------------------------------------------------- #
 # Multi-engine router
 # --------------------------------------------------------------------------- #

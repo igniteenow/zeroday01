@@ -121,6 +121,15 @@ def load_config() -> dict:
         # "markers": [...], "role": "user"}} — env var NAMES only,
         # never credential values (see zeroday.identities).
         "identities": {},
+        # Alloy second model (phase 4): when set, coordinator workers
+        # alternate objectives between primary and secondary while the
+        # coordinator transfers proven facts. Env PENTEST_LLM_SECONDARY_*
+        # wins over these. Key via env-ref name, never required on disk.
+        "secondary_provider": "",
+        "secondary_model": "",
+        "secondary_base_url": "",
+        "secondary_api_key": "",
+        "secondary_api_key_env": "",
     }
     try:
         data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))

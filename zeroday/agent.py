@@ -1721,57 +1721,22 @@ class PentestAgent:
         self._run_attack_plan(plan)
 
     def _run_fleet_wave(self) -> None:
-        """XBOW-shaped attack wave: one short-lived worker per module, each in
-        an isolated client session, coordinated + ledger-deduped."""
-        from .fleet import run_fleet
-        from .http_client import HttpClient
+        """XBOW-shaped attack wave via the coordinator (phase 4).
 
-        def make_ctx(task):
-            # Fresh session per worker — but seeded with the parent's cookie
-            # jar: recon-phase auth must survive into workers, while worker
-            # side effects stay isolated.
-            # Clone: shared governor/budget/scope, cookies carried over.
-            client = self.client.clone()
-            return AttackContext(
-                client=client,
-                surface=self.info.get("surface", []),
-                endpoints=self.info.get("endpoints", []),
-                info=self.info,
-                raw=None,
-                llm=self.llm,
-                target=self.target,
-                config={"enable_race": self.enable_race},
-                browser=self.browser,
-                session=self.session,
-                oast=self.oast,
-            )
-
-        result = run_fleet(make_ctx,
-                           [s["path"] for s in self.info.get("surface", [])][:12],
-                           max_workers=4)
-        self.findings.extend(result["findings"])
-        # Coverage honesty: the ledger records every module the fleet ran.
-        for name, count in result.get("module_runs", {}).items():
-            rec = self._module_ledger.setdefault(name, {"runs": 0, "findings": 0})
-            rec["runs"] += count
-        # Dual graph: fleet coverage cells + anchored findings.
-        self._record_graph_surface()
-        _fleet_modules = list(result.get("module_runs", {}))
-        _fleet_paths = list(self.info.get("endpoints") or [])
-        def _fleet_graph(g):
-            for _name in _fleet_modules:
-                for _p in _fleet_paths:
-                    g.record_coverage(self.target, _p, _name,
-                                      hunt_id=self.hunt_id, commit=False)
-            g.commit()
-        self._graph_write(_fleet_graph)
-        self._found(result["findings"])
+        --fleet used to run a separate fleet engine; it now runs the
+        same coordinator+objective-worker wave as the normal attack
+        phase (fresh contexts, budgets, retries, alloy, validator,
+        coverage/dedupe/graph/ledger), over every registered module.
+        """
+        from .attack import module_names
+        names = module_names()
+        if self.enable_race is False:
+            names = [n for n in names if n != "race_condition"]
+        result = self._run_modules(names, self._make_ctx(), label="fleet")
+        self.findings.extend(result)
         self._emit_coverage("after fleet wave")
-        print(f"    [fleet] {result['tasks_run']} task(s), "
-              f"{len(result['findings'])} finding(s), "
-              f"{len(result['worker_errors'])} worker error(s)")
-        for name, err in result["worker_errors"][:5]:
-            print(f"    [fleet] worker {name}: {err[:100]}")
+        print(f"    [fleet] coordinator wave: {len(names)} objective(s), "
+              f"{len(result)} finding(s)")
 
     def pivot_phase(self) -> None:
         """Run one pivot wave: findings become targeted follow-ups."""
@@ -1994,7 +1959,7 @@ class PentestAgent:
             self._module_requested.setdefault(name, set()).update(
                 requested)
 
-    def _run_modules(self, names: list[str], ctx: AttackContext, label: str = "attack") -> list[Finding]:
+    def _run_modules(self, names: list[str], ctx: AttackContext, label: str = "attack", plan_meta: dict | None = None) -> list[Finding]:
         self._ensure_dedupe_state()
         engine = AttackEngine()
         if self.enable_race is False:
@@ -2350,72 +2315,145 @@ class PentestAgent:
         use_parallel = workers > 1 and ctx is not None \
             and len(parallel_names) > 1
 
-        def _worker_ctx(name: str):
-            """Isolated ctx per worker: cloned client (shared governor/
-            budget/scope), copied info/session. Findings, graph and feed
-            are merged back on the main thread in on_module."""
+        def _worker_ctx(name: str, objective=None, llm=None):
+            """Fresh context per objective worker: cloned client (shared
+            governor/budget/scope), copied info/session, and ONLY the
+            objective + proven facts as extra context. Serial mode keeps
+            the shared ctx (session/info side effects persist, as
+            before). Findings/graph/feed merge on the main thread."""
             import copy as _copy
             from dataclasses import replace as _dc_replace
             base = ctx_by_module.get(name) or ctx
+            if base is None:
+                return None
+            surface = list(base.surface or [])
+            if objective is not None and objective.attempt > 1:
+                # Fresh retry, different path: alternate sink order so
+                # the retry is not the identical probe sequence.
+                surface = list(reversed(surface))
+            if objective is not None and llm is not None:
+                steered = self._llm_steer(objective, llm, surface)
+                if steered is not None:
+                    surface = steered
+            config = dict(base.config or {})
+            if objective is not None:
+                config["objective"] = {
+                    "module": objective.module,
+                    "title": objective.title,
+                    "attempt": objective.attempt,
+                    "strategy": objective.strategy,
+                    "model": objective.model_name,
+                    "proven_facts": list(objective.proven_facts),
+                    "budget": {"max_steps": objective.budget.max_steps,
+                               "max_time_s": objective.budget.max_time_s,
+                               "max_requests":
+                                   objective.budget.max_requests},
+                }
+            if not use_parallel:
+                return _dc_replace(base, surface=surface, config=config,
+                                   llm=llm if llm is not None else base.llm)
             client = self.client.clone() \
                 if hasattr(self.client, "clone") else base.client
             session = _copy.copy(base.session) if base.session else None
             if session is not None:
                 session.client = client
-            return _dc_replace(base, client=client,
+            return _dc_replace(base, client=client, surface=surface,
+                               config=config,
+                               llm=llm if llm is not None else base.llm,
                                info=dict(base.info or {}),
                                session=session)
 
-        def _run_one(name: str):
+        # -- Coordinator + objective workers (XBOW shape, phase 4) -- #
+        # Every runnable module becomes ONE narrow objective with a
+        # fresh context and hard budgets; the coordinator prioritises,
+        # dispatches bounded workers, retires them, retries failures
+        # fresh with proven facts (alloy model swapped), and tracks
+        # coverage. Deterministic modules are the worker tools; an LLM
+        # worker steers high-priority objectives when a brain exists.
+        from .coordinator import Budget as _Budget
+        from .coordinator import Coordinator as _Coordinator
+        from .coordinator import Objective as _Objective
+        from .coordinator import WorkerResult as _WorkerResult
+        from .llm import alloy_models as _alloy_models
+        _meta = plan_meta or {}
+        _proven = tuple(
+            f"confirmed: {f.title} at {f.endpoint}"[:200]
+            for f in self.findings
+            if getattr(f, "confidence", "") == "confirmed")[-8:]
+        objectives = []
+        for _i, _name in enumerate(runnable):
+            _m = _meta.get(_name) or {}
+            _paths = tuple(endpoint_paths(
+                getattr(ctx_by_module.get(_name) or ctx, "endpoints", None),
+                getattr(ctx_by_module.get(_name) or ctx, "surface", None))
+                ) if ctx is not None else ()
+            objectives.append(_Objective(
+                module=_name,
+                title=(_m.get("rationale") or
+                       f"Prove or rule out {_name} on "
+                       f"{len(_paths)} surface path(s)"),
+                attack_class=_name,
+                surface_paths=_paths,
+                # Plan order is the priority tie-break (stable).
+                priority=float(_m.get("priority", 0.5)) - _i * 0.001,
+                budget=_Budget(),
+                proven_facts=_proven,
+                serial=_name in _SERIAL_ONLY or not use_parallel))
+        try:
+            _models = _alloy_models(getattr(self, "llm", None))
+        except Exception:
+            _models = []
+        coordinator = _Coordinator(
+            max_workers=workers if use_parallel else 1, max_retries=1,
+            models=_models, on_event=self._emit)
+        retried: list[str] = []
+
+        def _executor(objective, llm):
+            name = objective.module
+            if objective.attempt > 1 and name not in retried:
+                retried.append(name)
+                self._decide(f"module {name} errored — fresh worker "
+                             "retrying a different path before marking "
+                             "it UNKNOWN")
             on_module_start(name)
-            wctx = _worker_ctx(name)
+            wctx = _worker_ctx(name, objective, llm)
             captured: list[Finding] = []
+            budget_exc = None
             try:
                 engine.run(wctx, names=[name],
                            on_module=lambda n, f: captured.extend(f))
             except BudgetExceeded as e:
-                return name, captured, wctx, e
-            return name, captured, wctx, None
+                budget_exc = e
+            error = None if budget_exc is not None else \
+                engine.errors.get(name)
+            requests_used = None
+            transcript = getattr(getattr(wctx, "client", None),
+                                 "transcript", None)
+            if transcript is not None and use_parallel:
+                requests_used = len(transcript)
+            return _WorkerResult(objective=objective, findings=captured,
+                                 error=error, budget_error=budget_exc,
+                                 requests_used=requests_used,
+                                 context=wctx)
+
+        def _on_result(result):
+            on_module(result.objective.module, result.findings,
+                      worker_ctx=result.context)
+            if result.budget_error is not None:
+                budget_stopped.append(result.budget_error)
 
         try:
-            if use_parallel:
-                from concurrent.futures import (ThreadPoolExecutor,
-                                                as_completed)
-                self._emit({"type": "decision",
-                            "text": f"parallel wave: {len(parallel_names)} "
-                                    f"module(s) on {workers} worker(s), "
-                                    f"{len(serial_names)} serialized "
-                                    "(timing/browser/raw)"})
-                with ThreadPoolExecutor(max_workers=workers,
-                                        thread_name_prefix="zeroday") as pool:
-                    futures = {pool.submit(_run_one, name): name
-                               for name in parallel_names}
-                    for future in as_completed(futures):
-                        name, findings, wctx, exc = future.result()
-                        on_module(name, findings, worker_ctx=wctx)
-                        if exc is not None:
-                            budget_stopped.append(exc)
-                # Serialized modules after the parallel batch, unless the
-                # budget already stopped the wave.
-                if not budget_stopped:
-                    for name in serial_names:
-                        _n, findings, wctx, exc = _run_one(name)
-                        on_module(name, findings, worker_ctx=wctx)
-                        if exc is not None:
-                            budget_stopped.append(exc)
-                            break
-            else:
-                for name in runnable:
-                    mctx = ctx_by_module.get(name)
-                    try:
-                        engine.run(mctx, names=[name],
-                                   on_module=on_module,
-                                   on_module_start=on_module_start)
-                    except BudgetExceeded as e:
-                        budget_stopped.append(e)
-                        break
+            coordinator.run(objectives, _executor, on_result=_on_result,
+                            label=label)
         except TargetDown:
             # Findings streamed through on_module stand.
+            pass
+        try:
+            self.info.setdefault("coordinator_waves", []).append({
+                "label": label, **coordinator.stats,
+                "coverage_cells": len(coordinator.coverage),
+                "proven_facts": len(coordinator.proven_facts)})
+        except Exception:
             pass
 
         # Deterministic result ordering: plan order, regardless of which
@@ -2424,38 +2462,6 @@ class PentestAgent:
         result: list[Finding] = []
         for name in names:
             result.extend(results_by_name.get(name, []))
-
-        # Coverage frontier / retry-once: a module that errored gets exactly one
-        # immediate retry. A recovery keeps its real findings; a permanent failure
-        # stays OUT of the finding list and is recorded as a stalled cell instead.
-        # Skipped entirely when the budget stopped the wave.
-        retried: list[str] = []
-        if not budget_stopped:
-            for name in sorted(engine.errors,
-                               key=lambda n: names.index(n)
-                               if n in names else len(names)):
-                retried.append(name)
-                self._decide(f"module {name} errored — retrying once before "
-                             "marking it UNKNOWN")
-                try:
-                    if use_parallel:
-                        _n, again, wctx, exc = _run_one(name)
-                        on_module(name, again, worker_ctx=wctx)
-                        if exc is not None:
-                            budget_stopped.append(exc)
-                            break
-                    else:
-                        on_module_start(name)
-                        again = engine.run_module(
-                            name, ctx_by_module.get(name) or ctx)
-                        on_module(name, again)
-                except BudgetExceeded as e:
-                    budget_stopped.append(e)
-                    break
-            # Retry findings join in plan order too.
-            result = []
-            for name in names:
-                result.extend(results_by_name.get(name, []))
 
         for name in names:
             rec = self._module_ledger.setdefault(name, {"runs": 0, "findings": 0})
@@ -2516,7 +2522,10 @@ class PentestAgent:
 
     def _run_attack_plan(self, plan) -> None:
         names = [step.module for step in plan]
-        result = self._run_modules(names, self._make_ctx(), label="attack")
+        meta = {step.module: {"priority": step.priority,
+                              "rationale": step.rationale} for step in plan}
+        result = self._run_modules(names, self._make_ctx(), label="attack",
+                                   plan_meta=meta)
         self.findings.extend(result)
         from .attack import AttackEngine
         self.info["owasp_coverage"] = AttackEngine().owasp_coverage(names)
@@ -3128,6 +3137,54 @@ class PentestAgent:
     def _decide(self, text):
         self._emit({"type": "decision", "text": text})
 
+    def _llm_steer(self, objective, llm, surface):
+        """LLM worker steering for one objective, fail-closed.
+
+        The model sees ONLY the objective, proven facts, and the
+        in-scope surface (paths+params) — fresh context, no credentials,
+        no evidence bodies. It may narrow focus to a subset of that
+        surface; anything outside the given surface is discarded
+        (scope below the model). The deterministic module still has to
+        prove any finding. Only high-priority objectives spend a call.
+        Returns a narrowed surface or None (full surface, unchanged).
+        """
+        if llm is None or not getattr(llm, "enabled", False):
+            return None
+        if getattr(objective, "priority", 0) < 0.7 or not surface:
+            return None
+        try:
+            rows = [{"path": r.get("path"), "method": r.get("method"),
+                     "params": list(r.get("params") or [])}
+                    for r in surface[:40] if isinstance(r, dict)]
+            out = llm.complete(
+                "You are a pentest worker with ONE objective. Reply with "
+                "JSON only: {\"focus_paths\": [paths from the list], "
+                "\"why\": \"one sentence\"}. Choose at most 8 paths most "
+                "likely to prove the objective. Never invent paths.",
+                f"Objective: {objective.title}\n"
+                f"Module/tool: {objective.module}\n"
+                f"Proven facts: {list(objective.proven_facts)}\n"
+                f"Surface: {rows}",
+                temperature=0.2, max_tokens=300)
+            data = llm.parse_json(out) if out else None
+            focus = [str(x) for x in (data or {}).get("focus_paths") or []]
+            allowed = {r.get("path") for r in surface
+                       if isinstance(r, dict)}
+            focus = [x for x in focus if x in allowed][:8]
+            if not focus:
+                return None
+            narrowed = [r for r in surface
+                        if r.get("path") in focus
+                        or re.search(r"/(login|register|signup|auth)(/|$)",
+                                     str(r.get("path") or ""))]
+            self.info.setdefault("llm_worker_steering", []).append({
+                "module": objective.module, "attempt": objective.attempt,
+                "model": objective.model_name, "focus_paths": focus,
+                "why": str((data or {}).get("why") or "")[:200]})
+            return narrowed or None
+        except Exception:
+            return None
+
     def _narrate(self, template: str, label: str = "") -> None:
         """Plain-English colleague narration for chat.
 
@@ -3181,6 +3238,15 @@ class PentestAgent:
                         "classification": getattr(f, "classification", "lead"),
                         "stable_id": getattr(f, "stable_id", ""),
                         "confidence": getattr(f, "confidence", "suspected")})
+        # Validator stage (explicit, separate from discovery): the gate
+        # re-checks every proposed batch and emits its own verdict
+        # event (aggregated in chat, full detail in Activity/report).
+        if findings:
+            try:
+                from .coordinator import validate_findings
+                validate_findings(list(findings), on_event=self._emit)
+            except Exception:
+                pass
         # Event-driven planner: confirmed findings enqueue follow-up
         # intents the moment they land, mid-hunt — dispatch is the
         # debounced planner_phase between waves / before termination.
