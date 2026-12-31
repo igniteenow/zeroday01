@@ -867,7 +867,7 @@ class ObscureFiles(AttackModule):
                 continue  # 200 without the expected content = fallback page
             if not marker and _is_html(resp):
                 continue  # no marker to trust and it is HTML: likely the SPA shell
-            findings.append(Finding(confidence="suspected", 
+            findings.append(Finding(confidence="suspected",
                 title=f"{title} (confirmed)",
                 severity="medium",
                 category="information-disclosure",
@@ -883,6 +883,62 @@ class ObscureFiles(AttackModule):
                                   response_body=resp.text[:400]),
                 tags=["obscure-files", kind, "misplaced"],
             ))
+            if kind == "terraform":
+                # An exposed main.tf means the directory is served:
+                # enumerate sibling IaC files (common names + any .tf
+                # filename the body references). Siblings are where
+                # keys live (Juice audit: networking.tf carried the
+                # RSA private key; only main.tf was probed).
+                directory = path.rsplit("/", 1)[0]
+                siblings = {"networking.tf", "variables.tf", "outputs.tf",
+                            "provider.tf", "providers.tf", "backend.tf",
+                            "security.tf", "compute.tf", "storage.tf",
+                            "database.tf", "iam.tf", "keys.tf",
+                            "terraform.tfvars"}
+                siblings |= set(re.findall(r"[\w.-]+\.tf(?:vars)?\b",
+                                           resp.text))
+                for name in sorted(siblings):
+                    spath = f"{directory}/{name}"
+                    if spath in _OBSCURE_FILES:
+                        continue
+                    surl = f"{base}{spath}"
+                    sresp = ctx.client.get(surl)
+                    if sresp is None or sresp.status_code != 200 \
+                            or not sresp.text.strip():
+                        continue
+                    if root_body and sresp.text == root_body:
+                        continue
+                    if not re.search(r'resource\s+"|provider\s+"|'
+                                     r'variable\s+"|output\s+"|'
+                                     r'PRIVATE KEY|AKIA[0-9A-Z]{16}',
+                                     sresp.text):
+                        continue
+                    has_key = "PRIVATE KEY" in sresp.text
+                    findings.append(Finding(
+                        confidence="confirmed" if has_key else "suspected",
+                        title=("Misplaced IaC file exposes a private key"
+                               if has_key else
+                               "Misplaced IaC files exposed (Terraform)"),
+                        severity="critical" if has_key else "medium",
+                        category="information-disclosure",
+                        endpoint=surl,
+                        description=(
+                            f"`{spath}` is served alongside the exposed "
+                            "Terraform entrypoint"
+                            + (" and contains a PEM private key — anyone "
+                               "can take the key and sign as the app."
+                               if has_key else
+                               " — deployment details anyone can read.")),
+                        remediation="Remove build/deploy artifacts from the web root; rotate any exposed keys.",
+                        evidence=Evidence(
+                            method="GET", url=surl, status=200,
+                            response_headers=dict(sresp.headers),
+                            response_body=("[PEM private key present; "
+                                            "redacted]" if has_key
+                                           else sresp.text[:400])),
+                        tags=["obscure-files", "terraform", "misplaced"]
+                        + (["private-key"] if has_key else []),
+                    ))
         return findings
 
 
@@ -955,10 +1011,14 @@ class FeedbackForgery(AttackModule):
 # Authenticated SSTI — template canary through profile-ish write endpoints
 # ---------------------------------------------------------------------------
 
+# Unique marker per engine: a shared marker lets a stale render from an
+# earlier canary "confirm" a later engine that never evaluated (Juice
+# audit 2026-12-31: Pug evaluated canary 1, the finding was attributed
+# to the Jinja2 canary that followed it).
 _SSTI_CANARIES = [
-    ("#{'zd'+'mark'+'er'}", "zdmarker", "Pug/Jade #{}"),
-    ("{{'zd'~'mark'~'er'}}", "zdmarker", "Jinja2/Twig {{}}"),
-    ("${'zd'.concat('marker')}", "zdmarker", "Freemarker/EL ${}"),
+    ("#{'zd'+'mark'+'erpug'}", "zdmarkerpug", "Pug/Jade #{}"),
+    ("{{'zd'~'mark'~'erjinja'}}", "zdmarkerjinja", "Jinja2/Twig {{}}"),
+    ("${'zd'.concat('markerel')}", "zdmarkerel", "Freemarker/EL ${}"),
 ]
 
 
@@ -981,7 +1041,11 @@ class AuthenticatedSSTI(AttackModule):
             if s.get("method", "GET").upper() in ("POST", "PUT") and re.search(
                     r"profile|user|account", s.get("path", ""), re.I):
                 write_paths.add("/" + s["path"].strip("/"))
-        for path in sorted(write_paths)[:3]:
+        # /profile first: a sorted cap can crowd it out depending on
+        # which surface paths were discovered (Juice run B: the module
+        # silently never probed /profile at all).
+        ordered = ["/profile"] + sorted(write_paths - {"/profile"})
+        for path in ordered[:4]:
             url = f"{base}{path}"
             for payload, marker, engine in _SSTI_CANARIES:
                 for method in ("put", "post"):
@@ -993,10 +1057,18 @@ class AuthenticatedSSTI(AttackModule):
                         resp = sender(url, headers=sess.auth_headers, **kw)
                         if resp is not None and resp.status_code < 400:
                             break
+                    if resp is None or resp.status_code >= 400:
+                        continue  # write never landed; a marker now is stale
                     # Check profile-ish pages for the evaluated marker.
                     for page in ("/profile", "/"):
                         r2 = ctx.client.get(f"{base}{page}", headers=sess.auth_headers)
-                        if r2 is not None and marker in r2.text and payload not in r2.text:
+                        # Marker alone is proof: the payload never
+                        # literally contains it, so reflection cannot
+                        # produce it. (Requiring the payload to be
+                        # ABSENT was wrong — profile pages echo the
+                        # stored username in the form while also
+                        # rendering it evaluated; Juice run C.)
+                        if r2 is not None and marker in r2.text:
                             findings.append(Finding(confidence="confirmed", 
                                 title=f"Server-side template injection (SSTI) via {path} (confirmed)",
                                 severity="critical",

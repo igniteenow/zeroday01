@@ -26,7 +26,7 @@ def test_credential_stuffing_chain_composes():
     c = out[0]
     assert c.category == "chain-composition"
     assert c.severity == "critical"
-    assert c.confidence == "confirmed"
+    assert c.confidence == "suspected"  # composed, not executed: lead
     assert "credential-stuffing-ato" in c.tags
     # Provenance: both parents linked.
     assert sum(1 for t in c.tags if t.startswith("chain:")) == 2

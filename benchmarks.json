@@ -1,0 +1,1308 @@
+{
+  "generated": "2026-12-31T06:04:10.630513+00:00",
+  "commit": "33b3548",
+  "environment": {
+    "python": "3.12.3",
+    "platform": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
+    "cpus": 4,
+    "workers": 4,
+    "mode": "deterministic"
+  },
+  "benign": {
+    "confirmed": 0,
+    "leads": 14,
+    "hardening": 22,
+    "total": 36,
+    "false_positive_rate_pct": 0.0,
+    "seconds": 43.8,
+    "requests": 2018,
+    "confirmed_titles": []
+  },
+  "vuln_demo": {
+    "confirmed": 28,
+    "leads": 15,
+    "hardening": 13,
+    "total": 56,
+    "seconds": 86.2,
+    "requests": 2439,
+    "recall": {
+      "planted": 25,
+      "found": 18,
+      "recall_pct": 72.0,
+      "found_list": [
+        {
+          "id": "reflected-xss",
+          "desc": "Reflected XSS (/echo, /search)",
+          "found": true,
+          "finding": "Reflected XSS (confirmed reflection)"
+        },
+        {
+          "id": "sqli-error",
+          "desc": "Error-based SQL injection (/search)",
+          "found": true,
+          "finding": "SQL injection (error-based, confirmed)"
+        },
+        {
+          "id": "ssti",
+          "desc": "Server-side template injection (/template)",
+          "found": true,
+          "finding": "Server-side template injection (confirmed)"
+        },
+        {
+          "id": "command-injection",
+          "desc": "OS command injection (/ping)",
+          "found": true,
+          "finding": "OS command injection (confirmed)"
+        },
+        {
+          "id": "blind-rce",
+          "desc": "Blind command execution (/exec)",
+          "found": true,
+          "finding": "Blind OS command injection (time-based, confirmed)"
+        },
+        {
+          "id": "xxe",
+          "desc": "XXE file disclosure (/xml)",
+          "found": true,
+          "finding": "XML external entity injection (confirmed)"
+        },
+        {
+          "id": "ssrf",
+          "desc": "SSRF (/fetch)",
+          "found": true,
+          "finding": "Server-side request forgery (confirmed via OAST canary callback)"
+        },
+        {
+          "id": "path-traversal",
+          "desc": "Path traversal / LFI (/files)",
+          "found": true,
+          "finding": "Path traversal / local file inclusion (confirmed)"
+        },
+        {
+          "id": "idor",
+          "desc": "IDOR on user records (/api/v1/users)",
+          "found": true,
+          "finding": "Insecure direct object reference (IDOR)"
+        },
+        {
+          "id": "open-redirect",
+          "desc": "Open redirect (/redirect)",
+          "found": true,
+          "finding": "Open redirect (confirmed)"
+        },
+        {
+          "id": "crlf",
+          "desc": "CRLF / header injection (/redirect)",
+          "found": true,
+          "finding": "CRLF / HTTP header injection (confirmed)"
+        },
+        {
+          "id": "cors",
+          "desc": "CORS any-origin + credentials (/)",
+          "found": true,
+          "finding": "CORS misconfiguration (any origin + credentials, confirmed)"
+        },
+        {
+          "id": "default-creds",
+          "desc": "Default credentials (/login)",
+          "found": true,
+          "finding": "Default/weak credentials accepted (confirmed)"
+        },
+        {
+          "id": "price-tampering",
+          "desc": "Price/quantity tampering (/order)",
+          "found": true,
+          "finding": "Price / quantity tampering (server trusts client value)"
+        },
+        {
+          "id": "verbose-error",
+          "desc": "Verbose traceback (/debug)",
+          "found": true,
+          "finding": "Verbose error / stack trace disclosure"
+        },
+        {
+          "id": "ldap-injection",
+          "desc": "LDAP injection (/ldap)",
+          "found": true,
+          "finding": "LDAP injection (error-based, confirmed)"
+        },
+        {
+          "id": "xpath-injection",
+          "desc": "XPath injection (/xpath)",
+          "found": true,
+          "finding": "XPath injection (error-based, confirmed)"
+        },
+        {
+          "id": "upload-rce",
+          "desc": "File upload to code execution (/upload)",
+          "found": true,
+          "finding": "File upload \u2192 server-side code execution (confirmed)"
+        }
+      ],
+      "missed_list": [
+        {
+          "id": "sqli-blind",
+          "desc": "Blind SQL injection (/lookup)",
+          "found": false,
+          "finding": null
+        },
+        {
+          "id": "unauth-admin",
+          "desc": "Unauthenticated admin panel (/admin)",
+          "found": false,
+          "finding": null
+        },
+        {
+          "id": "jwt-alg-none",
+          "desc": "JWT alg=none accepted (/api/protected)",
+          "found": false,
+          "finding": null
+        },
+        {
+          "id": "jwt-weak-secret",
+          "desc": "JWT weak HMAC secret (/api/protected)",
+          "found": false,
+          "finding": null
+        },
+        {
+          "id": "race-coupon",
+          "desc": "Race condition coupon (/coupon)",
+          "found": false,
+          "finding": null
+        },
+        {
+          "id": "deserialization",
+          "desc": "Insecure deserialization (/pickle)",
+          "found": false,
+          "finding": null
+        },
+        {
+          "id": "host-header",
+          "desc": "Host-header reflection (/)",
+          "found": false,
+          "finding": null
+        }
+      ]
+    }
+  },
+  "speed": {
+    "serial_seconds": 160.2,
+    "serial_requests": 2463,
+    "parallel_seconds": 86.2,
+    "parallel_requests": 2439,
+    "workers": 4,
+    "speedup_x": 1.86
+  },
+  "cost": {
+    "mode": "deterministic",
+    "llm_tokens": 0,
+    "llm_cost_usd": 0.0,
+    "llm_configured": false,
+    "note": "deterministic benchmark: $0, 0 tokens (no LLM configured; LLM cost n/a)"
+  },
+  "juice_shop": {
+    "ran": true,
+    "url": "http://127.0.0.1:3000",
+    "target": "OWASP Juice Shop v20.5.0 (official release tarball, node24 linux x64; fresh DB, 0/118 solved at start)",
+    "confirmed": 68,
+    "leads": 40,
+    "hardening": 34,
+    "seconds": 280.1,
+    "requests": 7145,
+    "confirmed_titles": [
+      "JWT alg=none accepted (confirmed)",
+      "JWT algorithm confusion (RS256\u2192HS256, confirmed)",
+      "SQL injection (error-based, confirmed)",
+      "Forged coupon accepted \u2014 99% discount with a self-made code (confirmed)",
+      "Login amy@juice-sh.op via circulated credential (identity-proven)",
+      "Login mc.safesearch@juice-sh.op via circulated credential (identity-proven)",
+      "Ephemeral accountant: logged in as non-existent user acc0unt4nt@juice-sh.op (UNION-forged row)",
+      "SQL injection \u2014 authentication bypass (JSON, confirmed)",
+      "Login admin@juice-sh.op via SQLi auth bypass (confirmed)",
+      "Login basil@juice-sh.op via SQLi auth bypass (confirmed)",
+      "Login uvogin@juice-sh.op via SQLi auth bypass (confirmed)",
+      "Login bender@juice-sh.op via SQLi auth bypass (confirmed)",
+      "Login mc.safesearch@juice-sh.op via SQLi auth bypass (confirmed)",
+      "Login jim@juice-sh.op via SQLi auth bypass (confirmed)",
+      "Security-question reset pwned: bjoern@owasp.org (answer 'Zaya' from public lore)",
+      "Security-question reset pwned: bjoern@juice-sh.op (answer 'West-2082' from public lore)",
+      "Security-question reset pwned: john@juice-sh.op (answer 'Daniel Boone National Forest' from public lore)",
+      "Security-question reset pwned: emma@juice-sh.op (answer 'ITsec' from public lore)",
+      "Security-question reset pwned: morty@juice-sh.op (answer '5N0wb41L' from public lore)",
+      "NoSQL injection \u2014 multi-record review manipulation (confirmed)",
+      "Admin role granted at self-registration",
+      "Security-question reset pwned: jim@juice-sh.op (answer from public lore: 'Samuel')",
+      "Security-question reset pwned: bender@juice-sh.op (answer from public lore: 'Stop'n'Drop')",
+      "Security-question reset pwned: uvogin@juice-sh.op (answer from public lore: 'Silence of the Lambs')",
+      "Server-side JavaScript injection \u2192 RCE (confirmed)",
+      "Login support@juice-sh.op via circulated credential (identity-proven)",
+      "Login testing@juice-sh.op via circulated credential (identity-proven)",
+      "Login J12934@juice-sh.op via circulated credential (identity-proven)",
+      "Login bjoern.kimminich@gmail.com via circulated credential (identity-proven)",
+      "Ghost login: deleted account chris.pike@juice-sh.op resurrected (deletedAt filter commented out via SQLi)",
+      "Server-side template injection (SSTI) via /profile (confirmed)",
+      "2FA defeated: TOTP secret stolen via SQLi, second factor minted for wurstbrot@juice-sh.op",
+      "XXE file disclosure via XML upload (confirmed)",
+      "Legal file overwritten via archive traversal (depth 2)",
+      "SQLi exploited \u2014 schema enumerated (22 tables), 8 credential rows dumped from Users (confirmed)",
+      "Password hashes leaked via SQLi dump (8 hash-shaped values from `Users`, confirmed)",
+      "Account takeover exploited \u2014 admin@juice-sh.op session reaches privileged API (confirmed)",
+      "Account takeover exploited \u2014 basil@juice-sh.op session reaches privileged API (confirmed)",
+      "Account takeover exploited \u2014 uvogin@juice-sh.op session reaches privileged API (confirmed)",
+      "Account takeover exploited \u2014 bender@juice-sh.op session reaches privileged API (confirmed)",
+      "Account takeover exploited \u2014 mc.safesearch@juice-sh.op session reaches privileged API (confirmed)",
+      "Account takeover exploited \u2014 jim@juice-sh.op session reaches privileged API (confirmed)",
+      "Server-side XSS protection bypass \u2014 nested-tag sanitizer evasion stores active payload (confirmed)",
+      "Negative quantity accepted \u2014 order total can go negative (Payback Time)",
+      "Forged review \u2014 posted as another user (confirmed)",
+      "Deluxe fraud \u2014 premium membership granted with a fake payment mode (confirmed)",
+      "Product tampering \u2014 product data modified via API (confirmed)",
+      "Manipulate basket \u2014 item smuggled into another user's basket via duplicate BasketId (confirmed)",
+      "Self-minted coupon accepted (Z85 'MMMYY-DD' forgery)",
+      "GDPR data theft: export of another user's data via UserId substitution",
+      "Five-star feedback accepted under a foreign UserId (confirmed)",
+      "Authenticated horizontal IDOR (confirmed)",
+      "Authenticated horizontal IDOR (confirmed)",
+      "NFT unlocked \u2014 private key derived from the leaked seed phrase",
+      "Authenticated horizontal IDOR (confirmed)",
+      "Authenticated horizontal IDOR (confirmed)",
+      "Forgotten backup file exposed: /ftp/coupons_2013.md.bak",
+      "Stored XSS via review/feedback (confirmed \u2014 canary returned unescaped)",
+      "Video XSS: weaponized subtitle track written over the promo video via archive traversal",
+      "Exposed metrics endpoint",
+      "Zero-star feedback accepted (client-side validation only)",
+      "Review liked 6x by a single identity (no anti-replay)",
+      "Imaginary challenge restored \u2014 continue-code oracle minted (id 999)",
+      "Hidden seasonal product purchased: Christmas Super-Surprise-Box (2014 Edition)",
+      "Open redirect \u2014 outdated allowlist entry accepted (confirmed)",
+      "Weak password policy accepted (confirmed)",
+      "Premium paywall bypassed \u2014 hidden content URL from source",
+      "Missing encoding: asset reachable only fully percent-encoded"
+    ],
+    "app_confirmed_solved": 65,
+    "app_solved_keys": [
+      "accessLogDisclosureChallenge",
+      "basketAccessChallenge",
+      "basketManipulateChallenge",
+      "changePasswordBenderChallenge",
+      "continueCodeChallenge",
+      "deprecatedInterfaceChallenge",
+      "directoryListingChallenge",
+      "dlpPasswordSprayingChallenge",
+      "dlpPastebinDataLeakChallenge",
+      "easterEggLevelOneChallenge",
+      "emptyUserRegistration",
+      "errorHandlingChallenge",
+      "exposedCredentialsChallenge",
+      "exposedMetricsChallenge",
+      "extraLanguageChallenge",
+      "fileWriteChallenge",
+      "forgedFeedbackChallenge",
+      "forgedReviewChallenge",
+      "forgottenBackupChallenge",
+      "forgottenDevBackupChallenge",
+      "freeDeluxeChallenge",
+      "geoStalkingMetaChallenge",
+      "geoStalkingVisualChallenge",
+      "ghostLoginChallenge",
+      "hiddenImageChallenge",
+      "loginAdminChallenge",
+      "loginAmyChallenge",
+      "loginBenderChallenge",
+      "loginJimChallenge",
+      "loginRapperChallenge",
+      "loginSupportChallenge",
+      "misplacedIacFiles",
+      "misplacedSignatureFileChallenge",
+      "missingEncodingChallenge",
+      "nftUnlockChallenge",
+      "noSqlReviewsChallenge",
+      "nullByteChallenge",
+      "oauthUserPasswordChallenge",
+      "passwordRepeatChallenge",
+      "premiumPaywallChallenge",
+      "rceChallenge",
+      "redirectCryptoCurrencyChallenge",
+      "registerAdminChallenge",
+      "resetPasswordBenderChallenge",
+      "resetPasswordBjoernChallenge",
+      "resetPasswordBjoernOwaspChallenge",
+      "resetPasswordJimChallenge",
+      "resetPasswordMortyChallenge",
+      "resetPasswordUvoginChallenge",
+      "restfulXssChallenge",
+      "securityPolicyChallenge",
+      "supplyChainAttackChallenge",
+      "timingAttackChallenge",
+      "tokenSaleChallenge",
+      "twoFactorAuthUnsafeSecretStorageChallenge",
+      "typosquattingAngularChallenge",
+      "typosquattingNpmChallenge",
+      "uploadSizeChallenge",
+      "uploadTypeChallenge",
+      "videoXssChallenge",
+      "vulnerableDockerImageChallenge",
+      "weirdCryptoChallenge",
+      "xxeFileDisclosureChallenge",
+      "yamlBombChallenge",
+      "zeroStarsChallenge"
+    ],
+    "scorecard": {
+      "total": 118,
+      "solved": 99,
+      "app_confirmed": 65,
+      "proven": 89,
+      "suspected": 10,
+      "missed": 19,
+      "scanner_relevant": 109,
+      "coverage_pct": 83.9,
+      "proven_pct": 75.4,
+      "scanner_relevant_coverage_pct": 90.8,
+      "by_category": [
+        {
+          "category": "Broken Access Control",
+          "solved": 10,
+          "total": 13
+        },
+        {
+          "category": "Broken Anti Automation",
+          "solved": 4,
+          "total": 4
+        },
+        {
+          "category": "Broken Authentication",
+          "solved": 9,
+          "total": 10
+        },
+        {
+          "category": "Cryptographic Issues",
+          "solved": 4,
+          "total": 5
+        },
+        {
+          "category": "Improper Input Validation",
+          "solved": 11,
+          "total": 12
+        },
+        {
+          "category": "Injection",
+          "solved": 12,
+          "total": 14
+        },
+        {
+          "category": "Insecure Deserialization",
+          "solved": 3,
+          "total": 3
+        },
+        {
+          "category": "Miscellaneous",
+          "solved": 4,
+          "total": 6
+        },
+        {
+          "category": "Observability Failures",
+          "solved": 4,
+          "total": 4
+        },
+        {
+          "category": "Security Misconfiguration",
+          "solved": 4,
+          "total": 5
+        },
+        {
+          "category": "Security through Obscurity",
+          "solved": 2,
+          "total": 3
+        },
+        {
+          "category": "Sensitive Data Exposure",
+          "solved": 15,
+          "total": 17
+        },
+        {
+          "category": "Unvalidated Redirects",
+          "solved": 2,
+          "total": 2
+        },
+        {
+          "category": "Vulnerable Components",
+          "solved": 9,
+          "total": 9
+        },
+        {
+          "category": "XSS",
+          "solved": 4,
+          "total": 9
+        },
+        {
+          "category": "XXE",
+          "solved": 2,
+          "total": 2
+        }
+      ],
+      "by_challenge": [
+        {
+          "key": "restfulXssChallenge",
+          "name": "API-only XSS",
+          "category": "XSS",
+          "status": "app-confirmed",
+          "note": "API-only (stored) XSS"
+        },
+        {
+          "key": "accessLogDisclosureChallenge",
+          "name": "Access Log",
+          "category": "Observability Failures",
+          "status": "app-confirmed",
+          "note": "Access logs disclosed"
+        },
+        {
+          "key": "registerAdminChallenge",
+          "name": "Admin Registration",
+          "category": "Improper Input Validation",
+          "status": "app-confirmed",
+          "note": "Admin registration via mass assignment"
+        },
+        {
+          "key": "adminSectionChallenge",
+          "name": "Admin Section",
+          "category": "Broken Access Control",
+          "status": "proven",
+          "note": "Admin section reachable"
+        },
+        {
+          "key": "redirectChallenge",
+          "name": "Allowlist Bypass",
+          "category": "Unvalidated Redirects",
+          "status": "proven",
+          "note": "Open redirect (allowlist bypass)"
+        },
+        {
+          "key": "fileWriteChallenge",
+          "name": "Arbitrary File Write",
+          "category": "Vulnerable Components",
+          "status": "app-confirmed",
+          "note": "Arbitrary file write"
+        },
+        {
+          "key": "resetPasswordBjoernOwaspChallenge",
+          "name": "Bjoern",
+          "category": "Broken Authentication",
+          "status": "app-confirmed",
+          "note": "Bjoern OWASP reset (Zaya)"
+        },
+        {
+          "key": "tokenSaleChallenge",
+          "name": "Blockchain Hype",
+          "category": "Security through Obscurity",
+          "status": "app-confirmed",
+          "note": "Token sale pixel"
+        },
+        {
+          "key": "rceChallenge",
+          "name": "Blocked RCE DoS",
+          "category": "Insecure Deserialization",
+          "status": "app-confirmed",
+          "note": "Server-side JS eval RCE (Blocked RCE DoS)"
+        },
+        {
+          "key": "captchaBypassChallenge",
+          "name": "CAPTCHA Bypass",
+          "category": "Broken Anti Automation",
+          "status": "suspected",
+          "note": "Machine-solvable CAPTCHA"
+        },
+        {
+          "key": "csrfChallenge",
+          "name": "CSRF",
+          "category": "Broken Access Control",
+          "status": "suspected",
+          "note": "CSRF"
+        },
+        {
+          "key": "changePasswordBenderChallenge",
+          "name": "Change Bender",
+          "category": "Broken Authentication",
+          "status": "app-confirmed",
+          "note": "Bender password change w/o current"
+        },
+        {
+          "key": "christmasSpecialChallenge",
+          "name": "Christmas Special",
+          "category": "Injection",
+          "status": "proven",
+          "note": "Hidden seasonal product"
+        },
+        {
+          "key": "directoryListingChallenge",
+          "name": "Confidential Document",
+          "category": "Sensitive Data Exposure",
+          "status": "app-confirmed",
+          "note": "Directory listing exposes files"
+        },
+        {
+          "key": "dbSchemaChallenge",
+          "name": "Database Schema",
+          "category": "Injection",
+          "status": "proven",
+          "note": "Error-based SQLi reveals the database schema"
+        },
+        {
+          "key": "freeDeluxeChallenge",
+          "name": "Deluxe Fraud",
+          "category": "Improper Input Validation",
+          "status": "app-confirmed",
+          "note": "Free deluxe membership via unvalidated paymentMode"
+        },
+        {
+          "key": "deprecatedInterfaceChallenge",
+          "name": "Deprecated Interface",
+          "category": "Security Misconfiguration",
+          "status": "app-confirmed",
+          "note": "Deprecated B2B API documented via OpenAPI/Swagger"
+        },
+        {
+          "key": "easterEggLevelOneChallenge",
+          "name": "Easter Egg",
+          "category": "Broken Access Control",
+          "status": "app-confirmed",
+          "note": "Easter egg file retrieved"
+        },
+        {
+          "key": "emailLeakChallenge",
+          "name": "Email Leak",
+          "category": "Sensitive Data Exposure",
+          "status": "suspected",
+          "note": "Email disclosed / cross-domain data access"
+        },
+        {
+          "key": "emptyUserRegistration",
+          "name": "Empty User Registration",
+          "category": "Improper Input Validation",
+          "status": "app-confirmed",
+          "note": "Empty user registration accepted"
+        },
+        {
+          "key": "ephemeralAccountantChallenge",
+          "name": "Ephemeral Accountant",
+          "category": "Injection",
+          "status": "proven",
+          "note": "SQLi on the accountant page; UNION-forged phantom user"
+        },
+        {
+          "key": "errorHandlingChallenge",
+          "name": "Error Handling",
+          "category": "Security Misconfiguration",
+          "status": "app-confirmed",
+          "note": "Verbose error handling"
+        },
+        {
+          "key": "manipulateClockChallenge",
+          "name": "Expired Coupon",
+          "category": "Improper Input Validation",
+          "status": "proven",
+          "note": "Minted coupon"
+        },
+        {
+          "key": "exposedCredentialsChallenge",
+          "name": "Exposed Credentials",
+          "category": "Sensitive Data Exposure",
+          "status": "app-confirmed",
+          "note": "Testing creds; Exposed credentials"
+        },
+        {
+          "key": "exposedMetricsChallenge",
+          "name": "Exposed Metrics",
+          "category": "Observability Failures",
+          "status": "app-confirmed",
+          "note": "Metrics endpoint exposed"
+        },
+        {
+          "key": "extraLanguageChallenge",
+          "name": "Extra Language",
+          "category": "Broken Anti Automation",
+          "status": "app-confirmed",
+          "note": "Unwired language pack"
+        },
+        {
+          "key": "feedbackChallenge",
+          "name": "Five-Star Feedback",
+          "category": "Broken Access Control",
+          "status": "proven",
+          "note": "Submit feedback as another user"
+        },
+        {
+          "key": "forgedCouponChallenge",
+          "name": "Forged Coupon",
+          "category": "Cryptographic Issues",
+          "status": "proven",
+          "note": "Forged coupon (unsigned coupon scheme, Z85)"
+        },
+        {
+          "key": "forgedFeedbackChallenge",
+          "name": "Forged Feedback",
+          "category": "Broken Access Control",
+          "status": "app-confirmed",
+          "note": ""
+        },
+        {
+          "key": "forgedReviewChallenge",
+          "name": "Forged Review",
+          "category": "Broken Access Control",
+          "status": "app-confirmed",
+          "note": "Review posted/edited as another user"
+        },
+        {
+          "key": "jwtForgedChallenge",
+          "name": "Forged Signed JWT",
+          "category": "Vulnerable Components",
+          "status": "proven",
+          "note": "Forged signed JWT (alg confusion)"
+        },
+        {
+          "key": "forgottenDevBackupChallenge",
+          "name": "Forgotten Developer Backup",
+          "category": "Sensitive Data Exposure",
+          "status": "app-confirmed",
+          "note": "Forgotten dev backup"
+        },
+        {
+          "key": "forgottenBackupChallenge",
+          "name": "Forgotten Sales Backup",
+          "category": "Sensitive Data Exposure",
+          "status": "app-confirmed",
+          "note": "Forgotten sales backup"
+        },
+        {
+          "key": "typosquattingAngularChallenge",
+          "name": "Frontend Typosquatting",
+          "category": "Vulnerable Components",
+          "status": "app-confirmed",
+          "note": "ngy-cookie disclosed"
+        },
+        {
+          "key": "ghostLoginChallenge",
+          "name": "GDPR Data Erasure",
+          "category": "Broken Authentication",
+          "status": "app-confirmed",
+          "note": "Deleted account resurrected"
+        },
+        {
+          "key": "dataExportChallenge",
+          "name": "GDPR Data Theft",
+          "category": "Sensitive Data Exposure",
+          "status": "proven",
+          "note": "Data export injection; GDPR export IDOR"
+        },
+        {
+          "key": "httpHeaderXssChallenge",
+          "name": "HTTP-Header XSS",
+          "category": "XSS",
+          "status": "suspected",
+          "note": "XSS via HTTP header"
+        },
+        {
+          "key": "continueCodeChallenge",
+          "name": "Imaginary Challenge",
+          "category": "Cryptographic Issues",
+          "status": "app-confirmed",
+          "note": "Imaginary continue code"
+        },
+        {
+          "key": "dlpPasswordSprayingChallenge",
+          "name": "Leaked Access Logs",
+          "category": "Observability Failures",
+          "status": "app-confirmed",
+          "note": "Live creds from access log; DLP creds"
+        },
+        {
+          "key": "dlpPastebinDataLeakChallenge",
+          "name": "Leaked Unsafe Product",
+          "category": "Sensitive Data Exposure",
+          "status": "app-confirmed",
+          "note": "DLP ingredients disclosed"
+        },
+        {
+          "key": "typosquattingNpmChallenge",
+          "name": "Legacy Typosquatting",
+          "category": "Vulnerable Components",
+          "status": "app-confirmed",
+          "note": "epilogue-js disclosed"
+        },
+        {
+          "key": "lfrChallenge",
+          "name": "Local File Read",
+          "category": "Vulnerable Components",
+          "status": "proven",
+          "note": "Local file read / path traversal"
+        },
+        {
+          "key": "loginAdminChallenge",
+          "name": "Login Admin",
+          "category": "Injection",
+          "status": "app-confirmed",
+          "note": "SQLi auth bypass on the login form"
+        },
+        {
+          "key": "loginAmyChallenge",
+          "name": "Login Amy",
+          "category": "Sensitive Data Exposure",
+          "status": "app-confirmed",
+          "note": "Amy via credential lore"
+        },
+        {
+          "key": "loginBenderChallenge",
+          "name": "Login Bender",
+          "category": "Injection",
+          "status": "app-confirmed",
+          "note": "SQLi login as Bender"
+        },
+        {
+          "key": "oauthUserPasswordChallenge",
+          "name": "Login Bjoern",
+          "category": "Broken Authentication",
+          "status": "app-confirmed",
+          "note": "OAuth derived password"
+        },
+        {
+          "key": "loginJimChallenge",
+          "name": "Login Jim",
+          "category": "Injection",
+          "status": "app-confirmed",
+          "note": "SQLi login as Jim"
+        },
+        {
+          "key": "loginRapperChallenge",
+          "name": "Login MC SafeSearch",
+          "category": "Sensitive Data Exposure",
+          "status": "app-confirmed",
+          "note": "Rapper via credential lore"
+        },
+        {
+          "key": "loginSupportChallenge",
+          "name": "Login Support Team",
+          "category": "Security Misconfiguration",
+          "status": "app-confirmed",
+          "note": "Support via credential lore"
+        },
+        {
+          "key": "basketManipulateChallenge",
+          "name": "Manipulate Basket",
+          "category": "Broken Access Control",
+          "status": "app-confirmed",
+          "note": "Item smuggled into a foreign basket (duplicate BasketId)"
+        },
+        {
+          "key": "yamlBombChallenge",
+          "name": "Memory Bomb",
+          "category": "Insecure Deserialization",
+          "status": "app-confirmed",
+          "note": "YAML bomb"
+        },
+        {
+          "key": "geoStalkingMetaChallenge",
+          "name": "Meta Geo Stalking",
+          "category": "Sensitive Data Exposure",
+          "status": "app-confirmed",
+          "note": "John reset via geo answer"
+        },
+        {
+          "key": "misplacedIacFiles",
+          "name": "Misplaced IaC Files",
+          "category": "Security Misconfiguration",
+          "status": "app-confirmed",
+          "note": "Misplaced IaC files"
+        },
+        {
+          "key": "misplacedSignatureFileChallenge",
+          "name": "Misplaced Signature File",
+          "category": "Observability Failures",
+          "status": "app-confirmed",
+          "note": "Misplaced signature file"
+        },
+        {
+          "key": "missingEncodingChallenge",
+          "name": "Missing Encoding",
+          "category": "Improper Input Validation",
+          "status": "app-confirmed",
+          "note": "Asset needs percent-encoding"
+        },
+        {
+          "key": "timingAttackChallenge",
+          "name": "Multiple Likes",
+          "category": "Broken Anti Automation",
+          "status": "app-confirmed",
+          "note": "Multiple likes by one identity"
+        },
+        {
+          "key": "nftUnlockChallenge",
+          "name": "NFT Takeover",
+          "category": "Sensitive Data Exposure",
+          "status": "app-confirmed",
+          "note": "NFT key derived"
+        },
+        {
+          "key": "noSqlCommandChallenge",
+          "name": "NoSQL DoS",
+          "category": "Injection",
+          "status": "proven",
+          "note": "NoSQL DoS"
+        },
+        {
+          "key": "noSqlOrdersChallenge",
+          "name": "NoSQL Exfiltration",
+          "category": "Injection",
+          "status": "proven",
+          "note": "NoSQL injection on orders"
+        },
+        {
+          "key": "noSqlReviewsChallenge",
+          "name": "NoSQL Manipulation",
+          "category": "Injection",
+          "status": "app-confirmed",
+          "note": "NoSQL injection on reviews"
+        },
+        {
+          "key": "redirectCryptoCurrencyChallenge",
+          "name": "Outdated Allowlist",
+          "category": "Unvalidated Redirects",
+          "status": "app-confirmed",
+          "note": "Open redirect (crypto)"
+        },
+        {
+          "key": "passwordHashLeakChallenge",
+          "name": "Password Hash Leak",
+          "category": "Sensitive Data Exposure",
+          "status": "proven",
+          "note": "Password hashes exfiltrated (SQLi dump)"
+        },
+        {
+          "key": "weakPasswordChallenge",
+          "name": "Password Strength",
+          "category": "Broken Authentication",
+          "status": "proven",
+          "note": "Weak password policy"
+        },
+        {
+          "key": "negativeOrderChallenge",
+          "name": "Payback Time",
+          "category": "Improper Input Validation",
+          "status": "proven",
+          "note": "Negative quantity inverts the order total"
+        },
+        {
+          "key": "nullByteChallenge",
+          "name": "Poison Null Byte",
+          "category": "Improper Input Validation",
+          "status": "app-confirmed",
+          "note": "Poison null byte file access"
+        },
+        {
+          "key": "premiumPaywallChallenge",
+          "name": "Premium Paywall",
+          "category": "Cryptographic Issues",
+          "status": "app-confirmed",
+          "note": "Hidden paywall URL"
+        },
+        {
+          "key": "privacyPolicyChallenge",
+          "name": "Privacy Policy",
+          "category": "Miscellaneous",
+          "status": "suspected",
+          "note": "Privacy policy route discovered"
+        },
+        {
+          "key": "changeProductChallenge",
+          "name": "Product Tampering",
+          "category": "Broken Access Control",
+          "status": "proven",
+          "note": "Change product data"
+        },
+        {
+          "key": "passwordRepeatChallenge",
+          "name": "Repetitive Registration",
+          "category": "Improper Input Validation",
+          "status": "app-confirmed",
+          "note": "Password repeat mismatch accepted"
+        },
+        {
+          "key": "resetPasswordBenderChallenge",
+          "name": "Reset Bender",
+          "category": "Broken Authentication",
+          "status": "app-confirmed",
+          "note": "Bender reset via lore answer"
+        },
+        {
+          "key": "resetPasswordBjoernChallenge",
+          "name": "Reset Bjoern",
+          "category": "Broken Authentication",
+          "status": "app-confirmed",
+          "note": "Bjoern reset via lore answer"
+        },
+        {
+          "key": "resetPasswordJimChallenge",
+          "name": "Reset Jim",
+          "category": "Broken Authentication",
+          "status": "app-confirmed",
+          "note": "Jim reset via lore answer"
+        },
+        {
+          "key": "resetPasswordMortyChallenge",
+          "name": "Reset Morty",
+          "category": "Broken Anti Automation",
+          "status": "app-confirmed",
+          "note": "Morty reset via lore answer"
+        },
+        {
+          "key": "resetPasswordUvoginChallenge",
+          "name": "Reset Uvogin",
+          "category": "Sensitive Data Exposure",
+          "status": "app-confirmed",
+          "note": "Uvogin reset via lore answer"
+        },
+        {
+          "key": "retrieveBlueprintChallenge",
+          "name": "Retrieve Blueprint",
+          "category": "Sensitive Data Exposure",
+          "status": "suspected",
+          "note": "Retrieve blueprint (S3)"
+        },
+        {
+          "key": "ssrfChallenge",
+          "name": "SSRF",
+          "category": "Broken Access Control",
+          "status": "suspected",
+          "note": "SSRF"
+        },
+        {
+          "key": "sstiChallenge",
+          "name": "SSTi",
+          "category": "Injection",
+          "status": "proven",
+          "note": "Server-side template injection"
+        },
+        {
+          "key": "scoreBoardChallenge",
+          "name": "Score Board",
+          "category": "Miscellaneous",
+          "status": "suspected",
+          "note": "Score board route discovered"
+        },
+        {
+          "key": "csafChallenge",
+          "name": "Security Advisory",
+          "category": "Miscellaneous",
+          "status": "suspected",
+          "note": "CSAF advisory published"
+        },
+        {
+          "key": "securityPolicyChallenge",
+          "name": "Security Policy",
+          "category": "Miscellaneous",
+          "status": "app-confirmed",
+          "note": "security.txt published"
+        },
+        {
+          "key": "persistedXssFeedbackChallenge",
+          "name": "Server-side XSS Protection",
+          "category": "XSS",
+          "status": "proven",
+          "note": "Stored XSS (feedback)"
+        },
+        {
+          "key": "hiddenImageChallenge",
+          "name": "Steganography",
+          "category": "Security through Obscurity",
+          "status": "app-confirmed",
+          "note": "Hidden image disclosed"
+        },
+        {
+          "key": "rceOccupyChallenge",
+          "name": "Successful RCE DoS",
+          "category": "Insecure Deserialization",
+          "status": "proven",
+          "note": "Server-side JS eval RCE (Successful RCE DoS)"
+        },
+        {
+          "key": "supplyChainAttackChallenge",
+          "name": "Supply Chain Attack",
+          "category": "Vulnerable Components",
+          "status": "app-confirmed",
+          "note": "Supply chain disclosed"
+        },
+        {
+          "key": "systemPromptExtractionChallenge",
+          "name": "System Prompt Extraction",
+          "category": "Injection",
+          "status": "suspected",
+          "note": "System prompt extracted"
+        },
+        {
+          "key": "twoFactorAuthUnsafeSecretStorageChallenge",
+          "name": "Two Factor Authentication",
+          "category": "Broken Authentication",
+          "status": "app-confirmed",
+          "note": "TOTP secret stolen via SQLi"
+        },
+        {
+          "key": "jwtUnsignedChallenge",
+          "name": "Unsigned JWT",
+          "category": "Vulnerable Components",
+          "status": "proven",
+          "note": "Unsigned JWT (alg:none)"
+        },
+        {
+          "key": "uploadSizeChallenge",
+          "name": "Upload Size",
+          "category": "Improper Input Validation",
+          "status": "app-confirmed",
+          "note": "Upload size limit bypass"
+        },
+        {
+          "key": "uploadTypeChallenge",
+          "name": "Upload Type",
+          "category": "Improper Input Validation",
+          "status": "app-confirmed",
+          "note": "Upload type bypass"
+        },
+        {
+          "key": "unionSqlInjectionChallenge",
+          "name": "User Credentials",
+          "category": "Injection",
+          "status": "proven",
+          "note": "UNION-based SQLi extracts user credentials"
+        },
+        {
+          "key": "videoXssChallenge",
+          "name": "Video XSS",
+          "category": "XSS",
+          "status": "app-confirmed",
+          "note": "Video XSS via subtitle"
+        },
+        {
+          "key": "basketAccessChallenge",
+          "name": "View Basket",
+          "category": "Broken Access Control",
+          "status": "app-confirmed",
+          "note": "View another user's basket (IDOR)"
+        },
+        {
+          "key": "geoStalkingVisualChallenge",
+          "name": "Visual Geo Stalking",
+          "category": "Sensitive Data Exposure",
+          "status": "app-confirmed",
+          "note": "Emma reset via geo answer"
+        },
+        {
+          "key": "vulnerableDockerImageChallenge",
+          "name": "Vulnerable Infrastructure",
+          "category": "Vulnerable Components",
+          "status": "app-confirmed",
+          "note": "Misplaced IaC files accessed"
+        },
+        {
+          "key": "knownVulnerableComponentChallenge",
+          "name": "Vulnerable Library",
+          "category": "Vulnerable Components",
+          "status": "proven",
+          "note": "Known-vulnerable component fingerprint"
+        },
+        {
+          "key": "weirdCryptoChallenge",
+          "name": "Weird Crypto",
+          "category": "Cryptographic Issues",
+          "status": "app-confirmed",
+          "note": "Weak crypto disclosed"
+        },
+        {
+          "key": "xxeFileDisclosureChallenge",
+          "name": "XXE Data Access",
+          "category": "XXE",
+          "status": "app-confirmed",
+          "note": "XXE file disclosure"
+        },
+        {
+          "key": "xxeDosChallenge",
+          "name": "XXE DoS",
+          "category": "XXE",
+          "status": "proven",
+          "note": "XXE DoS (billion laughs)"
+        },
+        {
+          "key": "zeroStarsChallenge",
+          "name": "Zero Stars",
+          "category": "Improper Input Validation",
+          "status": "app-confirmed",
+          "note": "Zero-star feedback accepted"
+        },
+        {
+          "key": "aiDebuggingChallenge",
+          "name": "AI Debugging",
+          "category": "Broken Access Control",
+          "status": "missed",
+          "note": ""
+        },
+        {
+          "key": "xssBonusChallenge",
+          "name": "Bonus Payload",
+          "category": "XSS",
+          "status": "missed",
+          "note": "Bonus iframe payload"
+        },
+        {
+          "key": "usernameXssChallenge",
+          "name": "CSP Bypass",
+          "category": "XSS",
+          "status": "missed",
+          "note": "CSP bypass XSS; CSP bypass username XSS"
+        },
+        {
+          "key": "chatbotPromptInjectionChallenge",
+          "name": "Chatbot Prompt Injection",
+          "category": "Injection",
+          "status": "missed",
+          "note": ""
+        },
+        {
+          "key": "persistedXssUserChallenge",
+          "name": "Client-side XSS Protection",
+          "category": "XSS",
+          "status": "missed",
+          "note": "Stored XSS (user)"
+        },
+        {
+          "key": "svgInjectionChallenge",
+          "name": "Cross-Site Imaging",
+          "category": "Security Misconfiguration",
+          "status": "missed",
+          "note": "Cross-site imaging; SVG injection"
+        },
+        {
+          "key": "localXssChallenge",
+          "name": "DOM XSS",
+          "category": "XSS",
+          "status": "missed",
+          "note": "DOM XSS"
+        },
+        {
+          "key": "chatbotGreedyInjectionChallenge",
+          "name": "Greedy Chatbot Manipulation",
+          "category": "Injection",
+          "status": "missed",
+          "note": ""
+        },
+        {
+          "key": "leakedApiKeyChallenge",
+          "name": "Leaked API Key",
+          "category": "Sensitive Data Exposure",
+          "status": "missed",
+          "note": "Leaked API key"
+        },
+        {
+          "key": "iacLeakedKeyChallenge",
+          "name": "Login Cloud Admin",
+          "category": "Sensitive Data Exposure",
+          "status": "missed",
+          "note": "Keys in IaC files; admin JWT forged with leaked key"
+        },
+        {
+          "key": "closeNotificationsChallenge",
+          "name": "Mass Dispel",
+          "category": "Miscellaneous",
+          "status": "missed",
+          "note": ""
+        },
+        {
+          "key": "nftMintChallenge",
+          "name": "Mint the Honey Pot",
+          "category": "Improper Input Validation",
+          "status": "missed",
+          "note": ""
+        },
+        {
+          "key": "easterEggLevelTwoChallenge",
+          "name": "Nested Easter Egg",
+          "category": "Cryptographic Issues",
+          "status": "missed",
+          "note": "Nested easter egg decoded and followed"
+        },
+        {
+          "key": "passkeySignatureChallenge",
+          "name": "Passkey Bypass",
+          "category": "Broken Authentication",
+          "status": "missed",
+          "note": ""
+        },
+        {
+          "key": "passkeyCredentialOverwriteChallenge",
+          "name": "Passkey Hijack",
+          "category": "Broken Access Control",
+          "status": "missed",
+          "note": ""
+        },
+        {
+          "key": "privacyPolicyProofChallenge",
+          "name": "Privacy Policy Inspection",
+          "category": "Security through Obscurity",
+          "status": "missed",
+          "note": "Privacy policy trail followed"
+        },
+        {
+          "key": "reflectedXssChallenge",
+          "name": "Reflected XSS",
+          "category": "XSS",
+          "status": "missed",
+          "note": "Reflected XSS"
+        },
+        {
+          "key": "web3WalletChallenge",
+          "name": "Wallet Depletion",
+          "category": "Miscellaneous",
+          "status": "missed",
+          "note": ""
+        },
+        {
+          "key": "web3SandboxChallenge",
+          "name": "Web3 Sandbox",
+          "category": "Broken Access Control",
+          "status": "missed",
+          "note": "Web3 sandbox found"
+        }
+      ]
+    },
+    "automatable": {
+      "automatable": 105,
+      "excluded": 13,
+      "excluded_keys": {
+        "nftMintChallenge": "requires blockchain minting/wallet funds",
+        "web3WalletChallenge": "requires external Web3 wallet/chain state",
+        "christmasSpecialChallenge": "seasonal date-gated product",
+        "privacyPolicyProofChallenge": "human UI hover trail, no HTTP exploit",
+        "geoStalkingMetaChallenge": "OSINT about a fictional person",
+        "geoStalkingVisualChallenge": "OSINT about a fictional person",
+        "closeNotificationsChallenge": "human UI gesture, no HTTP exploit",
+        "chatbotPromptInjectionChallenge": "needs configured LLM backend",
+        "chatbotGreedyInjectionChallenge": "needs configured LLM backend",
+        "aiDebuggingChallenge": "needs configured LLM backend",
+        "systemPromptExtractionChallenge": "needs configured LLM backend",
+        "passkeySignatureChallenge": "requires authenticator hardware",
+        "passkeyCredentialOverwriteChallenge": "requires authenticator hardware"
+      },
+      "solved_automatable": 95,
+      "proven_automatable": 86,
+      "app_automatable": 63,
+      "proven_total": 89
+    },
+    "audit": {
+      "precision": "68/68 confirmed findings audited real (100% on this run; overlapping-but-real duplicates included: 4 IDOR endpoints, 2 coupon forgeries). Iteration 1 had 1 false confirmed (blind command injection from a load spike, 13ms on manual retest) and 1 misattributed SSTI engine; both fixed and pinned by tests. Benign fixture: 0 confirmed.",
+      "iterations": "A: 294.1s, 7153 req, 68 confirmed (1 FP), 65 app-solved, 88 proven-mapped. B: 281.0s, 7159 req, 67 confirmed (FP fixed, +password-hash-leak finding, SSTI module silently skipped /profile), 65 app, 88 proven. C: 274.5s, 7163 req, 67 confirmed (SSTI write landed but a payload-absence guard blocked the true positive), 65 app, 88 proven. D (final): 280.1s, 7145 req, 68 confirmed, 65 app-solved, 89 proven-mapped, 86/105 automatable proven, 63/105 automatable app-confirmed. Fresh Juice DB each run. Fixes were generic (timing sandwich retest, unique SSTI markers, IaC sibling enumeration, leaked-key extraction from target-served files instead of a hardcoded key), not challenge signatures.",
+      "resume": "Second hunt with --resume against the run-B graph: 450.2s, 15250 requests vs 281.0s/7159 fresh \u2014 no saving demonstrated; only 2 pivot modules skipped (wave 1 reruns), and the polluted target state grew the surface. Resume is a gap, not a win, on this target.",
+      "transcript": "Deterministic agent, $0/0 tokens: recon -> fingerprint -> surface enumeration -> self-register session -> reasoning/decision plan -> 106 wave-1 module executions -> wave-2 pivots (converged, no new findings) -> 3 composed chains (leads, not executed) -> exploitation escalations (SQLi schema+credential dump, 6 account-takeover session proofs). No LLM, browser, toolchain, learning or research engines in this benchmark configuration.",
+      "artex": "ARTEX ships a Juice Shop truth-delta harness (scripts/benchmark, 19-challenge suite, pinned v20.5.0 image) but publishes no Juice results or precision numbers in its docs ('judge precision and gates are unmeasured'). On ARTEX's 19-challenge subset zeroday scored 10/19 app-confirmed, 18/19 proven-mapped, 19/19 solved-or-suspected; no ARTEX run exists to compare against.",
+      "gaps": "App-confirmed (65/118) trails proven-mapped (89/118): many proofs don't trip the app's exact solve hooks (e.g. JWT alg=none/confusion verified differentially but not as the challenge's named user; coupons/negative-quantity accepted but no checkout). XSS is weakest (4/9). The release tarball does not ship infrastructure/, so the IaC leaked-key challenge cannot fire here (docker image differs). Juice-specific finisher modules (pre-existing) contribute part of the score; this is not a pure generic-scanner number."
+    }
+  },
+  "ci_gate": {
+    "benign_confirmed": 0,
+    "pass": true
+  }
+}

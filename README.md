@@ -1456,6 +1456,33 @@ open redirect, path traversal, SSTI, command injection, XXE, IDOR, unauthenticat
 admin, default credentials, JWT alg=none, traceback disclosure, and more) so a
 single run demonstrates the full kill chain. **Never deploy it.**
 
+## Published benchmarks (`BENCHMARKS.md`)
+
+Real numbers, in the repo, reproducible — false-positive rate on the
+hardened benign fixture, recall against the demo's planted-vulnerability
+list (misses listed, not hidden), serial-vs-parallel speed, and cost
+(deterministic = $0; `--llm` reports token usage). Baby steps:
+
+```bash
+# 1. Full suite (real hunts of both demo fixtures + a serial speed run;
+#    takes minutes — that is the point). Writes BENCHMARKS.md +
+#    benchmarks.json with date, commit, and environment:
+zeroday benchmark
+
+# 2. CI gate — exits nonzero if the benign fixture yields ANY confirmed
+#    finding (a false positive by construction):
+zeroday benchmark --benign-only --ci-gate
+
+# 3. Optional: Juice Shop, only against an instance you own:
+docker run --rm -p 3000:3000 bkimminich/juice-shop   # terminal 1
+zeroday benchmark --juice-url http://127.0.0.1:3000 \
+  --juice-challenges <juice-shop>/data/static/challenges.yml
+```
+
+The committed [`BENCHMARKS.md`](BENCHMARKS.md) is the latest local run;
+re-run on your hardware before comparing — hunt time is
+machine-dependent, recall/FP are not.
+
 ## Safety model
 
 - Benign detection payloads only — no exploitation, no exfiltration, no destructive actions.

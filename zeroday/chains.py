@@ -269,6 +269,27 @@ def run_chains(client: HttpClient, findings: list[Finding],
             m = step.success.search(body)
             if not m:
                 continue
+            # Differential proof: a marker that also appears on an
+            # error page or a benign control response is page furniture
+            # (e.g. a framework version string), not exfiltrated data.
+            # Juice audit: bare x.y.z markers on 500 pages produced
+            # three false IMPACT findings.
+            if getattr(r, "status_code", 200) >= 500:
+                continue
+            if m.group(0) in (parent.evidence.response_body or ""):
+                continue
+            param = _param_of(step.url)
+            if param:
+                try:
+                    control = client.request(
+                        step.method,
+                        _swap_param(step.url, "zerodaycontrol", param),
+                        headers=step.headers or None)
+                except Exception:
+                    control = None
+                if control is not None and m.group(0) in (
+                        control.text or ""):
+                    continue
             out.append(Finding(confidence="confirmed", 
                 title=f"IMPACT: {step.impact}",
                 severity="critical",

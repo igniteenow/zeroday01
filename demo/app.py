@@ -163,8 +163,9 @@ class Handler(BaseHTTPRequestHandler):
             # Blind RCE sink: runs the "command" but never reflects its output;
             # a `sleep` canary delays the response without any output change.
             cmd = q.get("cmd", "")
-            if "sleep" in cmd:
-                time.sleep(3)
+            m = re.search(r"sleep\s+(\d+(?:\.\d+)?)", cmd)
+            if m:
+                time.sleep(min(float(m.group(1)), 5))
             self._send(200, "done")
         elif path == "/redirect":
             self.send_response(302)

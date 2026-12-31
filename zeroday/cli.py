@@ -1341,6 +1341,9 @@ def _main_impl(argv: list[str] | None = None) -> int:
         return _run_retest(argv[1:])
     if argv and argv[0] == "export":
         return _run_export(argv[1:])
+    if argv and argv[0] == "benchmark":
+        from .benchmark_run import main as benchmark_main
+        return benchmark_main(argv[1:])
     if argv and argv[0] == "identities":
         return _run_identities(argv[1:])
     if argv and argv[0] in ("authz-matrix", "identity-diff"):

@@ -284,6 +284,12 @@ def format_text(report: dict) -> str:
                      "(zeroday ingest <file>)")
         lines.append("  console    loopback web UI, token auth "
                      "(zeroday console; non-loopback bind refused)")
+    lines.append("  report     client-grade HTML (CWE/CVSS, print/PDF) + "
+                 "exports jira/github/csv (zeroday export <report> "
+                 "--format …)")
+    lines.append("  benchmark  published FP/recall/speed/cost numbers "
+                 "(zeroday benchmark; --ci-gate fails on benign "
+                 "confirmed > 0; see BENCHMARKS.md)")
     lines.append("  governor   workers 4 default · ~6.7 req/s per host "
                  "(--rate 0.15) + burst/jitter + 429/503 backoff · "
                  "budgets --max-requests/--max-time/--max-tokens")

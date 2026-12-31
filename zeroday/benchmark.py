@@ -32,7 +32,7 @@ from pathlib import Path
 def load_challenges(path: str) -> list[dict]:
     """Parse Juice Shop's challenges.yml into [{key, name, category}]."""
     text = Path(path).read_text(encoding="utf-8")
-    blocks = re.split(r"\n-", text)
+    blocks = re.split(r"\n-", "\n" + text)  # leading "- " counts too
     challenges: list[dict] = []
     for b in blocks[1:]:
         n = re.search(r"name:\s*'([^']+)'", b)
@@ -164,8 +164,13 @@ CHALLENGE_SIGNATURES: dict[str, dict] = {
         "note": "Data export injection; GDPR export IDOR",
     },
     "iacLeakedKeyChallenge": {
-        "patterns": [r"access keys leaked in", r"cloud admin jwt forged"],
-        "note": "Keys in IaC files; Cloud admin via leaked key",
+        "patterns": [r"access keys leaked in", r"cloud admin jwt forged",
+                     r"rs256 jwt forged with a leaked private key"],
+        "note": "Keys in IaC files; admin JWT forged with leaked key",
+    },
+    "passwordHashLeakChallenge": {
+        "patterns": [r"password hashes leaked"],
+        "note": "Password hashes exfiltrated (SQLi dump)",
     },
     "loginAmyChallenge": {"patterns": [r"login amy@"], "note": "Amy via credential lore"},
     "loginRapperChallenge": {"patterns": [r"login mc\.safesearch"], "note": "Rapper via credential lore"},

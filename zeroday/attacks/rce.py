@@ -220,6 +220,32 @@ class BlindCommandInjection(AttackModule):
                         e2 = _timed(ctx.client, url)
                         slow = min(e1, e2)
                         if slow >= 2.5 and (slow - baseline) >= 2.0:
+                            # Negative control: same payload shape with
+                            # the sleep removed must be fast, and the
+                            # baseline must still be fast afterwards —
+                            # otherwise the delay is server load, not a
+                            # shell (Juice audit: ping canary "confirmed"
+                            # at 3.2s under parallel load, 9ms on retest).
+                            control_payload = payload.replace(
+                                "sleep 3", "sleep 0").replace(
+                                "ping -n 4", "ping -n 1")
+                            control_url = (f"{base}{sink['path']}?"
+                                           f"{urlencode({param: control_payload})}")
+                            control = max(_timed(ctx.client, control_url),
+                                          _timed(ctx.client, control_url))
+                            baseline_after = _timed(ctx.client, benign)
+                            if control >= 1.5 or baseline_after >= 1.5:
+                                continue
+                            # Sandwich retest: the payload must STILL be
+                            # slow after the fast controls. A load spike
+                            # that ends before the controls otherwise
+                            # passes them (Juice audit 2026-12-31:
+                            # $(sleep 3) "confirmed" at 3.43s, 13ms on
+                            # manual retest — the spike, not a shell).
+                            retest = _timed(ctx.client, url)
+                            if retest < 2.5 or (retest - baseline_after) < 2.0:
+                                continue
+                            slow = min(slow, retest)
                             findings.append(Finding(confidence="confirmed", 
                                 title="Blind OS command injection (time-based, confirmed)",
                                 severity="critical",

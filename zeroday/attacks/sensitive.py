@@ -261,7 +261,11 @@ def analyze_body(path: str, status: int | None, body: str,
                 "confirmed", ["sensitive-data", "exposed-credentials", "client-side"], body))
 
     # Leaked API keys in user-visible feedback/complaint/support content.
-    if _API_CONTEXT_RE.search(path_l) or _API_CONTEXT_RE.search(body[:2000]):
+    if (_API_CONTEXT_RE.search(path_l)
+            or _API_CONTEXT_RE.search(body[:2000])) \
+            and not _DIRECTORY_MARKER_RE.search(body):
+        # Directory listings are filenames, not leaked keys (Juice
+        # audit: a log-listing token was confirmed as a leaked API key).
         for m in _API_KEY_RE.finditer(body):
             token = m.group(0)
             if token.startswith("eyJ") or re.fullmatch(r"[0-9a-f]+", token.lower()):

@@ -191,8 +191,12 @@ def _best_link(need: LinkNeed, findings: list[Finding], used: set[int]) -> Findi
 def compose_chains(findings: list[Finding]) -> list[Finding]:
     """Compose multi-bug chains from the engagement's findings.
 
-    Returns new ``chain-composition`` findings. A chain is only as strong as
-    its weakest link: every link confirmed ⇒ confirmed; otherwise suspected.
+    Returns new ``chain-composition`` findings. Composition is reasoning
+    over proven links, NOT an executed end-to-end chain, so a composed
+    chain is always ``suspected`` (a lead) however strong its links are —
+    confirmed is reserved for demonstrated impact (Juice audit 2026-12-31:
+    composed chains, incl. a speculative OAuth-redirect chain, were
+    inflating the confirmed count).
     Rules fire at most once per engagement (first satisfied composition).
     """
     out: list[Finding] = []
@@ -213,7 +217,8 @@ def compose_chains(findings: list[Finding]) -> list[Finding]:
             f"  {i}. [{f.confidence}] {f.title} — `{f.endpoint}`"
             for i, f in enumerate(links, 1))
         description = (
-            f"CHAIN ({len(links)} links) — composed from individually proven findings:\n"
+            f"CHAIN ({len(links)} links) — composed from individually proven findings "
+            f"(not executed end-to-end; verify before treating as impact):\n"
             f"{lines}\n\n{rule.impact}"
         )
         out.append(Finding(
@@ -229,7 +234,7 @@ def compose_chains(findings: list[Finding]) -> list[Finding]:
                 response_body="Composed from findings: "
                               + ", ".join(f"#{f.id}" for f in links),
             ),
-            confidence="confirmed" if confirmed else "suspected",
+            confidence="suspected",  # composed, not executed: lead
             tags=["chain-composition", rule.name]
                  + [f"chain:{f.id}" for f in links],
         ))

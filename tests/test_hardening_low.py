@@ -99,7 +99,8 @@ def test_benchmark_merged_signatures_keep_all_patterns() -> None:
     assert sig["dataExportChallenge"]["patterns"] == [
         "data-export server-side injection", "gdpr data theft"]
     assert sig["iacLeakedKeyChallenge"]["patterns"] == [
-        "access keys leaked in", "cloud admin jwt forged"]
+        "access keys leaked in", "cloud admin jwt forged",
+        "rs256 jwt forged with a leaked private key"]
     assert sig["exposedCredentialsChallenge"]["patterns"] == [
         "login testing@", "exposed credentials"]
     assert "UNION-forged phantom user" in sig["ephemeralAccountantChallenge"]["note"]
