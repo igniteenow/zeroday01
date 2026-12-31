@@ -541,6 +541,337 @@ def _run_oast(argv: list[str]) -> int:
     return 2
 
 
+def _traffic_store_arg(ap):
+    ap.add_argument("--traffic-db", metavar="PATH",
+                    help="traffic store SQLite path (default "
+                         "~/.zeroday/traffic/traffic.db or "
+                         "ZERODAY_TRAFFIC_DB)")
+
+
+def _run_proxy(argv: list[str]) -> int:
+    """`zeroday proxy --target URL [--port 8080] [--allow-host H ...]
+    [--mitm] [--upstream-ca PEM]` — loopback recording proxy.
+
+    Scope-gated forwarding, secrets redacted at capture. HTTPS is a
+    CONNECT tunnel (metadata only) unless --mitm (local CA, upstream TLS
+    always verified). Ctrl+C stops."""
+    import argparse as _ap
+    from .proxy import RecordingProxy, mitm_status
+    ap = _ap.ArgumentParser(prog="zeroday proxy")
+    ap.add_argument("--target", required=True, metavar="URL",
+                    help="authorized target that defines the scope "
+                         "(only in-scope requests are forwarded)")
+    ap.add_argument("--port", type=int, default=8080,
+                    help="loopback port (default 8080; 0 = ephemeral)")
+    ap.add_argument("--allow-host", action="append", default=[],
+                    metavar="HOST",
+                    help="explicit extra in-scope host (repeatable; "
+                         "operator-declared, never inferred)")
+    ap.add_argument("--mitm", action="store_true",
+                    help="decrypt HTTPS with a locally generated CA "
+                         "(trust it in your browser first; upstream TLS "
+                         "still verified). Default: CONNECT tunnel, "
+                         "metadata only")
+    ap.add_argument("--ca-dir", metavar="DIR",
+                    help="MITM CA directory (default ~/.zeroday/proxy-ca)")
+    ap.add_argument("--upstream-ca", metavar="PEM",
+                    help="CA bundle to verify upstream TLS against "
+                         "(lab PKI; verification is never disabled)")
+    _traffic_store_arg(ap)
+    args = ap.parse_args(argv)
+    target = _validate_target(args.target)
+    from .traffic import TrafficStore
+    try:
+        proxy = RecordingProxy(
+            target, port=args.port, store=TrafficStore(args.traffic_db),
+            allow_hosts=args.allow_host, mitm=args.mitm,
+            ca_dir=args.ca_dir, upstream_ca=args.upstream_ca,
+            on_event=lambda line: print(f"  {_clean(line)}", flush=True))
+    except (ValueError, RuntimeError) as e:
+        print(f"[!] proxy: {e}", file=sys.stderr)
+        return 2
+    proxy.start()
+    print(f"[*] recording proxy on {proxy.url} · scope {target}"
+          + (f" + {args.allow_host}" if args.allow_host else ""))
+    print("    point your browser's HTTP/HTTPS proxy at it; out-of-scope "
+          "requests get 403 (recorded, not forwarded).")
+    if args.mitm:
+        print(f"    MITM on — trust this CA in your browser: "
+              f"{proxy.ca.ca_cert}")
+        print("    upstream TLS is verified (never downgraded); HTTP/1.1 "
+              "only; pinning/mTLS will fail honestly.")
+    else:
+        st = mitm_status(args.ca_dir)
+        print("    HTTPS = CONNECT tunnel, metadata only (not decrypted). "
+              + ("--mitm available (openssl found)." if st["mitm_available"]
+                 else "--mitm unavailable: no openssl on PATH."))
+    print("    secrets are redacted before storage. Ctrl+C stops; then: "
+          "zeroday traffic · zeroday repeater <N>")
+    try:
+        import time as _t
+        while True:
+            _t.sleep(3600)
+    except KeyboardInterrupt:
+        print(f"\n[*] proxy stopped — {proxy.captured} captured, "
+              f"{proxy.blocked} blocked out-of-scope")
+    finally:
+        proxy.stop()
+        proxy.store.close()
+    return 0
+
+
+def _run_traffic(argv: list[str]) -> int:
+    """`zeroday traffic [list|show N] [--limit N] [--host H] [--json]`"""
+    import argparse as _ap
+    from .traffic import TrafficStore, render_traffic
+    ap = _ap.ArgumentParser(prog="zeroday traffic")
+    ap.add_argument("cmd", nargs="?", default="list",
+                    choices=["list", "show"])
+    ap.add_argument("selector", nargs="?",
+                    help="exchange number or TX-id (for show)")
+    ap.add_argument("--limit", type=int, default=50)
+    ap.add_argument("--host", metavar="HOST")
+    ap.add_argument("--source", metavar="SRC",
+                    help="proxy | har | repeater | browser")
+    ap.add_argument("--json", action="store_true")
+    _traffic_store_arg(ap)
+    args = ap.parse_args(argv)
+    store = TrafficStore(args.traffic_db)
+    try:
+        if args.cmd == "show":
+            if not args.selector:
+                print("usage: zeroday traffic show <N>", file=sys.stderr)
+                return 2
+            ex = store.get(args.selector)
+            if ex is None:
+                print(f"[!] no exchange {args.selector!r}", file=sys.stderr)
+                return 2
+            if args.json:
+                print(json.dumps(ex.as_dict(), indent=2))
+            else:
+                print(_clean(ex.summary()))
+                print(f"  request headers: {ex.request_headers}")
+                if ex.request_body:
+                    print(f"  request body: {ex.request_body[:500]}")
+                print(f"  response headers: {ex.response_headers}")
+                if ex.response_body:
+                    print(f"  response body: {ex.response_body[:1000]}")
+                if ex.note:
+                    print(f"  note: {ex.note}")
+            return 0
+        rows = store.list(limit=args.limit, host=args.host,
+                          source=args.source)
+        if args.json:
+            print(json.dumps([r.as_dict() for r in rows], indent=2))
+        else:
+            print(_clean(render_traffic(rows)))
+        return 0
+    finally:
+        store.close()
+
+
+def _run_har(argv: list[str]) -> int:
+    """`zeroday har import file.har [--target URL]` /
+    `zeroday har export [out.har] [--limit N] [--host H]`"""
+    import argparse as _ap
+    from .traffic import TrafficStore, export_har, import_har
+    if not argv or argv[0] not in ("import", "export"):
+        print("usage: zeroday har import <file.har> [--target URL] | "
+              "zeroday har export [out.har]", file=sys.stderr)
+        return 2
+    cmd = argv[0]
+    ap = _ap.ArgumentParser(prog=f"zeroday har {cmd}")
+    ap.add_argument("path", nargs="?",
+                    help="HAR file to import, or output file for export "
+                         "(default: stdout)")
+    ap.add_argument("--target", metavar="URL",
+                    help="scope for imported exchanges (out-of-scope "
+                         "entries are stored tagged, not fed to the graph)")
+    ap.add_argument("--limit", type=int, default=1000)
+    ap.add_argument("--host", metavar="HOST")
+    ap.add_argument("--graph-db", metavar="PATH")
+    _traffic_store_arg(ap)
+    args = ap.parse_args(argv[1:])
+    store = TrafficStore(args.traffic_db)
+    try:
+        if cmd == "import":
+            if not args.path:
+                print("usage: zeroday har import <file.har>",
+                      file=sys.stderr)
+                return 2
+            try:
+                with open(args.path, encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except (OSError, ValueError) as e:
+                print(f"[!] har import: {e}", file=sys.stderr)
+                return 2
+            try:
+                result = import_har(
+                    data, store,
+                    target=_validate_target(args.target) if args.target
+                    else None, graph_db=args.graph_db)
+            except ValueError as e:
+                print(f"[!] har import: {e}", file=sys.stderr)
+                return 2
+            print(f"[+] imported {result['imported']} exchange(s) "
+                  f"({result['skipped']} skipped), "
+                  f"{result['endpoints']} endpoint(s), "
+                  f"{result['graph_fed']} fed to the dual graph; "
+                  "secrets redacted on import, nothing was sent.")
+            for row in result["surface"][:20]:
+                print(f"    {row['method']} {row['path']}"
+                      + (f" ?{','.join(row['params'])}"
+                         if row["params"] else ""))
+            return 0
+        rows = list(reversed(store.list(limit=args.limit, host=args.host)))
+        text = json.dumps(export_har(rows), indent=2)
+        if args.path:
+            with open(args.path, "w", encoding="utf-8") as fh:
+                fh.write(text + "\n")
+            print(f"[+] exported {len(rows)} exchange(s) to {args.path} "
+                  "(secrets stay redacted)")
+        else:
+            print(text)
+        return 0
+    finally:
+        store.close()
+
+
+def _run_repeater(argv: list[str]) -> int:
+    """`zeroday repeater <exchange-id|url> [--method M] [--header 'K: V']
+    [--body TEXT] [--edit[=key=value]] [--target URL] [--yes]`
+
+    Edit + resend one captured exchange, scope-gated, diffed vs original.
+    Stored credentials are redacted and never resent; supply a fresh
+    --header for an authenticated resend."""
+    import argparse as _ap
+    from .traffic import (TrafficStore, is_loopback_url, parse_request_text,
+                          repeater, request_text)
+    ap = _ap.ArgumentParser(prog="zeroday repeater")
+    ap.add_argument("selector",
+                    help="exchange number, TX-id, or a full URL")
+    ap.add_argument("--method", metavar="M")
+    ap.add_argument("--url", metavar="URL",
+                    help="edited URL (must stay in scope)")
+    ap.add_argument("--header", action="append", default=[],
+                    metavar="'K: V'",
+                    help="set a header (repeatable; 'K:' removes it)")
+    ap.add_argument("--body", metavar="TEXT")
+    ap.add_argument("--edit", nargs="?", const="editor", default=None,
+                    metavar="key=value",
+                    help="bare --edit opens $EDITOR on the raw request; "
+                         "--edit method=POST / url=… / body=… / "
+                         "header:Name=value edits inline (repeatable "
+                         "via multiple flags is not supported — use "
+                         "--method/--header/--body for several)")
+    ap.add_argument("--target", metavar="URL",
+                    help="declared scope (default: the original "
+                         "exchange's origin)")
+    ap.add_argument("--upstream-ca", metavar="PEM",
+                    help="CA bundle for upstream TLS verification "
+                         "(never disabled)")
+    ap.add_argument("--yes", action="store_true",
+                    help="approve resend to a non-loopback target "
+                         "(only for targets you are authorized to test)")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--timeout", type=float, default=15.0)
+    _traffic_store_arg(ap)
+    args = ap.parse_args(argv)
+    headers: dict[str, str] = {}
+    for raw in args.header:
+        if ":" not in raw:
+            print(f"[!] --header needs 'Name: value', got {raw!r}",
+                  file=sys.stderr)
+            return 2
+        k, v = raw.split(":", 1)
+        headers[k.strip()] = v.strip()
+    method, url, body = args.method, args.url, args.body
+    store = TrafficStore(args.traffic_db)
+    try:
+        if args.edit == "editor":
+            ex = store.get(args.selector)
+            if ex is None:
+                print("[!] --edit needs a stored exchange number",
+                      file=sys.stderr)
+                return 2
+            import subprocess
+            import tempfile
+            editor = os.environ.get("EDITOR") or os.environ.get("VISUAL") \
+                or "vi"
+            with tempfile.NamedTemporaryFile(
+                    "w+", suffix=".http", delete=False,
+                    encoding="utf-8") as fh:
+                fh.write("# Edit the request, save, quit. Secrets were "
+                         "redacted at capture —\n# add a fresh "
+                         "Authorization/Cookie line if you need one.\n")
+                fh.write(request_text(ex))
+                tmp = fh.name
+            try:
+                subprocess.run([editor, tmp], check=False)
+                with open(tmp, encoding="utf-8") as fh:
+                    edited = parse_request_text(fh.read())
+            except (OSError, ValueError) as e:
+                print(f"[!] --edit: {e}", file=sys.stderr)
+                return 2
+            finally:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            method = method or edited["method"]
+            url = url or edited["url"]
+            body = body if body is not None else edited["body"]
+            headers = {**edited["headers"], **headers}
+        elif args.edit:
+            if "=" not in args.edit:
+                print("[!] --edit needs key=value or bare --edit (editor)",
+                      file=sys.stderr)
+                return 2
+            key, value = args.edit.split("=", 1)
+            key = key.strip().lower()
+            if key == "method":
+                method = value.strip()
+            elif key == "url":
+                url = value.strip()
+            elif key == "body":
+                body = value
+            elif key.startswith("header:"):
+                headers[key.split(":", 1)[1].strip()] = value.strip()
+            else:
+                print(f"[!] unknown --edit key {key!r} "
+                      "(method|url|body|header:Name)", file=sys.stderr)
+                return 2
+        # Approval: prompt for non-loopback when interactive.
+        approved = bool(args.yes)
+        probe_url = url or (args.selector if args.selector.startswith(
+            ("http://", "https://")) else None)
+        if probe_url is None:
+            ex = store.get(args.selector)
+            probe_url = ex.url if ex else ""
+        if not approved and probe_url and not is_loopback_url(probe_url) \
+                and sys.stdin.isatty():
+            answer = input(
+                f"Resend edited request to non-loopback {probe_url}? "
+                "Only if authorized. [y/N] ").strip().lower()
+            approved = answer in ("y", "yes")
+            if not approved:
+                print("[!] repeater not approved — nothing sent")
+                return 2
+        result = repeater(
+            store, args.selector, method=method, url=url, headers=headers,
+            body=body,
+            target=_validate_target(args.target) if args.target else None,
+            approved=approved, timeout=args.timeout,
+            upstream_ca=args.upstream_ca)
+        if args.json:
+            print(json.dumps(result.as_dict(), indent=2))
+        else:
+            print(_clean(result.render()))
+        return 0 if result.ok else 2
+    finally:
+        store.close()
+
+
 def _run_identities(argv: list[str]) -> int:
     """`zeroday identities [--json]` — configured test identities.
 
@@ -819,6 +1150,14 @@ def _main_impl(argv: list[str] | None = None) -> int:
     # `zeroday watch <target> ...` runs the 24/7 autonomous watch daemon.
     if argv and argv[0] == "oast":
         return _run_oast(argv[1:])
+    if argv and argv[0] == "proxy":
+        return _run_proxy(argv[1:])
+    if argv and argv[0] == "traffic":
+        return _run_traffic(argv[1:])
+    if argv and argv[0] == "har":
+        return _run_har(argv[1:])
+    if argv and argv[0] == "repeater":
+        return _run_repeater(argv[1:])
     if argv and argv[0] == "replay":
         return _run_replay(argv[1:])
     if argv and argv[0] == "retest":

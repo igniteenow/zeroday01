@@ -147,7 +147,19 @@ def run_checks(ping: bool = False) -> dict:
                 _g.close()
     except Exception:
         graph_info = {}
+    try:
+        from .proxy import mitm_status
+        from .traffic import TrafficStore
+        _ts = TrafficStore()
+        try:
+            traffic_info = _ts.stats()
+        finally:
+            _ts.close()
+        traffic_info["proxy"] = mitm_status()
+    except Exception:
+        traffic_info = {}
     report = {
+        "traffic": traffic_info,
         "graph": graph_info,
         "identities": identities,
         "engines": [{"name": n, "posture": d} for n, d in engine_status()],
@@ -225,6 +237,18 @@ def format_text(report: dict) -> str:
                  if graph_info.get("exists") else "not created yet")
         lines.append(f"  graph      {graph_info.get('path', '')} · {state}"
                      "  (zeroday coverage / graph)")
+    traffic_info = report.get("traffic") or {}
+    if traffic_info:
+        proxy = traffic_info.get("proxy") or {}
+        mitm = ("available (openssl; local CA "
+                + ("present" if proxy.get("ca_exists") else "not created yet")
+                + ")" if proxy.get("mitm_available")
+                else "unavailable (no openssl — CONNECT tunnel metadata only)")
+        lines.append(f"  traffic    {traffic_info.get('exchanges', 0)} "
+                     f"exchange(s) at {traffic_info.get('path', '')} "
+                     "(zeroday traffic / proxy / har / repeater)")
+        lines.append(f"  proxy      loopback recording, scope-gated · "
+                     f"MITM {mitm}")
     lines.append("  governor   workers 4 default · ~6.7 req/s per host "
                  "(--rate 0.15) + burst/jitter + 429/503 backoff · "
                  "budgets --max-requests/--max-time/--max-tokens")

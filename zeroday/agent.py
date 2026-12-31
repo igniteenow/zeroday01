@@ -558,6 +558,32 @@ class PentestAgent:
         if getattr(self, "_sast_hypotheses", None):
             self.info["endpoints"] = endpoints
             self.info["surface"] = surface
+        # Traffic fusion (phase 7): endpoints/params the operator already
+        # captured via the recording proxy / HAR import / browser join the
+        # enumerated surface — in-scope rows only, observation not traffic.
+        try:
+            from .traffic import traffic_surface
+            known = {(str(r.get("method") or "GET").upper(),
+                      str(r.get("path") or "")) for r in surface}
+            merged = 0
+            for row in traffic_surface(self.target):
+                key = (row["method"], row["path"])
+                if row["path"] not in endpoints:
+                    endpoints.append(row["path"])
+                if key not in known:
+                    surface.append({"method": row["method"],
+                                    "path": row["path"],
+                                    "params": list(row["params"])})
+                    known.add(key)
+                    merged += 1
+            if merged:
+                self.info["endpoints"] = endpoints
+                self.info["surface"] = surface
+                self._step_ev("Traffic surface", "completed",
+                              f"{merged} captured endpoint(s) merged from "
+                              "the traffic store (proxy/HAR/browser)")
+        except Exception:
+            pass
 
         # White-box campaign: read the target's own source (when supplied via
         # --source), feed mined routes into the surface, and verify hidden

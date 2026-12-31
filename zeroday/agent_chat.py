@@ -85,6 +85,9 @@ Talk to me in plain words — I drive the whole engine from here:
                                       cross-identity exposure
   coverage · graph                    dual-graph coverage % / asset +
                                       exploration summary
+  traffic                             recorded proxy/HAR/browser traffic
+  repeater · replay exchange 3        list traffic / edit+resend one
+                                      captured exchange, diffed
   resume hunt                         hunt again, skipping endpoint+
                                       module pairs already covered
   report                              write JSON/MD/HTML reports
@@ -389,6 +392,22 @@ def parse_intent(text: str, session: AgentChatSession | None = None) -> Intent:
         return Intent("set_limits", {"limits": extract_limits(body)})
     if low in ("budget", "limits", "show budget", "show limits"):
         return Intent("set_limits", {"limits": {}})
+
+    # traffic / repeater (phase 7). "replay exchange N" must win over the
+    # replay-finding pattern below; bare "repeater" lists traffic.
+    m = re.search(r"\b(?:replay|resend|repeater)\s+(?:exchange\s+)?"
+                  r"(tx-[0-9a-f]+|\d+)\b", blow)
+    if m and ("exchange" in blow or blow.startswith("repeater")
+              or blow.startswith("resend")):
+        return Intent("repeater", {"selector": m.group(1)})
+    if low in ("traffic", "/traffic", "show traffic", "recorded traffic",
+               "list traffic", "proxy traffic"):
+        return Intent("traffic")
+    if low in ("repeater", "/repeater", "show repeater"):
+        return Intent("traffic")
+    if re.match(r"repeater\s+(https?://\S+)", blow):
+        return Intent("repeater",
+                      {"selector": extract_url(body) or ""})
 
     # retest / schedule retest (phase 5 regression watch). Before the
     # generic schedule/hunt parsing: "schedule retest every 24h" is not
@@ -832,6 +851,34 @@ class AgentChat:
             return {"job": job} if job else {
                 "error": f"could not schedule retest of {report!r} "
                          "(report missing or bad interval)"}
+        if name == "traffic":
+            from .traffic import TrafficStore, render_traffic
+            store = TrafficStore(args.get("traffic_db"))
+            try:
+                rows = store.list(limit=int(args.get("limit") or 50))
+                return {"text": render_traffic(rows),
+                        "exchanges": [r.as_dict() for r in rows],
+                        "stats": store.stats()}
+            finally:
+                store.close()
+        if name == "repeater":
+            from .traffic import TrafficStore, repeater as _repeater
+            store = TrafficStore(args.get("traffic_db"))
+            try:
+                result = _repeater(
+                    store, str(args.get("selector") or ""),
+                    method=args.get("method"), url=args.get("url"),
+                    headers=args.get("headers") or None,
+                    body=args.get("body"),
+                    target=args.get("target") or self.session.target,
+                    approved=bool(args.get("approved")))
+                out = result.as_dict()
+                out["text"] = result.render()
+                if result.error and not result.blocked:
+                    out["error"] = result.error
+                return out
+            finally:
+                store.close()
         if name == "identities":
             from .identities import identities_text, load_identities
             rows = load_identities()
@@ -1253,6 +1300,17 @@ class AgentChat:
             _schema("coverage", "Dual-graph coverage: tested "
                     "endpoint×module cells and % for a target.",
                     {"target": {"type": "string"}}),
+            _schema("traffic", "Recorded proxy/HAR/browser exchanges "
+                    "(secrets redacted, scope-tagged).",
+                    {"limit": {"type": "integer"}}),
+            _schema("repeater", "Edit + resend one captured exchange by "
+                    "number/TX-id (or a URL), scope-gated, diffed vs "
+                    "the original. Stored credentials are redacted and "
+                    "never resent.",
+                    {"selector": {"type": "string"},
+                     "method": {"type": "string"},
+                     "url": {"type": "string"},
+                     "body": {"type": "string"}}, ["selector"]),
             _schema("graph", "Dual-graph summary: asset nodes/edges, "
                     "exploration records, hunts, anchored findings.",
                     {"target": {"type": "string"}}),
@@ -1377,6 +1435,32 @@ class AgentChat:
                     {"kind": "tool", "name": "retest",
                      "args": {**args, "target": target,
                               "approved": True}})
+        if name == "repeater":
+            # Peek at the exchange URL for the approval gate.
+            url = str(args.get("url") or "")
+            if not url and str(args.get("selector") or "").startswith(
+                    ("http://", "https://")):
+                url = str(args["selector"])
+            if not url:
+                try:
+                    from .traffic import TrafficStore
+                    _store = TrafficStore(args.get("traffic_db"))
+                    try:
+                        _ex = _store.get(str(args.get("selector") or ""))
+                        url = _ex.url if _ex else ""
+                    finally:
+                        _store.close()
+                except Exception:
+                    url = ""
+            url = url or self.session.target or ""
+            if url and not is_loopback_target(url):
+                return self._gate(
+                    "repeater",
+                    f"resend exchange {args.get('selector')} to {url} "
+                    "(non-loopback target)",
+                    {"selector": args.get("selector")},
+                    {"kind": "tool", "name": "repeater",
+                     "args": {**args, "approved": True}})
         if name == "identity_diff":
             target = args.get("target") or self.session.target
             if target and not is_loopback_target(target):
@@ -1812,6 +1896,19 @@ class AgentChat:
                 self._render_tool_result("identity_diff", r),
                 intent="identity_diff",
                 ok=not r.get("error"), data=r)
+        if name == "traffic":
+            r = self._execute_tool("traffic", args, on_event)
+            return AgentChatResult(r.get("text", ""), intent="traffic",
+                                   ok=not r.get("error"), data=r)
+        if name == "repeater":
+            gate = self._maybe_gate_tool("repeater", args)
+            if gate is not None:
+                return gate
+            r = self._execute_tool(
+                "repeater", {**args, "approved": True}, on_event)
+            return AgentChatResult(
+                self._render_tool_result("repeater", r), intent="repeater",
+                ok=bool(r.get("ok")), data=r)
         if name in ("coverage", "graph"):
             r = self._execute_tool(
                 name, {"target": args.get("target") or self.session.target},
@@ -1902,7 +1999,8 @@ class AgentChat:
 
     def _render_tool_result(self, name: str, r: dict) -> str:
         if name in ("identity_diff", "identities", "coverage",
-                    "graph", "retest") and r.get("text"):
+                    "graph", "retest", "traffic", "repeater") \
+                and r.get("text"):
             return r["text"]
         if r.get("error"):
             return f"⚠ {r['error']}"

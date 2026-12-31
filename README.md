@@ -477,6 +477,74 @@ has a "Budget, noise governor, parallelism" section. In the chat box:
 ❯ hunt http://127.0.0.1:5001 workers 2 max-requests 100
 ```
 
+### Step 15 — Recording proxy, HAR, and the repeater (Burp-shaped capture)
+
+zeroday can sit between your browser and an authorized target, record what
+you browse, and let you edit + resend any captured request — with the same
+rules as everywhere else: **scope never widens, secrets are redacted before
+anything is stored, and TLS verification is never switched off.**
+
+**Terminal 1** — start the proxy for your target (loopback only, port 8080):
+
+```bash
+zeroday proxy --target http://127.0.0.1:5001
+# a real authorized target, plus one explicit extra host your app needs:
+zeroday proxy --target https://your-authorized-target.example \
+  --allow-host api.your-authorized-target.example
+```
+
+**Terminal 2 / your browser** — set the browser's HTTP *and* HTTPS proxy to
+`127.0.0.1:8080`, then browse the target normally. In-scope requests are
+forwarded and recorded; anything out of scope gets `403` (recorded as
+blocked, never forwarded). Plain HTTP is recorded in full. HTTPS is a
+`CONNECT` tunnel by default — only metadata (host, bytes, duration) is
+recorded, the contents stay encrypted and zeroday says so.
+
+Want HTTPS contents? Opt in explicitly — zeroday mints a **local CA**
+(`~/.zeroday/proxy-ca/`, needs the `openssl` binary; `zeroday doctor` tells
+you if it's available). Trust that one CA certificate in your browser, and
+only there:
+
+```bash
+zeroday proxy --target https://your-authorized-target.example --mitm
+# prints the CA path to trust; upstream TLS is still verified against the
+# real server — a bad upstream certificate is a recorded 502, never a
+# silent downgrade. HTTP/1.1 only; certificate pinning / mTLS will fail.
+# Lab PKI? --upstream-ca lab-ca.pem verifies against your CA bundle.
+```
+
+Then look at what you captured, and resend one request edited:
+
+```bash
+zeroday traffic                  # numbered exchanges, newest first
+zeroday traffic show 3           # one exchange in detail (redacted)
+zeroday repeater 3               # resend #3 as captured, diff vs original
+zeroday repeater 3 --method POST --body 'id=2' --header 'X-Test: 1'
+zeroday repeater 3 --edit        # open $EDITOR on the raw request
+zeroday repeater https://your-authorized-target.example/api/users/1 --yes
+```
+
+Stored Authorization/Cookie values are redacted at capture, so a resend
+**cannot** replay your session by itself — zeroday drops the redacted
+header, warns you, and you add a fresh one with `--header 'Cookie: …'` if
+you want an authenticated resend (used once on the wire, stored redacted
+again). Editing the URL to a different host is refused by the scope gate;
+non-loopback resends ask for approval (`--yes` skips, authorized targets
+only).
+
+Already have a capture from browser devtools / Burp? Import it — importing
+sends nothing, secrets are redacted on the way in, and the endpoints/params
+feed the dual graph and your next hunt's enumeration:
+
+```bash
+zeroday har import capture.har --target https://your-authorized-target.example
+zeroday har export out.har       # everything recorded, still redacted
+```
+
+In the chat box the same thing is: `traffic`, `repeater`, and
+`replay exchange 3`. Captured endpoints also merge into enumeration on the
+next hunt of that target automatically.
+
 ### Approval prompts — why it sometimes asks yes/no
 
 Before running a shell command, creating a tool, or hunting a
