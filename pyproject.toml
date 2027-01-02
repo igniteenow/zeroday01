@@ -21,7 +21,7 @@ test = [
     "pytest>=8.3.4,<9",
 ]
 browser = [
-    "playwright>=1.49.1,<2",  # floor past CVE-2025-59288 (SSL verify)
+    "playwright>=1.66.1,<2",  # floor past CVE-2025-59288 (SSL verify)
 ]
 
 [project.scripts]
